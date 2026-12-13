@@ -4,6 +4,21 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.1] - 2026-12-13
+
+### Added
+- **Thermal Health Hint Acknowledge / Snooze & Per-Server Config Overrides (#13):**
+  - Unacknowledged thermal maintenance hints (sustained CPU socket skew / elevated CPU-to-inlet delta suggesting dust or aging thermal paste inspection) now surface in the Web UI **top fleet banner** (`MAINTENANCE HINT [host]`), inside each server card, and as a `HINT` badge in **Table View**.
+  - Added strictly read-only **Acknowledge (30d)** snooze (`localStorage` key `dmfc-acked-hints`) with a collapsible `N acknowledged thermal hint(s) · Show` toggle, **Restore** button, and automatic re-surfacing if the underlying metric worsens by `>= +3°C`.
+  - Added optional `thermal_hints_enabled` (default `true`) and `thermal_hint_skew_threshold_c` (`4..40`°C, default `10`°C) per server and in top-level `defaults` (hot-reloadable in-place).
+- **Adaptive Damping Transition Logs & Timeline Events (#14):**
+  - Logs adaptive anti-hunting level decays (`adaptive-anti-hunting=L0 (from L1) ...`) to stdout alongside escalations.
+  - Emits dedicated `adaptive-damping-up` (`level: "warn"`) and `adaptive-damping-decay` (`level: "info"`) timeline entries in `/api/events` whenever `adaptive_damping_level` changes, including effective hysteresis and dwell.
+
+### Fixed
+- **Routine `band up` event severity (#14):** Reduced normal expected curve step-ups in `/api/events` from `"warn"` to `"info"`, reserving `"warn"` for adaptive damping escalations, RPM-guard reasserts, and stale external sensors.
+- **Tests:** Expanded test suite to 97 unit & integration tests.
+
 ## [1.10.0] - 2026-12-13
 
 ### Added
