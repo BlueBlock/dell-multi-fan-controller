@@ -82,6 +82,19 @@ impl DebugLogMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MqttConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<SecretString>,
+    pub discovery_prefix: String,
+    pub topic_prefix: String,
+    pub client_id: String,
+    pub publish_individual_fans: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerConfig {
     pub loop_interval_seconds: u64,
     pub command_timeout_seconds: u64,
@@ -92,12 +105,39 @@ pub struct ControllerConfig {
     pub debug_log_mode: DebugLogMode,
     pub web_ui_enabled: bool,
     pub web_ui_bind: String,
+    pub mqtt: Option<MqttConfig>,
 }
 
 impl ControllerConfig {
     pub fn debug_log_max_bytes(&self) -> u64 {
         self.debug_log_max_mb.saturating_mul(1024 * 1024)
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMqttConfig {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    host: String,
+    #[serde(default = "default_mqtt_port")]
+    port: i64,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password_env: Option<String>,
+    #[serde(default)]
+    password_file: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default = "default_mqtt_discovery_prefix")]
+    discovery_prefix: String,
+    #[serde(default = "default_mqtt_topic_prefix")]
+    topic_prefix: String,
+    #[serde(default = "default_mqtt_client_id")]
+    client_id: String,
+    #[serde(default = "default_true")]
+    publish_individual_fans: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +160,8 @@ struct RawConfig {
     web_ui_enabled: bool,
     #[serde(default = "default_web_ui_bind")]
     web_ui_bind: String,
+    #[serde(default)]
+    mqtt: Option<RawMqttConfig>,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -191,6 +233,22 @@ fn default_debug_log_max_files() -> i64 {
 
 fn default_web_ui_bind() -> String {
     "0.0.0.0:8080".to_string()
+}
+
+fn default_mqtt_port() -> i64 {
+    1883
+}
+
+fn default_mqtt_discovery_prefix() -> String {
+    "homeassistant".to_string()
+}
+
+fn default_mqtt_topic_prefix() -> String {
+    "dell_fan_controller".to_string()
+}
+
+fn default_mqtt_client_id() -> String {
+    "dell-multi-fan-controller".to_string()
 }
 
 fn default_true() -> bool {
@@ -338,6 +396,108 @@ where
     Ok(SecretString::new(String::new()))
 }
 
+fn resolve_mqtt_config<F>(
+    raw: Option<RawMqttConfig>,
+    env_lookup: &F,
+    require_credentials: bool,
+) -> Result<Option<MqttConfig>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+
+    if !(1..=65535).contains(&raw.port) {
+        return Err(format!("mqtt.port must be 1..65535, got {}", raw.port));
+    }
+
+    let host = raw.host.trim().to_string();
+    let discovery_prefix = raw.discovery_prefix.trim().trim_matches('/').to_string();
+    let topic_prefix = raw.topic_prefix.trim().trim_matches('/').to_string();
+    let client_id = raw.client_id.trim().to_string();
+
+    if raw.enabled {
+        if host.is_empty() {
+            return Err("mqtt.host cannot be empty when mqtt.enabled is true".to_string());
+        }
+        if discovery_prefix.is_empty()
+            || discovery_prefix.contains('#')
+            || discovery_prefix.contains('+')
+        {
+            return Err(
+                "mqtt.discovery_prefix must be non-empty and cannot contain '#' or '+'".to_string(),
+            );
+        }
+        if topic_prefix.is_empty() || topic_prefix.contains('#') || topic_prefix.contains('+') {
+            return Err(
+                "mqtt.topic_prefix must be non-empty and cannot contain '#' or '+'".to_string(),
+            );
+        }
+        if client_id.is_empty() {
+            return Err("mqtt.client_id cannot be empty".to_string());
+        }
+    }
+
+    let username = raw
+        .username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
+    let password = if require_credentials && raw.enabled {
+        if let Some(env_var) = &raw.password_env {
+            let env_name = env_var.trim();
+            if env_name.is_empty() {
+                return Err("mqtt.password_env cannot be empty".to_string());
+            }
+            let val = env_lookup(env_name).unwrap_or_default();
+            if val.is_empty() {
+                return Err(format!(
+                    "mqtt: environment variable '{env_name}' is not set or empty"
+                ));
+            }
+            Some(SecretString::new(val))
+        } else if let Some(pw_file) = &raw.password_file {
+            let file_path = pw_file.trim();
+            if file_path.is_empty() {
+                return Err("mqtt.password_file cannot be empty".to_string());
+            }
+            let content = fs::read_to_string(file_path)
+                .map_err(|e| format!("mqtt: unable to read password file '{file_path}': {e}"))?;
+            let val = content.trim().to_string();
+            if val.is_empty() {
+                return Err(format!("mqtt: password file '{file_path}' is empty"));
+            }
+            Some(SecretString::new(val))
+        } else if let Some(direct) = &raw.password {
+            if direct.is_empty() {
+                return Err("mqtt.password cannot be empty".to_string());
+            }
+            Some(SecretString::new(direct.clone()))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if raw.enabled && password.is_some() && username.is_none() {
+        return Err("mqtt.username must be set when an MQTT password is configured".to_string());
+    }
+
+    Ok(Some(MqttConfig {
+        enabled: raw.enabled,
+        host,
+        port: raw.port as u16,
+        username,
+        password,
+        discovery_prefix,
+        topic_prefix,
+        client_id,
+        publish_individual_fans: raw.publish_individual_fans,
+    }))
+}
+
 pub fn load_config(config_path: &Path) -> Result<(ControllerConfig, Vec<ServerConfig>), String> {
     load_config_with_env(config_path, |key| std::env::var(key).ok())
 }
@@ -409,6 +569,8 @@ where
         return Err("web_ui_bind cannot be empty".to_string());
     }
 
+    let mqtt = resolve_mqtt_config(raw.mqtt, &env_lookup, require_credentials)?;
+
     let controller_config = ControllerConfig {
         loop_interval_seconds: raw.loop_interval_seconds as u64,
         command_timeout_seconds: raw.command_timeout_seconds as u64,
@@ -419,6 +581,7 @@ where
         debug_log_mode,
         web_ui_enabled: raw.web_ui_enabled,
         web_ui_bind,
+        mqtt,
     };
 
     if raw.servers.is_empty() {

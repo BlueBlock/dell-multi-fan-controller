@@ -1,6 +1,6 @@
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControllerConfig,
-    DebugLogMode, FanBand, SecretString, ServerConfig,
+    DebugLogMode, FanBand, MqttConfig, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety, apply_shutdown_safety_parallel, apply_shutdown_safety_with_states,
@@ -10,6 +10,10 @@ use dell_multi_fan_controller::controller::{
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
+};
+use dell_multi_fan_controller::mqtt::{
+    build_connect_packet, build_fan_discovery_message, build_server_discovery_messages,
+    encode_remaining_length, parse_connack, server_state_topic, slugify, spawn_mqtt_publisher,
 };
 use dell_multi_fan_controller::probe::{parse_pcie_response_status, run_probe, scrub_text};
 use dell_multi_fan_controller::summary::summarize_log_path;
@@ -1068,6 +1072,7 @@ fn make_controller_config() -> ControllerConfig {
         debug_log_mode: DebugLogMode::All,
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:0".to_string(),
+        mqtt: None,
     }
 }
 
@@ -1890,4 +1895,340 @@ fn test_mark_state_for_reinit_preserves_fan_pct_and_clears_initialized() {
     assert_eq!(state.loops_since_reassert, 0);
     assert_eq!(state.fan_pct, 32);
     assert_eq!(state.band_index, 2);
+}
+
+#[test]
+fn test_mqtt_config_parsing_env_secret_and_validation() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Valid enabled MQTT block with password_env
+    let valid_path = tmp.path().join("mqtt_ok.json");
+    fs::write(
+        &valid_path,
+        json!({
+            "mqtt": {
+                "enabled": true,
+                "host": "192.0.2.50",
+                "port": 1883,
+                "username": "ha_user",
+                "password_env": "MQTT_PW_TEST",
+                "discovery_prefix": "/homeassistant/",
+                "topic_prefix": "/dmfc_test/"
+            },
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ctrl, _) = load_config_with_env(&valid_path, |k| {
+        if k == "MQTT_PW_TEST" {
+            Some("mqtt-super-secret".to_string())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    let mqtt = ctrl.mqtt.expect("mqtt config should be present");
+    assert!(mqtt.enabled);
+    assert_eq!(mqtt.host, "192.0.2.50");
+    assert_eq!(mqtt.port, 1883);
+    assert_eq!(mqtt.discovery_prefix, "homeassistant");
+    assert_eq!(mqtt.topic_prefix, "dmfc_test");
+    assert_eq!(
+        mqtt.password.as_ref().map(|p| p.expose()),
+        Some("mqtt-super-secret")
+    );
+    // SecretString redaction in Debug output
+    let dbg = format!("{mqtt:?}");
+    assert!(!dbg.contains("mqtt-super-secret"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // Metadata-only loader works without MQTT_PW_TEST env var set
+    let (meta_ctrl, _) = load_config_metadata_only(&valid_path).unwrap();
+    assert!(meta_ctrl.mqtt.is_some());
+
+    // 2. Rejects password without username
+    let bad_auth = tmp.path().join("mqtt_bad_auth.json");
+    fs::write(
+        &bad_auth,
+        json!({
+            "mqtt": {
+                "enabled": true,
+                "host": "192.0.2.50",
+                "password": "secret"
+            },
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_auth, |_| None).unwrap_err();
+    assert!(err.contains("mqtt.username"));
+
+    // 3. Rejects empty host when enabled
+    let bad_host = tmp.path().join("mqtt_bad_host.json");
+    fs::write(
+        &bad_host,
+        json!({
+            "mqtt": { "enabled": true, "host": "   " },
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_host, |_| None).unwrap_err();
+    assert!(err.contains("mqtt.host"));
+}
+
+#[test]
+fn test_mqtt_slugify_and_wire_encoding() {
+    assert_eq!(slugify("Compute-1U 01"), "compute_1u_01");
+    assert_eq!(slugify("Fan1A"), "fan1a");
+    assert_eq!(slugify("___"), "unknown");
+
+    // MQTT 3.1.1 Remaining Length boundaries
+    let mut b1 = Vec::new();
+    encode_remaining_length(127, &mut b1).unwrap();
+    assert_eq!(b1, vec![0x7f]);
+
+    let mut b2 = Vec::new();
+    encode_remaining_length(128, &mut b2).unwrap();
+    assert_eq!(b2, vec![0x80, 0x01]);
+
+    let mut b3 = Vec::new();
+    encode_remaining_length(16_384, &mut b3).unwrap();
+    assert_eq!(b3, vec![0x80, 0x80, 0x01]);
+
+    // CONNECT packet structure & CONNACK validation
+    let pkt = build_connect_packet(
+        "dmfc-test",
+        60,
+        "dell_fan_controller/status",
+        "offline",
+        Some("user"),
+        Some("pass"),
+    )
+    .unwrap();
+    assert_eq!(pkt[0], 0x10);
+    assert!(pkt.windows(4).any(|w| w == b"MQTT"));
+
+    assert!(parse_connack(&[0x20, 0x02, 0x00, 0x00]).is_ok());
+    let err = parse_connack(&[0x20, 0x02, 0x00, 0x04]).unwrap_err();
+    assert!(err.contains("bad username or password"));
+}
+
+#[test]
+fn test_mqtt_discovery_payloads_are_valid_ha_schema_and_credential_free() {
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: Some("ha_user".to_string()),
+        password: Some(SecretString::new("mqtt-secret-pw")),
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-test".to_string(),
+        publish_individual_fans: true,
+    };
+
+    let msgs = build_server_discovery_messages(&mqtt_cfg, "compute-1u-01");
+    assert_eq!(msgs.len(), 10);
+
+    for (topic, body) in &msgs {
+        assert!(topic.starts_with("homeassistant/"));
+        assert!(topic.ends_with("/config"));
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert!(parsed["unique_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("dmfc_compute_1u_01_"));
+        assert_eq!(
+            parsed["state_topic"],
+            server_state_topic(&mqtt_cfg, "compute-1u-01")
+        );
+        assert_eq!(parsed["availability_topic"], "dell_fan_controller/status");
+        assert_eq!(parsed["device"]["identifiers"][0], "dmfc_compute_1u_01");
+        assert!(!body.contains("mqtt-secret-pw"));
+        assert!(!body.contains("ha_user"));
+    }
+
+    let (fan_topic, fan_body) = build_fan_discovery_message(&mqtt_cfg, "compute-1u-01", "Fan1A");
+    assert_eq!(
+        fan_topic,
+        "homeassistant/sensor/dmfc_compute_1u_01/fan_fan1a/config"
+    );
+    let fan_json: serde_json::Value = serde_json::from_str(&fan_body).unwrap();
+    assert_eq!(fan_json["unit_of_measurement"], "RPM");
+    assert!(fan_json["value_template"]
+        .as_str()
+        .unwrap()
+        .contains("value_json.fans.fan1a"));
+}
+
+#[test]
+fn test_mqtt_live_mock_broker_connect_discovery_state_and_clean_disconnect() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn read_varint(stream: &mut TcpStream) -> Option<usize> {
+        let mut mult: usize = 1;
+        let mut val: usize = 0;
+        for _ in 0..4 {
+            let mut b = [0u8; 1];
+            stream.read_exact(&mut b).ok()?;
+            val += usize::from(b[0] & 0x7f) * mult;
+            if b[0] & 0x80 == 0 {
+                return Some(val);
+            }
+            mult *= 128;
+        }
+        None
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let broker_handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // 1. Expect CONNECT
+        let mut hdr = [0u8; 1];
+        sock.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x10, "expected MQTT CONNECT");
+        let rem = read_varint(&mut sock).unwrap();
+        let mut connect_body = vec![0u8; rem];
+        sock.read_exact(&mut connect_body).unwrap();
+        // Reply CONNACK (accepted)
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap();
+
+        // 2. Capture all PUBLISH packets until DISCONNECT
+        let mut published: Vec<(String, String, bool)> = Vec::new();
+        let mut saw_disconnect = false;
+        while sock.read_exact(&mut hdr).is_ok() {
+            let ptype = hdr[0] & 0xf0;
+            let retain = (hdr[0] & 0x01) != 0;
+            let Some(len) = read_varint(&mut sock) else {
+                break;
+            };
+            let mut body = vec![0u8; len];
+            if len > 0 && sock.read_exact(&mut body).is_err() {
+                break;
+            }
+            match ptype {
+                0x30 => {
+                    let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let topic = String::from_utf8(body[2..2 + tlen].to_vec()).unwrap();
+                    let payload = String::from_utf8(body[2 + tlen..].to_vec()).unwrap();
+                    published.push((topic, payload, retain));
+                }
+                0xC0 => {
+                    let _ = sock.write_all(&[0xD0, 0x00]); // PINGRESP
+                }
+                0xE0 => {
+                    saw_disconnect = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (published, saw_disconnect)
+    });
+
+    let mut srv = make_server();
+    srv.name = "compute-1u-01".to_string();
+    srv.idrac_host = "198.51.100.77".to_string();
+    srv.idrac_username = "secret_idrac_user".to_string();
+    srv.idrac_password = SecretString::new("secret_idrac_pw");
+
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "127.0.0.1".to_string(),
+        port,
+        username: Some("ha".to_string()),
+        password: Some(SecretString::new("mqtt_pw")),
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-integration-test".to_string(),
+        publish_individual_fans: true,
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (publisher, mqtt_handle) =
+        spawn_mqtt_publisher(mqtt_cfg, vec![srv.clone()], Arc::clone(&stop));
+
+    // Produce a real HostTickSnapshot via control_server_with_snapshot
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_next, snap) =
+        control_server_with_snapshot(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1000.0)
+            .unwrap();
+    publisher.publish_tick(&srv.name, &snap, srv.emergency_threshold_c);
+
+    // Give background thread time to connect, publish discovery + state, then stop cleanly
+    std::thread::sleep(Duration::from_millis(350));
+    stop.store(true, Ordering::SeqCst);
+    mqtt_handle.join().unwrap();
+
+    let (published, saw_disconnect) = broker_handle.join().unwrap();
+    assert!(saw_disconnect, "expected clean MQTT DISCONNECT on shutdown");
+
+    // Verify availability online -> offline (both retained)
+    assert!(published
+        .iter()
+        .any(|(t, p, r)| t == "dell_fan_controller/status" && p == "online" && *r));
+    assert!(published
+        .iter()
+        .any(|(t, p, r)| t == "dell_fan_controller/status" && p == "offline" && *r));
+
+    // Verify base + dynamic fan discovery configs were published retained
+    assert!(published
+        .iter()
+        .any(|(t, _, r)| { t == "homeassistant/sensor/dmfc_compute_1u_01/cpu_temp/config" && *r }));
+    assert!(published.iter().any(|(t, _, r)| {
+        t == "homeassistant/binary_sensor/dmfc_compute_1u_01/emergency/config" && *r
+    }));
+    assert!(published
+        .iter()
+        .any(|(t, _, r)| { t == "homeassistant/sensor/dmfc_compute_1u_01/fan_fan1/config" && *r }));
+
+    // Verify retained state JSON & strict credential redaction
+    let state_payload = published
+        .iter()
+        .find(|(t, _, r)| t == "dell_fan_controller/servers/compute_1u_01/state" && *r)
+        .map(|(_, p, _)| p.clone())
+        .expect("expected retained server state publish");
+    let state_json: serde_json::Value = serde_json::from_str(&state_payload).unwrap();
+    assert_eq!(state_json["cpu_temp_c"], 58);
+    assert_eq!(state_json["inlet_temp_c"], 23);
+    assert_eq!(state_json["exhaust_temp_c"], 31);
+    assert_eq!(state_json["fan_pct"], 15);
+    assert_eq!(state_json["fans"]["fan1"], 3600);
+    assert_eq!(state_json["emergency"], "OFF");
+    assert_eq!(state_json["online"], "ON");
+
+    for (_, payload, _) in &published {
+        assert!(!payload.contains("198.51.100.77"));
+        assert!(!payload.contains("secret_idrac_user"));
+        assert!(!payload.contains("secret_idrac_pw"));
+        assert!(!payload.contains("mqtt_pw"));
+    }
 }

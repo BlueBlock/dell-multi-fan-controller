@@ -6,6 +6,7 @@ use dell_multi_fan_controller::controller::{
     mark_state_for_reinit, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
+use dell_multi_fan_controller::mqtt::spawn_mqtt_publisher;
 use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
@@ -447,9 +448,22 @@ fn main() -> ExitCode {
         })
         .unwrap_or_else(|| controller_config.web_ui_bind.clone());
 
+    let mqtt_env_override = parse_env_bool("MQTT_ENABLED");
+    let active_mqtt_config = controller_config.mqtt.clone().filter(|cfg| {
+        if let Some(enabled_override) = mqtt_env_override {
+            enabled_override
+        } else {
+            cfg.enabled
+        }
+    });
+
     if check_only {
+        let mqtt_desc = match &active_mqtt_config {
+            Some(m) => format!("{}:{}", m.host, m.port),
+            None => "disabled".to_string(),
+        };
         log_line(&format!(
-            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={}",
+            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={} mqtt={mqtt_desc}",
             enabled_servers.len(),
             controller_config.loop_interval_seconds,
             controller_config.command_timeout_seconds,
@@ -530,6 +544,17 @@ fn main() -> ExitCode {
         (None, None)
     };
 
+    let (mqtt_publisher, mqtt_handle) = if let Some(mqtt_cfg) = active_mqtt_config {
+        let (publisher, handle) = spawn_mqtt_publisher(
+            mqtt_cfg,
+            (*enabled_servers).clone(),
+            Arc::clone(&stop_requested),
+        );
+        (Some(publisher), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&stop_requested)));
     let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
@@ -557,6 +582,7 @@ fn main() -> ExitCode {
         let logger = Arc::clone(&debug_logger);
         let shared_states = Arc::clone(&states);
         let telemetry = telemetry_store.clone();
+        let mqtt_pub = mqtt_publisher.clone();
         let default_timeout = controller_config.command_timeout_seconds;
 
         worker_handles.push(std::thread::spawn(move || {
@@ -603,6 +629,13 @@ fn main() -> ExitCode {
                         } else {
                             true
                         };
+                        if let Some(ref pub_handle) = mqtt_pub {
+                            pub_handle.publish_tick(
+                                &server.name,
+                                &snapshot,
+                                server.emergency_threshold_c,
+                            );
+                        }
                         if let Some(ref store) = telemetry {
                             if let Ok(mut guard) = store.write() {
                                 guard.debug_log_writable = log_writable;
@@ -629,6 +662,9 @@ fn main() -> ExitCode {
                         } else {
                             true
                         };
+                        if let Some(ref pub_handle) = mqtt_pub {
+                            pub_handle.publish_error(&server.name);
+                        }
                         if let Some(ref store) = telemetry {
                             if let Ok(mut guard) = store.write() {
                                 guard.debug_log_writable = log_writable;
@@ -682,6 +718,9 @@ fn main() -> ExitCode {
         controller_config.command_timeout_seconds,
     );
     if let Some(handle) = web_handle {
+        let _ = handle.join();
+    }
+    if let Some(handle) = mqtt_handle {
         let _ = handle.join();
     }
     ExitCode::SUCCESS
