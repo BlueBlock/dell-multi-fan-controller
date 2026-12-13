@@ -44,7 +44,36 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 | **14th-gen+ PowerEdge** (iDRAC9 newer firmware / iDRAC10) | Not supported | Newer firmware rejects raw manual fan writes; consider iDRAC thermal offset / `racadm` profiles instead. |
 
 - **CPU-zone visibility only:** This controller reads iDRAC CPU-zone temperature sensors (`entity 3.x` or `CPU` sensor names). If a chassis holds NVMe drives, HBAs, NICs, or GPUs whose temperatures iDRAC cannot read, validate a conservative static floor (`fan_curve[0]`) against OS-level telemetry (`smartctl`, `nvme smart-log`, `nvidia-smi`).
-- Tested a PowerEdge model or iDRAC firmware version? Please share your findings using the [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) template!
+
+---
+
+## Help Expand Dell Hardware Support (Scrubbed Read-Only Probe)
+
+Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firmware revision, community hardware probes directly improve sensor parsing, entity matching, and firmware quirk handling for everyone.
+
+**Have a Dell PowerEdge server?** Run our built-in, **100% read-only** probe in one command and paste the scrubbed Markdown into a [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml):
+
+**Standalone (no `servers.json` needed):**
+
+```bash
+docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.1.0 \
+  --probe-host 192.0.2.10 --probe-user root
+```
+
+**Or against an existing `servers.json`:**
+
+```bash
+docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller --probe
+# Optional: probe a single named entry
+docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller --probe --server compute-1u-01
+```
+
+> [!NOTE]
+> **Privacy & Safety Guarantees (`--probe` / `--probe-host`):**
+> - **Strictly read-only:** Only runs `mc info`, `fru print 0`, `sdr type temperature`, `sdr type fan`, and Dell's read-only 3rd-party PCIe response query. It **never** changes fan speeds or iDRAC settings.
+> - **Allowlist-filtered & scrubbed:** Automatically drops Dell **Service Tags**, serial numbers, asset tags, manufacturing dates, UUID/GUIDs, MAC addresses, IP addresses, usernames, passwords, internal hostnames (labels become `Host #1`), and raw `stderr` banners.
+> - **Clean stdout for easy sharing:** Progress notes go to `stderr` while only the scrubbed Markdown goes to `stdout` (pipe to a file or clipboard, then visually inspect before pasting into GitHub).
 
 ---
 
@@ -82,7 +111,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.0.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.1.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -117,8 +146,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.0.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.0`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.1.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.1`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -126,13 +155,20 @@ When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-
 ## CLI Options
 
 ```text
-dell-multi-fan-controller [--config <path>] [--check-config] [--version] [--help]
+dell-multi-fan-controller [--config <path>] [--check-config]
+dell-multi-fan-controller --probe [--config <path>] [--server <name>]
+IPMI_PASSWORD='<password>' dell-multi-fan-controller --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]
 ```
 
 | Flag | Description |
 |---|---|
 | `--config <path>` | Path to `servers.json` (overrides `$CONFIG_PATH`; defaults to `/app/config/servers.json`) |
 | `--check-config` | Parse and validate configuration, then exit `0`/`1` without contacting any iDRAC hosts |
+| `--probe` | Run a read-only, scrubbed hardware compatibility probe for servers in `servers.json` (prints Markdown to stdout) |
+| `--server <name>` | Limit `--probe` to a single server entry from `servers.json` |
+| `--probe-host <host>` | Run a standalone read-only, scrubbed probe without a config file (reads password from `$IPMI_PASSWORD`) |
+| `--probe-user <user>` | iDRAC username for `--probe-host` (default: `root`) |
+| `--probe-timeout <sec>` | Per-command IPMI timeout in seconds for `--probe-host` (default: `20`) |
 | `-V`, `--version` | Print binary name and version and exit |
 | `-h`, `--help` | Print usage help and exit |
 

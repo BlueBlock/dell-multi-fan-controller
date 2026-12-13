@@ -10,7 +10,7 @@ Thanks for your interest in improving **dell-multi-fan-controller**! Whether you
 
 - **Bug fixes:** Open a [Bug Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=bug_report.yml) (or find an existing one) and reference it with `Fixes #N` in your pull request. For small typos or obvious single-line fixes, you can open a PR directly.
 - **New features or behavior changes:** Open a [Feature Request](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=feature_request.yml) first and describe the use case in a few sentences before investing time in a large PR. Small, focused proposals get reviewed and merged much faster than broad speculative rewrites.
-- **Hardware / iDRAC reports:** Tested on a specific PowerEdge model or iDRAC firmware version? Use the [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) template so other operators know what works.
+- **Hardware / iDRAC reports:** Tested on a specific PowerEdge model or iDRAC firmware version? Run our built-in read-only scrubbed probe (`--probe-host <ip> --probe-user root` with `IPMI_PASSWORD`, or `--probe` against `servers.json`) and paste the Markdown output into the [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) template so we can expand hardware coverage cleanly.
 
 > **Never share real credentials or private network details** in issues, PRs, fixtures, or logs. Always redact passwords, private IPs, internal hostnames, and personal domains (use [RFC 5737](https://datatracker.ietf.org/doc/html/rfc5737) documentation IPs like `192.0.2.x` and `198.51.100.x`).
 
@@ -45,7 +45,8 @@ docker run --rm dell-multi-fan-controller:local --version
 | `src/config.rs` | JSON config schema, validation, `SecretString` redaction, credential precedence (`env` > `file` > inline), and hex raw-command validation. |
 | `src/ipmi.rs` | `IpmiRunner` trait, `IpmitoolRunner` subprocess execution (`-E` + `IPMI_PASSWORD`, timeout kill/reap), SDR temperature/RPM parsers, and raw fan writes. |
 | `src/controller.rs` | State machine (`ControlMode`, `ServerState`), hysteresis & dwell logic, emergency handling, RPM guard, JSONL `DebugLogger`, and shutdown safety profiles. |
-| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, canary runtime timer, and main entrypoint. |
+| `src/probe.rs` | Read-only hardware compatibility probe (`--probe` / `--probe-host`), allowlist FRU/BMC filtering, defense-in-depth PII/IP/MAC/Service-Tag scrubbing, and Markdown formatting. |
+| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--probe`, `--probe-host`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, canary runtime timer, and main entrypoint. |
 | `tests/controller_tests.rs` | Unit and integration tests using an in-memory `MockIpmi` runner (no live iDRAC required). |
 | `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.21` non-root (`appuser` UID 1000) image. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |

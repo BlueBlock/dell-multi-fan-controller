@@ -1,10 +1,11 @@
-use dell_multi_fan_controller::config::load_config;
+use dell_multi_fan_controller::config::{load_config, FanBand, SecretString, ServerConfig};
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety, control_server, initial_state, log_line, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
+use dell_multi_fan_controller::probe::run_probe;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,9 +28,149 @@ fn wait_interruptible(duration: Duration, stop_flag: &AtomicBool, wake: &(Mutex<
     });
 }
 
+fn print_help() {
+    let name = env!("CARGO_PKG_NAME");
+    let ver = env!("CARGO_PKG_VERSION");
+    println!(
+        "{name} {ver}\n\n\
+Usage:\n  \
+  {name} [--config <path>] [--check-config]\n  \
+  {name} --probe [--config <path>] [--server <name>]\n  \
+  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]\n\n\
+Options:\n  \
+  --config <path>          Path to servers.json (default: $CONFIG_PATH or /app/config/servers.json)\n  \
+  --check-config           Validate configuration and exit without contacting iDRAC hosts\n  \
+  --probe                  Run read-only scrubbed hardware probe for servers in servers.json\n  \
+  --server <name>          Limit --probe to one server name from servers.json\n  \
+  --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
+  --probe-user <user>      iDRAC username for --probe-host (default: root)\n  \
+  --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
+  -V, --version            Print version and exit\n  \
+  -h, --help               Print this help message"
+    );
+}
+
+fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> ExitCode {
+    let password = match std::env::var("IPMI_PASSWORD") {
+        Ok(val) if !val.is_empty() => SecretString::new(val),
+        _ => {
+            eprintln!(
+                "Error: IPMI_PASSWORD environment variable must be set and non-empty for --probe-host."
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let server = ServerConfig {
+        name: "probe".to_string(),
+        enabled: true,
+        idrac_host: host,
+        idrac_username: user,
+        idrac_password: password,
+        hysteresis_down_c: 2,
+        min_step_hold_seconds: 180,
+        emergency_threshold_c: 72,
+        emergency_release_delta_c: 4,
+        reassert_static_every_loops: 10,
+        pre_static_raw_commands: Vec::new(),
+        pre_static_raw_required: false,
+        force_static_mode: false,
+        shutdown_fan_pct: None,
+        max_fan_rpm_guard: None,
+        command_timeout_seconds: Some(timeout_seconds),
+        fan_curve: vec![FanBand {
+            temp_gte_c: 0,
+            fan_pct: 20,
+        }],
+    };
+
+    eprintln!("Running read-only scrubbed hardware probe (timeout={timeout_seconds}s)...");
+    let runner = IpmitoolRunner;
+    let report = run_probe(&runner, &server, timeout_seconds);
+
+    if !report.has_any_data() {
+        eprintln!(
+            "Error: all read-only IPMI probe commands failed. Verify iDRAC reachability, IPMI-over-LAN, and credentials."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    print!("{}", report.to_markdown("Host #1"));
+    eprintln!(
+        "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode {
+    let (controller_config, servers) = match load_config(config_path) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("Fatal config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let targets: Vec<ServerConfig> = if let Some(filter_name) = server_filter {
+        let matched: Vec<_> = servers
+            .into_iter()
+            .filter(|s| s.name == filter_name)
+            .collect();
+        if matched.is_empty() {
+            eprintln!("Error: server '{filter_name}' not found in configuration.");
+            return ExitCode::FAILURE;
+        }
+        matched
+    } else {
+        servers.into_iter().filter(|s| s.enabled).collect()
+    };
+
+    if targets.is_empty() {
+        eprintln!("Error: no enabled servers found to probe.");
+        return ExitCode::FAILURE;
+    }
+
+    let runner = IpmitoolRunner;
+    let mut any_succeeded = false;
+
+    for (idx, server) in targets.iter().enumerate() {
+        let host_label = format!("Host #{}", idx + 1);
+        let timeout = server.effective_timeout(controller_config.command_timeout_seconds);
+        eprintln!(
+            "Running read-only scrubbed hardware probe for {} (timeout={}s)...",
+            host_label, timeout
+        );
+        let report = run_probe(&runner, server, timeout);
+        if report.has_any_data() {
+            any_succeeded = true;
+        }
+        if idx > 0 {
+            println!("\n---\n");
+        }
+        print!("{}", report.to_markdown(&host_label));
+    }
+
+    if !any_succeeded {
+        eprintln!(
+            "Error: all read-only IPMI probe commands failed. Verify iDRAC reachability, IPMI-over-LAN, and credentials."
+        );
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!(
+        "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut check_only = false;
+    let mut probe_config = false;
+    let mut probe_server_filter: Option<String> = None;
+    let mut probe_host: Option<String> = None;
+    let mut probe_user = "root".to_string();
+    let mut probe_timeout: u64 = 20;
     let mut cli_config_path: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -40,37 +181,83 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-h" | "--help" => {
-                println!(
-                    "{} {}\n\nUsage: {} [--check-config] [--config <path>] [--version]\n\nOptions:\n  --config <path>  Path to servers.json (default: $CONFIG_PATH or /app/config/servers.json)\n  --check-config   Validate configuration and exit without contacting iDRAC hosts\n  -V, --version    Print version and exit\n  -h, --help       Print this help message",
-                    env!("CARGO_PKG_NAME"),
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_NAME")
-                );
+                print_help();
                 return ExitCode::SUCCESS;
             }
             "--check-config" => {
                 check_only = true;
+            }
+            "--probe" => {
+                probe_config = true;
+            }
+            "--server" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    probe_server_filter = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --server requires a server name");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--probe-host" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    probe_host = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --probe-host requires an iDRAC host or IP");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--probe-user" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    probe_user = val.clone();
+                } else {
+                    eprintln!("Fatal CLI error: --probe-user requires a username");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--probe-timeout" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(t) if t >= 1 => probe_timeout = t,
+                    _ => {
+                        eprintln!(
+                            "Fatal CLI error: --probe-timeout requires an integer >= 1 (seconds)"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "--config" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
                     cli_config_path = Some(PathBuf::from(val));
                 } else {
-                    log_line("Fatal CLI error: --config requires a file path");
+                    eprintln!("Fatal CLI error: --config requires a file path");
                     return ExitCode::FAILURE;
                 }
             }
             other => {
-                log_line(&format!("Fatal CLI error: unknown argument '{other}'"));
+                eprintln!("Fatal CLI error: unknown argument '{other}'");
                 return ExitCode::FAILURE;
             }
         }
         i += 1;
     }
 
+    if let Some(host) = probe_host {
+        return run_standalone_probe(host, probe_user, probe_timeout);
+    }
+
     let config_path = cli_config_path
         .or_else(|| std::env::var("CONFIG_PATH").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/app/config/servers.json"));
+
+    if probe_config {
+        return run_config_probe(&config_path, probe_server_filter.as_deref());
+    }
+
     log_line(&format!("Loading config: {}", config_path.display()));
 
     let (controller_config, servers) = match load_config(&config_path) {

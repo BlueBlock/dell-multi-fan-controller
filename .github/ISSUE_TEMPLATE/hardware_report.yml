@@ -1,17 +1,26 @@
 name: Hardware Compatibility Report
-description: Share tested Dell PowerEdge & iDRAC firmware compatibility results with the community.
+description: Share scrubbed Dell PowerEdge & iDRAC probe output to help expand hardware support.
 labels: ["hardware-compat"]
 body:
   - type: markdown
     attributes:
       value: |
-        Sharing tested PowerEdge models and iDRAC firmware versions helps other operators know what works out of the box!
-        **Please redact any private IPs, serial numbers, or credentials.**
+        Sharing tested PowerEdge models and iDRAC firmware versions helps improve sensor parsing and hardware coverage for everyone!
+
+        You can generate a **read-only, automatically scrubbed** Markdown report in one command (never modifies fan speeds; drops Service Tags, serial numbers, asset tags, IPs, MACs, and credentials):
+
+        ```bash
+        docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
+          ghcr.io/blueblock/dell-multi-fan-controller:latest \
+          --probe-host 192.0.2.10 --probe-user root
+        ```
+
+        *(Please visually inspect the output before submitting to ensure no private details remain.)*
   - type: input
     id: model
     attributes:
       label: Dell PowerEdge model
-      placeholder: e.g. PowerEdge R730xd / R620 / T430
+      placeholder: e.g. PowerEdge R730xd / R620 / T430 / C6220
     validations:
       required: true
   - type: input
@@ -30,12 +39,19 @@ body:
         - Works with force_static_mode / pre_static_raw_commands
         - Partial / quirks (describe below)
         - Not supported (raw fan control blocked by firmware)
+        - Probe only (haven't run fan control yet)
     validations:
       required: true
+  - type: textarea
+    id: probe_output
+    attributes:
+      label: Scrubbed --probe / --probe-host Markdown output
+      description: Paste the Markdown output from `--probe-host` or `--probe` here (confirm no IPs, serial numbers, or credentials are present).
+      render: markdown
   - type: textarea
     id: notes
     attributes:
       label: Hardware notes & sanitized config tips
-      description: Mention third-party PCIe/NVMe/GPU cards, whether `pre_static_raw_commands` was needed, and any sensor naming quirks.
+      description: Mention third-party PCIe/NVMe/GPU cards, whether `pre_static_raw_commands` was needed, or any fan/sensor quirks.
     validations:
       required: true

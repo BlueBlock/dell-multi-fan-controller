@@ -4,6 +4,14 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-13
+
+### Added
+- Built-in **read-only, scrubbed hardware compatibility probe** (`--probe`, `--server <name>`, `--probe-host <host>`, `--probe-user <user>`, `--probe-timeout <sec>`) to help community users submit sanitized Dell PowerEdge & iDRAC reports without modifying fan speeds or iDRAC settings.
+- Allowlist-first filtering for `mc info` and `fru print 0` (automatically excludes Service Tags, serial numbers, asset tags, manufacturing dates, and UUID/GUIDs) plus a defense-in-depth scrubber that redacts IPv4/IPv6 addresses, MAC addresses, emails, credentials, hostnames, and raw `stderr` errors.
+- Updated `README.md`, `CONTRIBUTING.md`, and `.github/ISSUE_TEMPLATE/hardware_report.yml` with one-line probe commands for community hardware submissions.
+- Added unit tests in `tests/controller_tests.rs` verifying read-only probe behavior and strict privacy scrubbing.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added

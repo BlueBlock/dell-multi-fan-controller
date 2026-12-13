@@ -8,6 +8,7 @@ use dell_multi_fan_controller::controller::{
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
+use dell_multi_fan_controller::probe::{parse_pcie_response_status, run_probe, scrub_text};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -619,4 +620,190 @@ fn test_debug_logger_writes_jsonl_and_handles_errors_gracefully() {
     let mock2 = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
     let res = control_server(&mock2, &srv, &state, 20, &mut bad_logger, 1000.0);
     assert!(res.is_ok());
+}
+
+const SAMPLE_MC_INFO: &str = "\
+Device ID                 : 32
+Device Revision           : 1
+Firmware Revision         : 2.86
+IPMI Version              : 2.0
+Manufacturer ID           : 674
+Manufacturer Name         : DELL Inc
+Product ID                : 256 (0x0100)
+Product Name              : Unknown (0x100)
+Device Available          : yes
+System GUID               : 44454c4c-5300-1039-805a-b7c04f314132
+Aux Firmware Rev Info     :
+    0x00
+    0x00
+    0x00
+    0x00
+";
+
+const SAMPLE_FRU_PRINT: &str = "\
+FRU Device Description : Builtin FRU Device (ID 0)
+ Chassis Type          : Rack Mount Chassis
+ Chassis Part Number   : 0ABCD1
+ Chassis Serial        : CHASSIS-SER-9999
+ Board Mfg Date        : Mon Jan 01 12:00:00 2018
+ Board Mfg             : DELL
+ Board Product         : PowerEdge R730xd
+ Board Serial          : CN0ABC123456789
+ Board Part Number     : 072T6DA03
+ Product Manufacturer  : DELL
+ Product Name          : PowerEdge R730xd
+ Product Version       : 01
+ Product Serial        : 7X9Z1A2
+ Product Asset Tag     : CORP-ASSET-42
+ Product Extra         : owner@example.com 203.0.113.55 aa:bb:cc:dd:ee:ff
+";
+
+#[test]
+fn test_probe_is_strictly_read_only_and_parses_all_fields() {
+    let srv = make_server();
+    let mock = MockIpmi::from_outputs(&[
+        SAMPLE_MC_INFO,
+        SAMPLE_FRU_PRINT,
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 01 00 00\n",
+    ]);
+
+    let report = run_probe(&mock, &srv, 20);
+    assert!(report.has_any_data());
+    assert_eq!(report.succeeded_commands, 5);
+    assert_eq!(report.detected_cpu_temps, vec![54, 58]);
+    assert_eq!(report.all_temp_sensor_count, 4);
+    assert_eq!(report.fan_rpm_count, 3);
+    assert_eq!(report.fan_rpm_min, Some(3480));
+    assert_eq!(report.fan_rpm_max, Some(3720));
+    assert_eq!(
+        report.aux_firmware_rev.as_deref(),
+        Some("0x00 0x00 0x00 0x00")
+    );
+    assert!(report.pcie_response_status.starts_with("disabled / off"));
+
+    // Verify strictly read-only IPMI commands were invoked (no 0x30 0x30 or 0x30 0xce 0x00 writes)
+    let calls = mock.recorded_args();
+    assert_eq!(
+        calls,
+        vec![
+            vec!["mc", "info"],
+            vec!["fru", "print", "0"],
+            vec!["sdr", "type", "temperature"],
+            vec!["sdr", "type", "fan"],
+            vec!["raw", "0x30", "0xce", "0x01", "0x16", "0x05", "0x00", "0x00", "0x00"],
+        ]
+    );
+
+    let md = report.to_markdown("Host #1");
+    assert!(md.contains("PowerEdge R730xd"));
+    assert!(md.contains("2.86"));
+    assert!(md.contains("54C, 58C"));
+    assert!(md.contains("3480–3720 RPM"));
+    assert!(md.contains("disabled / off"));
+}
+
+#[test]
+fn test_probe_scrubs_service_tags_serials_ips_macs_emails_and_credentials() {
+    let mut srv = make_server();
+    srv.name = "dc1-prod-node".to_string();
+    srv.idrac_host = "198.51.100.44".to_string();
+    srv.idrac_username = "ops_ipmi_admin".to_string();
+    srv.idrac_password = SecretString::new("top-secret-pw-99");
+
+    // Inject sensitive values even into allowlisted fields and SDR rows to verify defense in depth.
+    let hostile_fru = format!(
+        "{SAMPLE_FRU_PRINT}\
+ Product Name          : PowerEdge R730xd (198.51.100.44 00:11:22:33:44:55 ops_ipmi_admin top-secret-pw-99)\n"
+    );
+    let hostile_sdr = "\
+Banner: connected to 198.51.100.44 as ops_ipmi_admin
+Temp dc1-prod-node | 0Eh | ok  |  3.1 | 54 degrees C
+";
+
+    let mock = MockIpmi::from_outputs(&[
+        SAMPLE_MC_INFO,
+        &hostile_fru,
+        hostile_sdr,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 00 00 00\n",
+    ]);
+
+    let report = run_probe(&mock, &srv, 20);
+    let md = report.to_markdown("Host #1");
+
+    for forbidden in [
+        "7X9Z1A2",
+        "CN0ABC123456789",
+        "CHASSIS-SER-9999",
+        "CORP-ASSET-42",
+        "44454c4c-5300-1039-805a-b7c04f314132",
+        "owner@example.com",
+        "203.0.113.55",
+        "aa:bb:cc:dd:ee:ff",
+        "198.51.100.44",
+        "00:11:22:33:44:55",
+        "ops_ipmi_admin",
+        "top-secret-pw-99",
+        "dc1-prod-node",
+        "Banner:",
+        "Mon Jan 01",
+    ] {
+        assert!(
+            !md.contains(forbidden),
+            "scrubbed report must not contain '{forbidden}'\n---\n{md}"
+        );
+    }
+
+    // Verify secondary scrubber handles IPv6 and hyphenated MACs too
+    let scrubbed = scrub_text(
+        "host fe80::1234:abcd mac aa-bb-cc-dd-ee-ff mail admin@example.org",
+        &[],
+    );
+    assert!(scrubbed.contains("[REDACTED-IP]"));
+    assert!(scrubbed.contains("[REDACTED-MAC]"));
+    assert!(scrubbed.contains("[REDACTED-EMAIL]"));
+    assert!(!scrubbed.contains("fe80::1234:abcd"));
+    assert!(!scrubbed.contains("aa-bb-cc-dd-ee-ff"));
+    assert!(!scrubbed.contains("admin@example.org"));
+}
+
+#[test]
+fn test_probe_sanitizes_command_errors_without_leaking_stderr_or_ip() {
+    let mut srv = make_server();
+    srv.idrac_host = "198.51.100.99".to_string();
+    srv.idrac_username = "ops_admin".to_string();
+
+    let mock = MockIpmi::from_results(vec![
+        Err("ipmitool failed rc=1 stderr=Error: Unable to establish IPMI v2 / RMCP+ session to 198.51.100.99 for user ops_admin"),
+        Err("ipmitool timed out after 20s cmd=ipmitool -I lanplus -H 198.51.100.99 -U ops_admin -E fru print 0"),
+        Ok(POWERED_OFF_TEMP_SDR),
+        Ok(""),
+        Err("ipmitool failed rc=1 stderr=Unable to send RAW command (rsp=0xc1)"),
+    ]);
+
+    let report = run_probe(&mock, &srv, 20);
+    assert!(report.has_any_data());
+    let md = report.to_markdown("Host #1");
+
+    assert!(md.contains("command failed (rc=1)"));
+    assert!(md.contains("timed out"));
+    assert!(md.contains("controller would skip host as powered off"));
+    assert!(md.contains("No Reading"));
+    assert!(!md.contains("198.51.100.99"));
+    assert!(!md.contains("ops_admin"));
+    assert!(!md.contains("RMCP+ session"));
+}
+
+#[test]
+fn test_probe_pcie_response_parser() {
+    assert!(
+        parse_pcie_response_status(" 16 05 00 00 00 05 00 01 00 00 ").starts_with("disabled / off")
+    );
+    assert!(
+        parse_pcie_response_status("16 05 00 00 00 05 00 00 00 00").starts_with("enabled / active")
+    );
+    assert_eq!(parse_pcie_response_status("aa bb cc"), "raw: aa bb cc");
+    assert_eq!(parse_pcie_response_status(""), "unrecognized response");
 }
