@@ -110,12 +110,42 @@ body {
 .brand-icon {
   width: 38px;
   height: 38px;
+  padding: 0;
   border-radius: 10px;
   background: var(--accent-soft);
   border: 1px solid rgba(56, 189, 248, 0.25);
   display: grid;
   place-items: center;
   color: var(--accent);
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.brand-icon:hover {
+  border-color: var(--accent);
+  transform: scale(1.04);
+}
+
+.brand-icon:active {
+  transform: scale(0.97);
+}
+
+.brand-icon:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[data-animations="off"] .brand-icon {
+  background: var(--surface-2);
+  border-style: dashed;
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+}
+
+[data-animations="off"] .brand-icon svg,
+[data-animations="off"] .fan-rotor,
+[data-animations="off"] .live-dot {
+  animation: none !important;
 }
 
 .brand-icon svg {
@@ -764,15 +794,15 @@ body {
 <div class="app-shell">
   <header class="topbar">
     <div class="brand">
-      <div class="brand-icon" aria-hidden="true">
-        <svg viewBox="0 0 64 64" fill="currentColor">
+      <button type="button" class="brand-icon" id="btn-animations" aria-pressed="false" aria-label="Pause fan animations" title="Pause fan animations (low-bandwidth / RDP mode)">
+        <svg viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">
           <circle cx="32" cy="32" r="7"/>
           <path d="M32 6c9 0 14 7 11 15-2 5-6 6-11 4-2-7-4-19 0-19z"/>
           <path d="M58 32c0 9-7 14-15 11-5-2-6-6-4-11 7-2 19-4 19 0z"/>
           <path d="M32 58c-9 0-14-7-11-15 2-5 6-6 11-4 2 7 4 19 0 19z"/>
           <path d="M6 32c0-9 7-14 15-11 5 2 6 6 4 11-7 2-19 4-19 0z"/>
         </svg>
-      </div>
+      </button>
       <div>
         <div class="brand-title">
           <h1>dell-multi-fan-controller</h1>
@@ -784,6 +814,7 @@ body {
           <span id="conn-label">Connecting...</span>
           <span>·</span>
           <span id="uptime-label">Uptime --</span>
+          <span id="anim-paused-note" style="display:none">· Animations paused</span>
         </div>
       </div>
     </div>
@@ -914,7 +945,8 @@ body {
   let refreshTimer = null;
 
   // Theme initialization (Dark Mode default; supports ?theme=light|dark)
-  const urlTheme = new URLSearchParams(window.location.search).get("theme");
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlTheme = urlParams.get("theme");
   const savedTheme = (urlTheme === "light" || urlTheme === "dark")
     ? urlTheme
     : (localStorage.getItem("dmfc-theme") || "dark");
@@ -931,6 +963,40 @@ body {
     const cur = document.documentElement.getAttribute("data-theme");
     applyTheme(cur === "dark" ? "light" : "dark");
   });
+
+  // Fan animation toggle (persisted across reloads & app restarts; honors prefers-reduced-motion)
+  const urlAnim = urlParams.get("anim");
+  const prefersReduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const savedAnim = (urlAnim === "on" || urlAnim === "off")
+    ? urlAnim
+    : (localStorage.getItem("dmfc-animations") || (prefersReduced ? "off" : "on"));
+  applyAnimations(savedAnim, urlAnim !== "on" && urlAnim !== "off");
+
+  function applyAnimations(state, persist = true) {
+    const paused = state === "off";
+    document.documentElement.setAttribute("data-animations", paused ? "off" : "on");
+    if (persist) {
+      try { localStorage.setItem("dmfc-animations", paused ? "off" : "on"); } catch (_) {}
+    }
+    const btn = document.getElementById("btn-animations");
+    if (btn) {
+      btn.setAttribute("aria-pressed", paused ? "true" : "false");
+      btn.setAttribute("aria-label", paused ? "Resume fan animations" : "Pause fan animations");
+      btn.title = paused
+        ? "Resume fan animations"
+        : "Pause fan animations (low-bandwidth / RDP mode)";
+    }
+    const note = document.getElementById("anim-paused-note");
+    if (note) note.style.display = paused ? "inline" : "none";
+  }
+
+  const btnAnim = document.getElementById("btn-animations");
+  if (btnAnim) {
+    btnAnim.addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-animations");
+      applyAnimations(cur === "off" ? "on" : "off", true);
+    });
+  }
 
   function esc(str) {
     return String(str ?? "")

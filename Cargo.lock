@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "dell-multi-fan-controller"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "ctrlc",
  "jiff",

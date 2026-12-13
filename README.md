@@ -52,7 +52,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on port **`8080`** (enabled by default):
 
 - **Dark Mode default + Light Mode toggle** (persisted in `localStorage`, or pass `?theme=light` / `?theme=dark`).
-- **Animated SVG Fan Array:** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`.
+- **Animated SVG Fan Array (with Low-Bandwidth / RDP Toggle):** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`. Click the top-left **fan icon** at any time to pause/resume all CSS fan & pulse animations (persisted across reloads and container restarts via `localStorage`; automatically honors `prefers-reduced-motion` and `?anim=off`).
 - **Interactive Fan Curve & History Charts:** Stepped temperature-to-duty curve with live operating-point marker, plus hoverable `15m` / `1h` / `6h` / `24h` CPU/inlet/fan-duty charts (pre-seeded from JSONL logs on startup).
 - **Live Warnings, Adaptive Anti-Hunting & Tuning Hints:** Highlights thermal emergencies, RPM-guard reasserts, direction-reversal band hunting (`DAMP L1`/`L2` badge + inline copy-paste curve tuning suggestions), IPMI errors, and unwritable `/logs` directories.
 - **Prometheus `/metrics` & Liveness `/healthz`:** Scrape `GET /metrics` directly from Prometheus/Grafana (`dmfc_*` gauges & counters, strictly credential-free) and point container/uptime monitors at `GET /healthz` (`200` when the control loop is actively progressing, `503` if stale).
@@ -63,7 +63,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.1 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.2 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -157,7 +157,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.4.1 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.4.2 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -221,7 +221,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.2
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -258,7 +258,7 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.4.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y.Z`** (e.g. `:1.4.2`) — Exact immutable version pin. **Recommended for production/homelab stability.**
 - **`:X.Y`** (e.g. `:1.4`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
