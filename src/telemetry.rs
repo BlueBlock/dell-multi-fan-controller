@@ -1,4 +1,7 @@
-use crate::advisor::{compute_curve_advice, CurveAdvice, ThermalSample};
+use crate::advisor::{
+    compute_curve_advice, compute_thermal_health_hints, CurveAdvice, ThermalHealthHint,
+    ThermalHealthSample, ThermalSample,
+};
 use crate::config::{ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
 use crate::probe::sanitize_command_error;
@@ -6,12 +9,22 @@ use crate::summary::{discover_log_files, LogSummary};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
 const MAX_HISTORY_POINTS_PER_HOST: usize = 2_880; // 24h at 30s intervals
 const MAX_FLEET_EVENTS: usize = 200;
+const LIVE_HEALTH_HINT_WINDOW_SECONDS: f64 = 14_400.0; // trailing 4h window so hints clear after maintenance
+
+pub fn compute_socket_skew_c(cpu_temps_c: &BTreeMap<String, i32>) -> Option<i32> {
+    if cpu_temps_c.len() < 2 {
+        return None;
+    }
+    let min_t = *cpu_temps_c.values().min()?;
+    let max_t = *cpu_temps_c.values().max()?;
+    Some(max_t - min_t)
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FanReading {
@@ -39,6 +52,8 @@ pub struct HistoryPoint {
     pub mode: String,
     pub reason: String,
     pub cpu_temp_c: Option<i32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cpu_temps_c: BTreeMap<String, i32>,
     pub inlet_temp_c: Option<i32>,
     pub exhaust_temp_c: Option<i32>,
     pub fan_pct: Option<u8>,
@@ -65,6 +80,7 @@ pub struct HostTickSnapshot {
     pub reason: String,
     pub cpu_temp_c: Option<i32>,
     pub cpu_temps: Vec<i32>,
+    pub cpu_temps_c: BTreeMap<String, i32>,
     pub inlet_temp_c: Option<i32>,
     pub exhaust_temp_c: Option<i32>,
     pub fan_pct: u8,
@@ -94,6 +110,8 @@ pub struct LiveHostSnapshot {
     pub last_updated_epoch: f64,
     pub cpu_temp_c: Option<i32>,
     pub cpu_temps: Vec<i32>,
+    pub cpu_temps_c: BTreeMap<String, i32>,
+    pub cpu_socket_skew_c: Option<i32>,
     pub inlet_temp_c: Option<i32>,
     pub exhaust_temp_c: Option<i32>,
     pub fan_pct: u8,
@@ -115,6 +133,7 @@ pub struct LiveHostSnapshot {
     pub inlet_boost_active: bool,
     pub control_strategy: String,
     pub curve_advice: Option<CurveAdvice>,
+    pub thermal_health_hints: Vec<ThermalHealthHint>,
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
     pub force_static_mode: bool,
@@ -147,6 +166,8 @@ impl LiveHostSnapshot {
             last_updated_epoch: 0.0,
             cpu_temp_c: None,
             cpu_temps: Vec::new(),
+            cpu_temps_c: BTreeMap::new(),
+            cpu_socket_skew_c: None,
             inlet_temp_c: None,
             exhaust_temp_c: None,
             fan_pct,
@@ -168,6 +189,7 @@ impl LiveHostSnapshot {
             inlet_boost_active: false,
             control_strategy: server.control_strategy.as_str().to_string(),
             curve_advice: None,
+            thermal_health_hints: Vec::new(),
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
             force_static_mode: server.force_static_mode,
@@ -282,6 +304,30 @@ impl LiveHostSnapshot {
         }
         self.history.push_back(point);
     }
+
+    pub fn recompute_thermal_health_hints(&mut self) {
+        let newest_epoch = self.history.iter().map(|p| p.epoch).fold(0.0_f64, f64::max);
+        let cutoff = if newest_epoch > LIVE_HEALTH_HINT_WINDOW_SECONDS {
+            newest_epoch - LIVE_HEALTH_HINT_WINDOW_SECONDS
+        } else {
+            0.0
+        };
+        let samples: Vec<ThermalHealthSample> = self
+            .history
+            .iter()
+            .filter(|pt| pt.epoch >= cutoff)
+            .filter_map(|pt| {
+                Some(ThermalHealthSample {
+                    epoch: pt.epoch,
+                    cpu_temp_c: pt.cpu_temp_c?,
+                    cpu_temps_c: pt.cpu_temps_c.clone(),
+                    inlet_temp_c: pt.inlet_temp_c,
+                    fan_pct: pt.fan_pct,
+                })
+            })
+            .collect();
+        self.thermal_health_hints = compute_thermal_health_hints(&samples);
+    }
 }
 
 #[derive(Debug)]
@@ -387,12 +433,22 @@ impl TelemetryState {
                     .unwrap_or_default()
                     .to_string();
 
+                let mut cpu_temps_c = BTreeMap::new();
+                if let Some(Value::Object(map)) = obj.get("cpu_temps_c") {
+                    for (k, v) in map {
+                        if let Some(t) = v.as_i64() {
+                            cpu_temps_c.insert(k.clone(), t as i32);
+                        }
+                    }
+                }
+
                 let pt = HistoryPoint {
                     ts,
                     epoch,
                     mode,
                     reason,
                     cpu_temp_c: obj.get("temp_c").and_then(Value::as_i64).map(|v| v as i32),
+                    cpu_temps_c,
                     inlet_temp_c: obj
                         .get("inlet_temp_c")
                         .and_then(Value::as_i64)
@@ -418,6 +474,9 @@ impl TelemetryState {
 
                 self.servers[idx].push_history(pt);
             }
+        }
+        for host in &mut self.servers {
+            host.recompute_thermal_health_hints();
         }
     }
 
@@ -446,6 +505,8 @@ impl TelemetryState {
             host.last_updated_epoch = now_epoch;
             host.cpu_temp_c = tick.cpu_temp_c;
             host.cpu_temps = tick.cpu_temps;
+            host.cpu_socket_skew_c = compute_socket_skew_c(&tick.cpu_temps_c);
+            host.cpu_temps_c = tick.cpu_temps_c.clone();
             host.inlet_temp_c = tick.inlet_temp_c;
             host.exhaust_temp_c = tick.exhaust_temp_c;
             host.fan_pct = tick.fan_pct;
@@ -470,6 +531,7 @@ impl TelemetryState {
                 mode: tick.mode.clone(),
                 reason: tick.reason.clone(),
                 cpu_temp_c: tick.cpu_temp_c,
+                cpu_temps_c: tick.cpu_temps_c,
                 inlet_temp_c: tick.inlet_temp_c,
                 exhaust_temp_c: tick.exhaust_temp_c,
                 fan_pct: if tick.mode == "skip" {
@@ -485,6 +547,7 @@ impl TelemetryState {
                 max_fan_rpm: tick.max_fan_rpm,
             });
             host.recompute_warnings();
+            host.recompute_thermal_health_hints();
         }
 
         if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
@@ -544,6 +607,7 @@ impl TelemetryState {
                 mode: "error".to_string(),
                 reason: "ipmi-error".to_string(),
                 cpu_temp_c: None,
+                cpu_temps_c: BTreeMap::new(),
                 inlet_temp_c: None,
                 exhaust_temp_c: None,
                 fan_pct: None,
@@ -819,6 +883,29 @@ impl TelemetryState {
             }
         }
 
+        out.push_str("# HELP dmfc_server_cpu_sensor_temp_celsius Individual CPU socket/sensor temperature reported by iDRAC.\n");
+        out.push_str("# TYPE dmfc_server_cpu_sensor_temp_celsius gauge\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            for (sensor, temp) in &host.cpu_temps_c {
+                out.push_str(&format!(
+                    "dmfc_server_cpu_sensor_temp_celsius{{server=\"{srv_label}\",sensor=\"{}\"}} {temp}\n",
+                    prom_escape(sensor)
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_cpu_socket_skew_celsius Temperature spread (max - min) across CPU sockets on multi-socket hosts.\n");
+        out.push_str("# TYPE dmfc_server_cpu_socket_skew_celsius gauge\n");
+        for host in &self.servers {
+            if let Some(skew) = host.cpu_socket_skew_c {
+                out.push_str(&format!(
+                    "dmfc_server_cpu_socket_skew_celsius{{server=\"{}\"}} {skew}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
         out.push_str(
             "# HELP dmfc_server_inlet_temp_celsius Inlet/ambient temperature reported by iDRAC.\n",
         );
@@ -1015,6 +1102,9 @@ impl TelemetryState {
                 rec.insert("reason".into(), json!(pt.reason));
                 if let Some(v) = pt.cpu_temp_c {
                     rec.insert("temp_c".into(), json!(v));
+                }
+                if !pt.cpu_temps_c.is_empty() {
+                    rec.insert("cpu_temps_c".into(), json!(pt.cpu_temps_c));
                 }
                 if let Some(v) = pt.inlet_temp_c {
                     rec.insert("inlet_temp_c".into(), json!(v));

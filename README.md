@@ -23,7 +23,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Concurrent per-host polling:** Each enabled server runs on its own independent worker thread so a slow WAN iDRAC or unreachable host timeout never stalls thermal reactions on healthy local hosts.
 - **Per-host multi-band curves:** Map CPU-zone temperatures to exact static fan percentages per server.
 - **Smart anti-oscillation, predictive cooling & optional PID mode:** Step up **immediately** on heat spikes (with optional `predictive_lead_seconds` `dT/dt` lead-ahead and `inlet_temp_boost_threshold_c` ambient room protection); step down only after **both** hysteresis and dwell are satisfied (with optional `max_step_down_bands`, automatic `auto_damp_hunting: true`, and an optional hands-free bounded **Target-Temp PID** mode `control_strategy: "pid"`).
-- **Self-learning Curve Advisor & zero-downtime hot-reload:** Learns each server's observed thermal envelope and cooling gain to suggest a tailored copy-paste 5-band curve in the Web UI & `--summarize-log`, and automatically hot-reloads validated `servers.json` curve edits in-place (`config_watch_seconds: 15`) with zero downtime or lost chart history.
+- **Self-learning Curve Advisor, per-CPU socket diagnostics & zero-downtime hot-reload:** Surfaces individual CPU socket temperatures (`CPU1`, `CPU2`, ...) and socket skew (`Δ°C`) in the Web UI, JSONL, and Prometheus with zero extra IPMI calls, flags sustained socket skew (`>= 10°C`) or high thermal rise under load as a calm informational maintenance hint, suggests copy-paste 5-band curves from real telemetry, and hot-reloads validated `servers.json` curve edits in-place (`config_watch_seconds: 15`) with zero downtime.
 - **Built-in alert webhooks:** Optional zero-dependency HTTP `POST` webhooks (`generic`, `ntfy`, `gotify`) with cooldown deduplication for thermal emergencies, RPM-guard events, prolonged IPMI outages, and HA failover/failback.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
@@ -57,6 +57,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 - **Dark Mode default + Light Mode toggle** (persisted in `localStorage`, or pass `?theme=light` / `?theme=dark`).
 - **Animated SVG Fan Array (with Low-Bandwidth / RDP Toggle):** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`. Animations spin **on by default**; click the top-left **fan icon** at any time to smoothly pause/resume all fan & pulse animations (persisted across reloads and container restarts via `localStorage`; also supports `?anim=off`).
 - **Interactive Fan Curve & History Charts:** Stepped temperature-to-duty curve with live operating-point marker, plus hoverable `15m` / `1h` / `6h` / `24h` CPU/inlet/fan-duty charts (pre-seeded from JSONL logs on startup).
+- **Per-CPU Socket Readout & Informational Thermal Health Hints:** Multi-socket hosts display each CPU socket temperature and spread (`CPU1 67°C · CPU2 59°C · Δ8°C`) right in the server card using data already returned by `ipmitool` (zero extra IPMI calls), while keeping `max(cpu_temps)` as the fan control metric. If sustained median socket skew (`>= 10°C`) or high CPU-to-inlet rise under heavy fan duty persists for `>= 30m`, a subtle informational maintenance hint (never an alarm) is shown in the Web UI and `--summarize-log`.
 - **Live Warnings, Adaptive Anti-Hunting & Tuning Hints:** Highlights thermal emergencies, RPM-guard reasserts, direction-reversal band hunting (`DAMP L1`/`L2` badge + inline copy-paste curve tuning suggestions), IPMI errors, and unwritable `/logs` directories.
 - **Prometheus `/metrics` & Liveness `/healthz`:** Scrape `GET /metrics` directly from Prometheus/Grafana (`dmfc_*` gauges & counters, strictly credential-free) and point container/uptime monitors at `GET /healthz` (`200` when the control loop is actively progressing, `503` if stale).
 - **One-Click "Review & Submit to GitHub":** Runs a read-only scrubbed probe or history summary right in the browser, lets you review/edit every line, requires explicit confirmation, and opens a pre-filled GitHub issue (no GitHub tokens stored in the container).
@@ -66,7 +67,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.7.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.8.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -79,7 +80,7 @@ When the built-in HTTP server is enabled (default `:8080`), it exposes strictly 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, CPU/inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
+| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, max & per-socket CPU temps `dmfc_server_cpu_sensor_temp_celsius`, `dmfc_server_cpu_socket_skew_celsius`, inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
 | `GET /healthz` | Loop-liveness JSON probe (`200 OK` when active/starting; `503 Service Unavailable` if stale past `max(loop_interval * 4, max_host_timeout * 2, 120)`s) |
 | `GET /api/status` | Sanitized live JSON fleet & per-server snapshot (no iDRAC IPs, usernames, or passwords) |
 
@@ -210,7 +211,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.7.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.8.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -230,7 +231,7 @@ docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller \
   --config /app/config/servers.json
 ```
 
-This automatically reads rotated backups (`.1`, `.2`, ...), anonymizes server names (`Host #1`, `Host #2`), omits all IPs/credentials, and reports CPU/inlet/exhaust temperature percentiles, fan % & RPM ranges, band residency, hunting rate, and sanitized curve profiles.
+This automatically reads rotated backups (`.1`, `.2`, ...), anonymizes server names (`Host #1`, `Host #2`), omits all IPs/credentials, and reports CPU/per-socket/inlet/exhaust temperature percentiles, fan % & RPM ranges, band residency, hunting rate, thermal maintenance hints, and sanitized curve profiles.
 
 > [!NOTE]
 > **Privacy & Safety Guarantees (`--probe` / `--probe-host`):**
@@ -274,7 +275,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.7.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.8.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -311,8 +312,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.7.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.7`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.8.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.8`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -390,7 +391,7 @@ flowchart TD
 
 **JSONL (`debug_log_path`):**
 ```json
-{"band_floor_c":56,"band_index":1,"exhaust_temp_c":31,"fan_pct":12,"inlet_temp_c":23,"max_fan_rpm":3720,"mode":"static","reason":"band up","server":"compute-1u-01","temp_c":58,"ts":"2026-12-13 12:00:31"}
+{"band_floor_c":56,"band_index":1,"cpu_temps_c":{"CPU1":58,"CPU2":54},"exhaust_temp_c":31,"fan_pct":12,"inlet_temp_c":23,"max_fan_rpm":3720,"mode":"static","reason":"band up","server":"compute-1u-01","temp_c":58,"ts":"2026-12-13T12:00:31-05:00"}
 ```
 
 ---

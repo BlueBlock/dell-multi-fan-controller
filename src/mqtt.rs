@@ -8,7 +8,7 @@
 
 use crate::config::{MqttConfig, ServerConfig};
 use crate::controller::log_line;
-use crate::telemetry::HostTickSnapshot;
+use crate::telemetry::{compute_socket_skew_c, HostTickSnapshot};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
@@ -427,6 +427,8 @@ impl MqttPublisher {
 
         let payload = json!({
             "cpu_temp_c": snapshot.cpu_temp_c,
+            "cpu_temps_c": snapshot.cpu_temps_c,
+            "cpu_socket_skew_c": compute_socket_skew_c(&snapshot.cpu_temps_c),
             "inlet_temp_c": snapshot.inlet_temp_c,
             "exhaust_temp_c": snapshot.exhaust_temp_c,
             "fan_pct": if is_active { Some(snapshot.fan_pct) } else { None },

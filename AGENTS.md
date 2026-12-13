@@ -35,3 +35,4 @@ docker run --rm dell-multi-fan-controller:local --version
 - **Schema backward compatibility (`v1.x`):** Keep existing `servers.json` configs working — including inline `idrac_password`, optional `shutdown_fan_pct`, explicit `force_static_mode`, and unknown/comment JSON fields.
 - **Thermal safety & test coverage:** Every change to SDR parsing, band hysteresis/dwell logic, emergency fallback, RPM guard, or shutdown safety must include unit/integration tests in `tests/controller_tests.rs` using `MockIpmi`.
 - **Keep dependencies minimal:** Prefer pure-Rust crates and stdlib so musl/Alpine builds stay small (~25 MB) and fast.
+- **Keep README Web UI screenshots current:** Before cutting any release, re-capture `docs/images/webui-dark.png` and `docs/images/webui-light.png` from `--demo-ui` so the embedded version badge and UI features in `README.md` always match the current release.

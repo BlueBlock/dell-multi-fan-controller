@@ -1,5 +1,6 @@
 use dell_multi_fan_controller::advisor::{
-    compute_curve_advice, estimate_cooling_gain_c_per_pct, to_fan_bands, ThermalSample,
+    compute_curve_advice, compute_thermal_health_hints, estimate_cooling_gain_c_per_pct,
+    to_fan_bands, ThermalHealthSample, ThermalSample,
 };
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControlStrategy,
@@ -17,7 +18,7 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
+    build_ipmitool_args, parse_fan_rpms, parse_temperature_sensors, parse_temperatures, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
     build_connect_packet, build_fan_discovery_message, build_server_discovery_messages,
@@ -2854,4 +2855,264 @@ fn test_v17_config_parsing_pid_predictive_inlet_and_webhooks() {
     assert_eq!(servers[0].fan_curve.len(), 2);
     assert_eq!(servers[0].fan_curve[0].fan_pct, 12);
     assert_eq!(servers[0].fan_curve[1].fan_pct, 55);
+}
+
+#[test]
+fn test_parse_temperature_sensors_normalizes_dell_sockets_and_disambiguates() {
+    // 1. Standard Dell PowerEdge dual-socket generic "Temp" sensors with entities 3.1 / 3.2
+    let (cpu_sensors, all_temps) = parse_temperature_sensors(SAMPLE_TEMP_SDR);
+    assert_eq!(
+        cpu_sensors,
+        vec![("CPU1".to_string(), 54), ("CPU2".to_string(), 58)]
+    );
+    assert_eq!(all_temps.len(), 4);
+
+    // 2. Named iDRAC9-style CPU sensors stay intact
+    let named_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 22 degrees C
+CPU1 Temp        | 0Eh | ok  |  3.1 | 50 degrees C
+CPU2 Temp        | 0Fh | ok  |  3.2 | 61 degrees C
+";
+    let (named_cpu, _) = parse_temperature_sensors(named_sdr);
+    assert_eq!(
+        named_cpu,
+        vec![("CPU1 Temp".to_string(), 50), ("CPU2 Temp".to_string(), 61)]
+    );
+
+    // 3. Duplicate non-generic CPU names are deterministically disambiguated
+    let dup_sdr = "\
+CPU Temp         | 0Eh | ok  |  3.1 | 52 degrees C
+CPU Temp         | 0Fh | ok  |  3.2 | 64 degrees C
+";
+    let (dup_cpu, _) = parse_temperature_sensors(dup_sdr);
+    assert_eq!(
+        dup_cpu,
+        vec![
+            ("CPU Temp 1".to_string(), 52),
+            ("CPU Temp 2".to_string(), 64)
+        ]
+    );
+
+    // 4. Powered-off server with no active CPU readings
+    let (off_cpu, _) = parse_temperature_sensors(POWERED_OFF_TEMP_SDR);
+    assert!(off_cpu.is_empty());
+}
+
+#[test]
+fn test_per_cpu_temps_exposed_in_jsonl_status_and_prometheus_metrics() {
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("telemetry.jsonl");
+    let srv = make_server();
+
+    let dual_socket_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 23 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 35 degrees C
+Temp             | 0Eh | ok  |  3.1 | 67 degrees C
+Temp             | 0Fh | ok  |  3.2 | 59 degrees C
+";
+    let runner = MockIpmi::from_outputs(&[dual_socket_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(Some(log_path.to_string_lossy().to_string()));
+    let state = initial_state(&srv);
+
+    let (_next, snap) =
+        control_server_with_snapshot(&runner, &srv, &state, 20, &mut logger, 1_700_000_000.0)
+            .unwrap();
+
+    // Control metric remains max(cpu_temps) = 67C (Band 2 -> 25%)
+    assert_eq!(snap.cpu_temp_c, Some(67));
+    assert_eq!(snap.fan_pct, 25);
+    assert_eq!(snap.cpu_temps_c.get("CPU1"), Some(&67));
+    assert_eq!(snap.cpu_temps_c.get("CPU2"), Some(&59));
+
+    // Verify JSONL contains cpu_temps_c alongside temp_c
+    let content = fs::read_to_string(&log_path).unwrap();
+    let row: serde_json::Value = serde_json::from_str(content.lines().next().unwrap()).unwrap();
+    assert_eq!(row["temp_c"], 67);
+    assert_eq!(row["cpu_temps_c"]["CPU1"], 67);
+    assert_eq!(row["cpu_temps_c"]["CPU2"], 59);
+
+    // Verify TelemetryState (/api/status & /metrics)
+    let ctrl = ControllerConfig {
+        loop_interval_seconds: 30,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        debug_log_path: None,
+        debug_log_max_mb: 10,
+        debug_log_max_files: 3,
+        debug_log_mode: DebugLogMode::All,
+        web_ui_enabled: true,
+        web_ui_bind: "127.0.0.1:8080".to_string(),
+        config_watch_seconds: 0,
+        mqtt: None,
+        ha: HaConfig::default(),
+        webhooks: Vec::new(),
+    };
+    let mut telemetry =
+        TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1_699_999_900.0, false);
+    telemetry.record_tick(&srv.name, snap, 1_700_000_000.0);
+
+    let status = telemetry.status_json(1_700_000_005.0);
+    let host_json = &status["servers"][0];
+    assert_eq!(host_json["cpu_temp_c"], 67);
+    assert_eq!(host_json["cpu_temps_c"]["CPU1"], 67);
+    assert_eq!(host_json["cpu_temps_c"]["CPU2"], 59);
+    assert_eq!(host_json["cpu_socket_skew_c"], 8);
+    assert_eq!(
+        host_json["thermal_health_hints"].as_array().unwrap().len(),
+        0
+    );
+
+    let metrics = telemetry.prometheus_metrics(1_700_000_005.0);
+    assert!(metrics.contains(
+        "dmfc_server_cpu_sensor_temp_celsius{server=\"test-server\",sensor=\"CPU1\"} 67"
+    ));
+    assert!(metrics.contains(
+        "dmfc_server_cpu_sensor_temp_celsius{server=\"test-server\",sensor=\"CPU2\"} 59"
+    ));
+    assert!(metrics.contains("dmfc_server_cpu_socket_skew_celsius{server=\"test-server\"} 8"));
+    assert!(!metrics.contains("192.0.2.10"));
+    assert!(!metrics.contains("secret-password"));
+}
+
+#[test]
+fn test_thermal_health_hint_sustained_socket_skew_thresholds() {
+    use std::collections::BTreeMap;
+
+    // 1. 8C skew over 45 minutes -> below conservative 10C threshold -> 0 hints
+    let mild_skew: Vec<ThermalHealthSample> = (0..16)
+        .map(|i| ThermalHealthSample {
+            epoch: 1_700_000_000.0 + (i as f64) * 180.0,
+            cpu_temp_c: 67,
+            cpu_temps_c: BTreeMap::from([("CPU1".into(), 67), ("CPU2".into(), 59)]),
+            inlet_temp_c: Some(23),
+            fan_pct: Some(20),
+        })
+        .collect();
+    assert!(compute_thermal_health_hints(&mild_skew).is_empty());
+
+    // 2. 12C skew but only 15 minutes span -> below 30m minimum -> 0 hints
+    let brief_skew: Vec<ThermalHealthSample> = (0..15)
+        .map(|i| ThermalHealthSample {
+            epoch: 1_700_000_000.0 + (i as f64) * 60.0,
+            cpu_temp_c: 70,
+            cpu_temps_c: BTreeMap::from([("CPU1".into(), 70), ("CPU2".into(), 58)]),
+            inlet_temp_c: Some(23),
+            fan_pct: Some(25),
+        })
+        .collect();
+    assert!(compute_thermal_health_hints(&brief_skew).is_empty());
+
+    // 3. Sustained 11C skew across 45 minutes -> informational cpu-socket-skew hint
+    let sustained_skew: Vec<ThermalHealthSample> = (0..16)
+        .map(|i| ThermalHealthSample {
+            epoch: 1_700_000_000.0 + (i as f64) * 180.0,
+            cpu_temp_c: 69,
+            cpu_temps_c: BTreeMap::from([("CPU1".into(), 69), ("CPU2".into(), 58)]),
+            inlet_temp_c: Some(23),
+            fan_pct: Some(25),
+        })
+        .collect();
+    let hints = compute_thermal_health_hints(&sustained_skew);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].code, "cpu-socket-skew");
+    assert_eq!(hints[0].median_skew_c, Some(11));
+    assert!(hints[0].message.contains("CPU1 hotter than CPU2"));
+    assert!(hints[0].message.contains("thermal paste"));
+
+    // 4. Verify live TelemetryState seeds hint from JSONL without incrementing fleet warning_count
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("skew.jsonl");
+    let mut lines = String::new();
+    for i in 0..16 {
+        let min = i * 3;
+        let hr = 12 + (min / 60);
+        let mm = min % 60;
+        lines.push_str(&format!(
+            "{{\"ts\":\"2026-12-13T{hr:02}:{mm:02}:00Z\",\"server\":\"test-server\",\"mode\":\"static\",\"reason\":\"hold band\",\"temp_c\":70,\"cpu_temps_c\":{{\"CPU1\":70,\"CPU2\":58}},\"inlet_temp_c\":23,\"fan_pct\":25,\"band_index\":2}}\n"
+        ));
+    }
+    fs::write(&log_path, &lines).unwrap();
+
+    let srv = make_server();
+    let ctrl = ControllerConfig {
+        loop_interval_seconds: 30,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        debug_log_path: None,
+        debug_log_max_mb: 10,
+        debug_log_max_files: 3,
+        debug_log_mode: DebugLogMode::All,
+        web_ui_enabled: true,
+        web_ui_bind: "127.0.0.1:8080".to_string(),
+        config_watch_seconds: 0,
+        mqtt: None,
+        ha: HaConfig::default(),
+        webhooks: Vec::new(),
+    };
+    let mut telemetry =
+        TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1_700_000_000.0, false);
+    telemetry.seed_from_jsonl_path(&log_path);
+    assert_eq!(telemetry.servers[0].thermal_health_hints.len(), 1);
+    assert!(telemetry.servers[0].warnings.is_empty());
+    let status = telemetry.status_json(1_700_001_000.0);
+    assert_eq!(status["fleet"]["warning_count"], 0);
+}
+
+#[test]
+fn test_thermal_health_hint_high_cpu_inlet_delta_only_at_high_duty() {
+    use std::collections::BTreeMap;
+
+    // 1. High delta (48C) at quiet 22% fan duty -> normal quiet 1U operation -> 0 hints
+    let quiet_warm: Vec<ThermalHealthSample> = (0..15)
+        .map(|i| ThermalHealthSample {
+            epoch: 1_700_000_000.0 + (i as f64) * 180.0,
+            cpu_temp_c: 68,
+            cpu_temps_c: BTreeMap::from([("CPU1".into(), 68)]),
+            inlet_temp_c: Some(20),
+            fan_pct: Some(22),
+        })
+        .collect();
+    assert!(compute_thermal_health_hints(&quiet_warm).is_empty());
+
+    // 2. High delta (51C) while fans work hard at 62% duty for 42m -> informational hint
+    let struggling: Vec<ThermalHealthSample> = (0..15)
+        .map(|i| ThermalHealthSample {
+            epoch: 1_700_000_000.0 + (i as f64) * 180.0,
+            cpu_temp_c: 74,
+            cpu_temps_c: BTreeMap::from([("CPU1".into(), 74)]),
+            inlet_temp_c: Some(23),
+            fan_pct: Some(62),
+        })
+        .collect();
+    let hints = compute_thermal_health_hints(&struggling);
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].code, "high-thermal-delta");
+    assert_eq!(hints[0].median_delta_c, Some(51));
+    assert!(hints[0].message.contains("+51C"));
+    assert!(hints[0].message.contains("62%"));
+}
+
+#[test]
+fn test_summarize_log_per_socket_table_and_thermal_health_hint() {
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("dual-socket.jsonl");
+    let mut lines = String::new();
+    for i in 0..16 {
+        let min = i * 3;
+        let hr = 10 + (min / 60);
+        let mm = min % 60;
+        lines.push_str(&format!(
+            "{{\"ts\":\"2026-12-13T{hr:02}:{mm:02}:00Z\",\"server\":\"internal-r630-prod\",\"mode\":\"static\",\"reason\":\"hold band\",\"temp_c\":71,\"cpu_temps_c\":{{\"CPU1\":71,\"CPU2\":59}},\"inlet_temp_c\":24,\"fan_pct\":20,\"band_index\":2,\"max_fan_rpm\":4800}}\n"
+        ));
+    }
+    fs::write(&log_path, &lines).unwrap();
+
+    let summary = summarize_log_path(&log_path).unwrap();
+    let md = summary.to_markdown(None);
+    assert!(md.contains("#### Host #1"));
+    assert!(!md.contains("internal-r630-prod"));
+    assert!(md.contains(
+        "| CPU sockets (p50 / max) | `CPU1: 71C / 71C · CPU2: 59C / 59C (skew p50 12C, max 12C)` |"
+    ));
+    assert!(md.contains("- **Thermal health hint:** Sustained +12C CPU socket skew detected (CPU1 hotter than CPU2 across 45m)"));
 }

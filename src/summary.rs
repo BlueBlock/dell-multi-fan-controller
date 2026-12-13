@@ -1,4 +1,6 @@
-use crate::advisor::{compute_curve_advice, ThermalSample};
+use crate::advisor::{
+    compute_curve_advice, compute_thermal_health_hints, ThermalHealthSample, ThermalSample,
+};
 use crate::config::ServerConfig;
 use crate::controller::{build_hunting_suggestion, rotated_log_path};
 use crate::probe::sanitize_command_error;
@@ -18,11 +20,14 @@ struct HostStats {
     error_ticks: usize,
     error_categories: BTreeMap<String, usize>,
     cpu_temps: Vec<i32>,
+    per_cpu_temps: BTreeMap<String, Vec<i32>>,
+    socket_skews: Vec<i32>,
     inlet_temps: Vec<i32>,
     exhaust_temps: Vec<i32>,
     fan_pcts: Vec<u8>,
     fan_rpms: Vec<u32>,
     thermal_samples: Vec<ThermalSample>,
+    health_samples: Vec<ThermalHealthSample>,
     band_counts: BTreeMap<(usize, u8), usize>,
     band_up_count: usize,
     band_down_count: usize,
@@ -246,15 +251,38 @@ impl LogSummary {
             if let Some(t) = temp_opt {
                 stats.cpu_temps.push(t);
             }
+            let mut per_cpu_map = BTreeMap::new();
+            if let Some(Value::Object(map)) = obj.get("cpu_temps_c") {
+                for (sensor, val) in map {
+                    if let Some(t) = val.as_i64() {
+                        let temp_c = t as i32;
+                        per_cpu_map.insert(sensor.clone(), temp_c);
+                        stats
+                            .per_cpu_temps
+                            .entry(sensor.clone())
+                            .or_default()
+                            .push(temp_c);
+                    }
+                }
+                if per_cpu_map.len() >= 2 {
+                    if let (Some(&min_t), Some(&max_t)) =
+                        (per_cpu_map.values().min(), per_cpu_map.values().max())
+                    {
+                        stats.socket_skews.push(max_t - min_t);
+                    }
+                }
+            }
             if let Some(t) = inlet_opt {
                 stats.inlet_temps.push(t);
             }
             if let Some(t) = obj.get("exhaust_temp_c").and_then(Value::as_i64) {
                 stats.exhaust_temps.push(t as i32);
             }
+            let mut fan_pct_opt = None;
             if let Some(pct) = obj.get("fan_pct").and_then(Value::as_u64) {
                 if pct <= 100 {
                     let pct_u8 = pct as u8;
+                    fan_pct_opt = Some(pct_u8);
                     stats.fan_pcts.push(pct_u8);
                     if let Some(cpu_c) = temp_opt {
                         stats.thermal_samples.push(ThermalSample {
@@ -270,6 +298,15 @@ impl LogSummary {
                             .or_insert(0) += 1;
                     }
                 }
+            }
+            if let Some(cpu_c) = temp_opt {
+                stats.health_samples.push(ThermalHealthSample {
+                    epoch: ts_f64,
+                    cpu_temp_c: cpu_c,
+                    cpu_temps_c: per_cpu_map,
+                    inlet_temp_c: inlet_opt,
+                    fan_pct: fan_pct_opt,
+                });
             }
             if let Some(rpm) = obj.get("max_fan_rpm").and_then(Value::as_u64) {
                 stats.fan_rpms.push(rpm as u32);
@@ -385,6 +422,33 @@ impl LogSummary {
                 ));
             }
 
+            if stats.per_cpu_temps.len() >= 2 {
+                let mut socket_parts = Vec::with_capacity(stats.per_cpu_temps.len());
+                for (sensor, vals) in &stats.per_cpu_temps {
+                    if vals.is_empty() {
+                        continue;
+                    }
+                    let mut sorted = vals.clone();
+                    sorted.sort_unstable();
+                    let p50 = percentile_i32(&sorted, 0.50);
+                    let max = sorted[sorted.len() - 1];
+                    socket_parts.push(format!("{sensor}: {p50}C / {max}C"));
+                }
+                let skew_note = if !stats.socket_skews.is_empty() {
+                    let mut sorted_skews = stats.socket_skews.clone();
+                    sorted_skews.sort_unstable();
+                    let p50_skew = percentile_i32(&sorted_skews, 0.50);
+                    let max_skew = sorted_skews[sorted_skews.len() - 1];
+                    format!(" (skew p50 {p50_skew}C, max {max_skew}C)")
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "| CPU sockets (p50 / max) | `{}{skew_note}` |\n",
+                    socket_parts.join(" · ")
+                ));
+            }
+
             if !stats.inlet_temps.is_empty() {
                 let min = *stats.inlet_temps.iter().min().unwrap();
                 let max = *stats.inlet_temps.iter().max().unwrap();
@@ -466,8 +530,10 @@ impl LogSummary {
                 ));
             }
 
-            let has_footer_bullets =
-                !stats.band_counts.is_empty() || server_map.contains_key(real_name.as_str());
+            let health_hints = compute_thermal_health_hints(&stats.health_samples);
+            let has_footer_bullets = !stats.band_counts.is_empty()
+                || !health_hints.is_empty()
+                || server_map.contains_key(real_name.as_str());
             if has_footer_bullets {
                 out.push('\n');
             }
@@ -483,6 +549,10 @@ impl LogSummary {
                     })
                     .collect();
                 out.push_str(&format!("- **Band distribution:** {}\n", parts.join(" · ")));
+            }
+
+            for hint in &health_hints {
+                out.push_str(&format!("- **Thermal health hint:** {}\n", hint.message));
             }
 
             if let Some(cfg) = server_map.get(real_name.as_str()) {
