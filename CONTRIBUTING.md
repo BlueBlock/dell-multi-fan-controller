@@ -10,7 +10,7 @@ Thanks for your interest in improving **dell-multi-fan-controller**! Whether you
 
 - **Bug fixes:** Open a [Bug Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=bug_report.yml) (or find an existing one) and reference it with `Fixes #N` in your pull request. For small typos or obvious single-line fixes, you can open a PR directly.
 - **New features or behavior changes:** Open a [Feature Request](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=feature_request.yml) first and describe the use case in a few sentences before investing time in a large PR. Small, focused proposals get reviewed and merged much faster than broad speculative rewrites.
-- **Hardware / iDRAC reports:** Tested on a specific PowerEdge model or iDRAC firmware version? Run our built-in read-only scrubbed probe (`--probe-host <ip> --probe-user root` with `IPMI_PASSWORD`, or `--probe` against `servers.json`) and paste the Markdown output into the [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) template so we can expand hardware coverage cleanly.
+- **Hardware / iDRAC reports:** Tested on a specific PowerEdge model or iDRAC firmware version? Run our built-in read-only scrubbed probe (`--probe-host <ip> --probe-user root` with `IPMI_PASSWORD`, or `--probe` against `servers.json`) and paste the Markdown output into the [Hardware Compatibility Report](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) template (or submit a PR updating [COMPATIBILITY.md](COMPATIBILITY.md)) so we can expand hardware coverage cleanly.
 
 > **Never share real credentials or private network details** in issues, PRs, fixtures, or logs. Always redact passwords, private IPs, internal hostnames, and personal domains (use [RFC 5737](https://datatracker.ietf.org/doc/html/rfc5737) documentation IPs like `192.0.2.x` and `198.51.100.x`).
 
@@ -51,6 +51,7 @@ docker run --rm dell-multi-fan-controller:local --version
 | `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.21` non-root (`appuser` UID 1000) image. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |
 | `config/servers.example.json` | Sanitized RFC 5737 multi-host example config (validated in CI by `test_example_config_is_valid`). |
+| `COMPATIBILITY.md` | Community-tested PowerEdge / iDRAC matrix and third-party PCIe, NVMe, HBA, NIC, and GPU thermal notes. |
 
 ---
 

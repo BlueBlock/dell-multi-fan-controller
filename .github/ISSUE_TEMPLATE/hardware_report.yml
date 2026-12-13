@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Sharing tested PowerEdge models and iDRAC firmware versions helps improve sensor parsing and hardware coverage for everyone!
+        Sharing tested PowerEdge models and iDRAC firmware versions helps improve sensor parsing and expand [COMPATIBILITY.md](https://github.com/BlueBlock/dell-multi-fan-controller/blob/main/COMPATIBILITY.md) for everyone!
 
         You can generate a **read-only, automatically scrubbed** Markdown report in one command (never modifies fan speeds; drops Service Tags, serial numbers, asset tags, IPs, MACs, and credentials):
 

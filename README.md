@@ -43,7 +43,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 | **14th-gen PowerEdge** (iDRAC9, older firmware `<= 3.30.30.30`) | Supported | Dell removed raw manual fan control (`0x30 0x30`) in newer iDRAC9 firmware releases (`>= 3.34.34.34`). |
 | **14th-gen+ PowerEdge** (iDRAC9 newer firmware / iDRAC10) | Not supported | Newer firmware rejects raw manual fan writes; consider iDRAC thermal offset / `racadm` profiles instead. |
 
-- **CPU-zone visibility only:** This controller reads iDRAC CPU-zone temperature sensors (`entity 3.x` or `CPU` sensor names). If a chassis holds NVMe drives, HBAs, NICs, or GPUs whose temperatures iDRAC cannot read, validate a conservative static floor (`fan_curve[0]`) against OS-level telemetry (`smartctl`, `nvme smart-log`, `nvidia-smi`).
+- **CPU-zone visibility only:** This controller reads iDRAC CPU-zone temperature sensors (`entity 3.x` or `CPU` sensor names). If a chassis holds NVMe drives, HBAs, NICs, or GPUs whose temperatures iDRAC cannot read, validate a conservative static floor (`fan_curve[0]`) against OS-level telemetry (`smartctl`, `nvme smart-log`, `nvidia-smi`). See [COMPATIBILITY.md](COMPATIBILITY.md) for the community-tested PowerEdge matrix and third-party hardware thermal notes.
 
 ---
 
@@ -317,6 +317,7 @@ docker run --rm dell-multi-fan-controller:local --version
 ## Contributing & Security
 
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for codebase layout, non-negotiable safety/privacy invariants, test expectations, and PR guidelines.
+- **Hardware compatibility:** See [COMPATIBILITY.md](COMPATIBILITY.md) for community-tested PowerEdge models, firmware notes, and third-party PCIe/NVMe/HBA thermal guidance.
 - **Security:** Please report vulnerabilities privately via GitHub Security Advisories — see [SECURITY.md](SECURITY.md).
 - **Changelog:** Release history is tracked in [CHANGELOG.md](CHANGELOG.md).
 
