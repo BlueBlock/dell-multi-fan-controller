@@ -423,6 +423,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         debug_log_mode: DebugLogMode::All,
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
+        mqtt: None,
     };
 
     let servers = vec![

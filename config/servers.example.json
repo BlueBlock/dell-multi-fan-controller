@@ -8,6 +8,17 @@
   "debug_log_mode": "all",
   "web_ui_enabled": true,
   "web_ui_bind": "0.0.0.0:8080",
+  "mqtt": {
+    "enabled": false,
+    "host": "192.0.2.50",
+    "port": 1883,
+    "username": "homeassistant",
+    "password_env": "MQTT_PASSWORD",
+    "discovery_prefix": "homeassistant",
+    "topic_prefix": "dell_fan_controller",
+    "client_id": "dell-multi-fan-controller",
+    "publish_individual_fans": true
+  },
   "servers": [
     {
       "name": "compute-1u-01",

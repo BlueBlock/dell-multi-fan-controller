@@ -19,7 +19,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 
 **`dell-multi-fan-controller`** manages your entire fleet from **one ~25 MB Alpine container** (a ~700 KB stripped Rust binary + `ipmitool`, running as non-root UID 1000) or as a standalone Linux binary:
 
-- **Built-in read-only Web UI & Prometheus observability (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors per chassis fan, interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, one-click **"Review & Submit to GitHub"** scrubbed report modal, read-only Prometheus `GET /metrics`, and loop-liveness `GET /healthz`. Enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`) for ultra-minimal headless deployments.
+- **Built-in read-only Web UI, Prometheus & Home Assistant MQTT Auto-Discovery (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors (with clickable low-bandwidth/RDP pause toggle), interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, one-click **"Review & Submit to GitHub"** scrubbed report modal, read-only Prometheus `GET /metrics`, loop-liveness `GET /healthz`, and optional **native Home Assistant MQTT Auto-Discovery** (zero extra crates). Web UI is enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`); MQTT is opt-in.
 - **Concurrent per-host polling:** Each enabled server runs on its own independent worker thread so a slow WAN iDRAC or unreachable host timeout never stalls thermal reactions on healthy local hosts.
 - **Per-host multi-band curves:** Map CPU-zone temperatures to exact static fan percentages per server.
 - **Smart anti-oscillation & adaptive anti-hunting:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied, with optional gradual step-down (`max_step_down_bands`) and automatic runtime anti-hunting damping (`auto_damp_hunting: true`) that temporarily widens down-step damping when rapid up/down reversals occur and decays cleanly once calm.
@@ -63,7 +63,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.2 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.5.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -90,7 +90,31 @@ scrape_configs:
       - targets: ["192.0.2.50:8080"]
 ```
 
-### Home Assistant (`configuration.yaml` REST Integration)
+### Home Assistant — Option A: Native MQTT Auto-Discovery (Recommended, Zero HA YAML)
+
+Add an optional `"mqtt"` block to `servers.json` pointing at your Mosquitto / Home Assistant MQTT broker (off by default; zero extra containers or HA YAML needed):
+
+```json
+"mqtt": {
+  "enabled": true,
+  "host": "192.0.2.50",
+  "port": 1883,
+  "username": "homeassistant",
+  "password_env": "MQTT_PASSWORD",
+  "discovery_prefix": "homeassistant",
+  "topic_prefix": "dell_fan_controller",
+  "publish_individual_fans": true
+}
+```
+
+Each enabled Dell server automatically appears in **Home Assistant -> Settings -> Devices & Services -> MQTT** as its own native Device with:
+
+- **Sensors:** CPU Temperature (`°C`), Inlet Temperature (`°C`), Exhaust Temperature (`°C`), Fan Duty (`%`), Max Fan RPM (`RPM`), individual per-fan RPM sensors (`Fan1`, `Fan2`, ...), Active Band, Control Mode, and Adaptive Damping Level.
+- **Binary sensors:** Thermal Emergency (`heat`) and iDRAC Reachable (`connectivity`).
+- **Availability (LWT):** Publishes `online` / `offline` (retained) on `<topic_prefix>/status` with MQTT Last Will & Testament so entities mark `unavailable` cleanly if the container stops or crashes.
+- **Safety & Privacy:** Runs on a non-blocking background thread (broker outages never stall IPMI fan control) and never publishes iDRAC IPs, usernames, or passwords.
+
+### Home Assistant — Option B: `configuration.yaml` REST Integration (No Broker Required)
 
 Pull fleet and per-server telemetry straight into Home Assistant using its built-in `rest` integration (zero extra containers or custom components required):
 
@@ -157,7 +181,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.4.2 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.5.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -221,7 +245,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.2
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.5.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -258,8 +282,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.4.2`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.4`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.5.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.5`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -359,7 +383,24 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `debug_log_mode` | string | `"all"` | `"all"` logs every loop tick; `"changes"` logs startup, band shifts, emergencies, reasserts, mode changes, and errors |
 | `web_ui_enabled` | boolean | `true` | Enable/disable the built-in read-only Web UI (also overridable via `WEB_UI_ENABLED=false` or `--no-web-ui`) |
 | `web_ui_bind` | string | `"0.0.0.0:8080"` | Bind `host:port` for the built-in Web UI (also overridable via `WEB_UI_BIND` or `--web-ui-bind`) |
+| `mqtt` | object / null | `null` | Optional Home Assistant MQTT Auto-Discovery config (see table below; overridable via `MQTT_ENABLED=false`) |
 | `servers` | array | *required* | List of server objects (at least one enabled server required) |
+
+### Optional `mqtt` Settings (Home Assistant Auto-Discovery)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `true` *(when block present)* | Enable or disable MQTT publishing (also overridable via `MQTT_ENABLED=false`) |
+| `host` | string | *required when enabled* | MQTT broker hostname or IP (plain TCP MQTT v3.1.1) |
+| `port` | integer | `1883` | MQTT broker TCP port (`1..65535`) |
+| `username` | string / null | `null` | Optional MQTT broker username (required if a password is set) |
+| `password_env` | string / null | `null` | Env var name holding the MQTT password (**recommended**) |
+| `password_file` | string / null | `null` | Path to a file containing the MQTT password (e.g. Docker secret) |
+| `password` | string / null | `null` | Inline MQTT password fallback (wrapped in redacted `SecretString`) |
+| `discovery_prefix` | string | `"homeassistant"` | Home Assistant MQTT discovery topic prefix |
+| `topic_prefix` | string | `"dell_fan_controller"` | Base topic prefix for `<prefix>/status` and `<prefix>/servers/<slug>/state` |
+| `client_id` | string | `"dell-multi-fan-controller"` | MQTT client identifier |
+| `publish_individual_fans` | boolean | `true` | Dynamically auto-discover an RPM sensor for each individual chassis fan reported by iDRAC |
 
 ### Per-Server Settings
 

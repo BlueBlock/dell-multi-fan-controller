@@ -4,6 +4,17 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-13
+
+### Added
+- **Optional Home Assistant MQTT Auto-Discovery (`src/mqtt.rs`, zero extra dependencies):**
+  - Pure-Rust, 100% safe MQTT v3.1.1 publisher built directly on `std::net::TcpStream` (keeps the Alpine Docker image ~25.7 MB with zero added crates).
+  - Strictly optional and **off by default** — configure the top-level `"mqtt"` block in `servers.json` (also overridable via `MQTT_ENABLED=false`).
+  - Automatically registers each enabled PowerEdge server as a native Home Assistant **Device** with 10 base entities (CPU/Inlet/Exhaust temperature, Fan Duty %, Max Fan RPM, Active Band, Control Mode, Adaptive Damping Level, Thermal Emergency binary sensor, iDRAC Reachable binary sensor) plus dynamic per-fan RPM sensors (`publish_individual_fans: true`).
+  - Supports MQTT Last Will & Testament (`offline` retained on unexpected disconnect), clean shutdown `offline` + `DISCONNECT`, keepalive pings, background exponential-backoff reconnects, and non-blocking `try_send` so broker outages never stall IPMI fan control.
+  - Supports `password_env`, `password_file`, and `password` (all wrapped in redacted `SecretString`) and never publishes iDRAC IPs, usernames, or passwords to MQTT topics.
+- **Tests:** Expanded test suite to 54 unit & integration tests including MQTT config/secret validation, MQTT v3.1.1 wire encoding, Home Assistant discovery schema checks, and a live `TcpListener` mock-broker round-trip test.
+
 ## [1.4.2] - 2026-12-13
 
 ### Added
