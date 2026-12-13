@@ -1108,6 +1108,8 @@ fn test_web_ui_routes_are_read_only_and_never_expose_secrets() {
     assert_eq!(root.status_code, 200);
     let html = String::from_utf8(root.body).unwrap();
     assert!(html.contains("data-theme=\"dark\""));
+    assert!(html.contains("id=\"btn-animations\""));
+    assert!(html.contains("dmfc-animations"));
     assert!(html.contains("Light Mode"));
     assert!(html.contains("Contribute Report"));
 

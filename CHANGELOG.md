@@ -4,6 +4,11 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-13
+
+### Added
+- **Web UI clickable fan-animation pause toggle (RDP / low-bandwidth mode):** Clicking the top-left fan icon in the Web UI pauses/resumes all spinning fan and pulsing live-dot CSS animations to eliminate continuous frame repaints over RDP/VNC/low-bandwidth links. The setting is persisted in `localStorage` (`dmfc-animations`) across browser reloads and container restarts, automatically respects `prefers-reduced-motion: reduce`, supports `?anim=off|on`, and shows a subtle `Animations paused` indicator when off.
+
 ## [1.4.1] - 2026-12-13
 
 ### Fixed
