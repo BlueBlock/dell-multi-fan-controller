@@ -94,6 +94,58 @@ pub struct MqttConfig {
     pub publish_individual_fans: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HaRole {
+    #[default]
+    Standalone,
+    Primary,
+    Standby,
+}
+
+impl HaRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HaRole::Standalone => "standalone",
+            HaRole::Primary => "primary",
+            HaRole::Standby => "standby",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "standalone" => Ok(HaRole::Standalone),
+            "primary" => Ok(HaRole::Primary),
+            "standby" => Ok(HaRole::Standby),
+            other => Err(format!(
+                "ha.role must be 'standalone', 'primary', or 'standby', got '{other}'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaConfig {
+    pub role: HaRole,
+    pub primary_url: Option<String>,
+    pub check_interval_seconds: u64,
+    pub failover_after_seconds: u64,
+    pub failback_delay_seconds: u64,
+    pub primary_timeout_seconds: u64,
+}
+
+impl Default for HaConfig {
+    fn default() -> Self {
+        Self {
+            role: HaRole::Standalone,
+            primary_url: None,
+            check_interval_seconds: 15,
+            failover_after_seconds: 90,
+            failback_delay_seconds: 60,
+            primary_timeout_seconds: 5,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerConfig {
     pub loop_interval_seconds: u64,
@@ -106,6 +158,7 @@ pub struct ControllerConfig {
     pub web_ui_enabled: bool,
     pub web_ui_bind: String,
     pub mqtt: Option<MqttConfig>,
+    pub ha: HaConfig,
 }
 
 impl ControllerConfig {
@@ -141,6 +194,22 @@ struct RawMqttConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawHaConfig {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    primary_url: Option<String>,
+    #[serde(default = "default_ha_check_interval")]
+    check_interval_seconds: i64,
+    #[serde(default = "default_ha_failover_after")]
+    failover_after_seconds: i64,
+    #[serde(default = "default_ha_failback_delay")]
+    failback_delay_seconds: i64,
+    #[serde(default = "default_ha_primary_timeout")]
+    primary_timeout_seconds: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_loop_interval")]
     loop_interval_seconds: i64,
@@ -162,6 +231,8 @@ struct RawConfig {
     web_ui_bind: String,
     #[serde(default)]
     mqtt: Option<RawMqttConfig>,
+    #[serde(default)]
+    ha: Option<RawHaConfig>,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -249,6 +320,22 @@ fn default_mqtt_topic_prefix() -> String {
 
 fn default_mqtt_client_id() -> String {
     "dell-multi-fan-controller".to_string()
+}
+
+fn default_ha_check_interval() -> i64 {
+    15
+}
+
+fn default_ha_failover_after() -> i64 {
+    90
+}
+
+fn default_ha_failback_delay() -> i64 {
+    60
+}
+
+fn default_ha_primary_timeout() -> i64 {
+    5
 }
 
 fn default_true() -> bool {
@@ -498,6 +585,61 @@ where
     }))
 }
 
+fn resolve_ha_config<F>(raw: Option<RawHaConfig>, env_lookup: &F) -> Result<HaConfig, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut cfg = HaConfig::default();
+
+    if let Some(raw) = raw {
+        if let Some(role_str) = raw.role.as_deref() {
+            cfg.role = HaRole::parse(role_str)?;
+        }
+        cfg.primary_url = raw
+            .primary_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
+
+        if raw.check_interval_seconds < 1 {
+            return Err("ha.check_interval_seconds must be >= 1".to_string());
+        }
+        if raw.failover_after_seconds < 5 {
+            return Err("ha.failover_after_seconds must be >= 5".to_string());
+        }
+        if raw.failback_delay_seconds < 5 {
+            return Err("ha.failback_delay_seconds must be >= 5".to_string());
+        }
+        if raw.primary_timeout_seconds < 1 {
+            return Err("ha.primary_timeout_seconds must be >= 1".to_string());
+        }
+        cfg.check_interval_seconds = raw.check_interval_seconds as u64;
+        cfg.failover_after_seconds = raw.failover_after_seconds as u64;
+        cfg.failback_delay_seconds = raw.failback_delay_seconds as u64;
+        cfg.primary_timeout_seconds = raw.primary_timeout_seconds as u64;
+    }
+
+    if let Some(env_role) = env_lookup("HA_ROLE").filter(|v| !v.trim().is_empty()) {
+        cfg.role = HaRole::parse(&env_role)?;
+    }
+    if let Some(env_url) = env_lookup("HA_PRIMARY_URL").filter(|v| !v.trim().is_empty()) {
+        cfg.primary_url = Some(env_url.trim().to_string());
+    }
+
+    if cfg.role == HaRole::Standby {
+        let Some(ref url) = cfg.primary_url else {
+            return Err(
+                "ha.primary_url (or HA_PRIMARY_URL) is required when ha.role is 'standby'"
+                    .to_string(),
+            );
+        };
+        crate::ha::parse_http_url(url)?;
+    } else if let Some(ref url) = cfg.primary_url {
+        crate::ha::parse_http_url(url)?;
+    }
+
+    Ok(cfg)
+}
+
 pub fn load_config(config_path: &Path) -> Result<(ControllerConfig, Vec<ServerConfig>), String> {
     load_config_with_env(config_path, |key| std::env::var(key).ok())
 }
@@ -570,6 +712,7 @@ where
     }
 
     let mqtt = resolve_mqtt_config(raw.mqtt, &env_lookup, require_credentials)?;
+    let ha = resolve_ha_config(raw.ha, &env_lookup)?;
 
     let controller_config = ControllerConfig {
         loop_interval_seconds: raw.loop_interval_seconds as u64,
@@ -582,6 +725,7 @@ where
         web_ui_enabled: raw.web_ui_enabled,
         web_ui_bind,
         mqtt,
+        ha,
     };
 
     if raw.servers.is_empty() {

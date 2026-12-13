@@ -25,6 +25,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Smart anti-oscillation & adaptive anti-hunting:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied, with optional gradual step-down (`max_step_down_bands`) and automatic runtime anti-hunting damping (`auto_damp_hunting: true`) that temporarily widens down-step damping when rapid up/down reversals occur and decays cleanly once calm.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
+- **Optional Hot-Standby High Availability (`ha`):** Run a zero-dependency active-standby pair across two hosts using built-in HTTP `/healthz` peer monitoring (`0` IPMI writes while standing by, automatic failover after `90s`, clean failback without stomping Primary, and shared `servers.json` via `HA_ROLE` / `HA_PRIMARY_URL`).
 - **Real-world fleet resilience:** Skips powered-off hosts without error spam, immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
@@ -63,7 +64,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.5.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.6.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -152,6 +153,32 @@ rest:
 
 ---
 
+## High Availability (Hot-Standby Mode)
+
+To protect against a controller host rebooting or crashing without ever running two competing controllers against your iDRACs, run a **Primary + Hot-Standby** pair on two separate machines using the **exact same `servers.json`** and two environment variables:
+
+- **Host A (Primary — e.g. `192.0.2.50`):**
+  ```yaml
+  environment:
+    CONFIG_PATH: /app/config/servers.json
+    HA_ROLE: primary
+  ```
+- **Host B (Hot Standby — e.g. `192.0.2.51`):**
+  ```yaml
+  environment:
+    CONFIG_PATH: /app/config/servers.json
+    HA_ROLE: standby
+    HA_PRIMARY_URL: http://192.0.2.50:8080/healthz
+  ```
+
+**How it works (zero external dependencies):**
+1. **Hot Standby:** Host B polls Host A's `GET /healthz` every `15s` and makes **0 IPMI calls** (and keeps MQTT paused) while Host A is healthy. Its Web UI displays `HOT STANDBY` and its own `/healthz` returns `200 OK` (`"status": "standby"`).
+2. **Automatic Failover:** If Host A is unreachable or returns `503` (stale) continuously for `failover_after_seconds` (default `90s` — riding out quick container restarts without flapping), Host B promotes to **`FAILOVER ACTIVE`**, immediately starts per-host IPMI workers (and MQTT if configured), and re-asserts static fan control.
+3. **Clean Failback:** Once Host A's `/healthz` returns `200 OK` continuously for `failback_delay_seconds` (default `60s`), Host B cleanly stops its workers and yields back to **Hot Standby** (without sending IPMI shutdown-safety writes or overwriting Primary's MQTT `online` status).
+4. **Observability:** Prometheus `/metrics` exposes `dmfc_ha_active`, `dmfc_ha_role{role="..."}`, `dmfc_ha_primary_healthy`, and `dmfc_ha_failovers_total` (never exposing `primary_url`).
+
+---
+
 ## Compatibility & Thermal Safety
 
 > [!WARNING]
@@ -181,7 +208,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.5.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.6.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -245,7 +272,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.5.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.6.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -282,8 +309,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.5.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.5`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.6.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.6`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -384,6 +411,7 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `web_ui_enabled` | boolean | `true` | Enable/disable the built-in read-only Web UI (also overridable via `WEB_UI_ENABLED=false` or `--no-web-ui`) |
 | `web_ui_bind` | string | `"0.0.0.0:8080"` | Bind `host:port` for the built-in Web UI (also overridable via `WEB_UI_BIND` or `--web-ui-bind`) |
 | `mqtt` | object / null | `null` | Optional Home Assistant MQTT Auto-Discovery config (see table below; overridable via `MQTT_ENABLED=false`) |
+| `ha` | object / null | `standalone` | Optional Hot-Standby HA config (see table below; overridable via `HA_ROLE` and `HA_PRIMARY_URL`) |
 | `servers` | array | *required* | List of server objects (at least one enabled server required) |
 
 ### Optional `mqtt` Settings (Home Assistant Auto-Discovery)
@@ -401,6 +429,17 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `topic_prefix` | string | `"dell_fan_controller"` | Base topic prefix for `<prefix>/status` and `<prefix>/servers/<slug>/state` |
 | `client_id` | string | `"dell-multi-fan-controller"` | MQTT client identifier |
 | `publish_individual_fans` | boolean | `true` | Dynamically auto-discover an RPM sensor for each individual chassis fan reported by iDRAC |
+
+### Optional `ha` Settings (Hot-Standby High Availability)
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `role` | string | `"standalone"` | `"standalone"`, `"primary"`, or `"standby"` (also overridable via `HA_ROLE`) |
+| `primary_url` | string / null | `null` | Primary peer `http://<host>:<port>/healthz` URL (required when `role` is `"standby"`; also overridable via `HA_PRIMARY_URL`) |
+| `check_interval_seconds` | integer | `15` | Seconds between `/healthz` probes from standby (`>= 1`) |
+| `failover_after_seconds` | integer | `90` | Continuous primary failure seconds before standby promotes to Active (`>= 5`) |
+| `failback_delay_seconds` | integer | `60` | Continuous primary recovery seconds before promoted standby yields back (`>= 5`) |
+| `primary_timeout_seconds` | integer | `5` | Per-probe HTTP connect/read timeout in seconds (`>= 1`) |
 
 ### Per-Server Settings
 

@@ -4,6 +4,16 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-13
+
+### Added
+- **Optional Hot-Standby High-Availability (Active-Standby) Mode (`src/ha.rs`, zero extra dependencies):**
+  - Configure `"ha"` in `servers.json` or override a shared `servers.json` via `HA_ROLE=primary|standby` + `HA_PRIMARY_URL=http://<primary>:8080/healthz` so two hosts share identical fan curves without duplicating config.
+  - Pure-Rust HTTP `/healthz` peer monitor (`std::net::TcpStream`, zero new Cargo crates): while Primary is healthy, Standby makes **0 IPMI calls** and keeps MQTT inactive so only one instance ever touches your iDRACs or MQTT broker.
+  - **Automatic failover & clean failback:** Promotes to Active after `failover_after_seconds` (default `90s`) of continuous primary failure/staleness (rejecting brief container restart blips), and yields back to Hot Standby after `failback_delay_seconds` (default `60s`) of continuous primary recovery — without sending IPMI shutdown-safety writes or MQTT `offline` overwrites during failback.
+  - **Observability & privacy:** Web UI shows `HA PRIMARY` / `HOT STANDBY` / `FAILOVER ACTIVE` badges and status banner; `/healthz` returns `200 OK` (`"status":"standby"`) while standing by; Prometheus `/metrics` exposes `dmfc_ha_active`, `dmfc_ha_role`, `dmfc_ha_primary_healthy`, and `dmfc_ha_failovers_total`; `primary_url` is never exposed in `/api/*`, `/metrics`, or `/healthz`.
+- **Tests:** Expanded test suite to 59 unit & integration tests covering HA config/env validation, URL parsing, failover/failback anti-flapping state machine, live `TcpListener` mock primary `200`/`503` probing, and standby `/healthz` + `/metrics` privacy guarantees.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

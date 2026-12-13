@@ -807,6 +807,7 @@ body {
         <div class="brand-title">
           <h1>dell-multi-fan-controller</h1>
           <span class="badge badge-accent" id="version-badge">v--</span>
+          <span class="badge badge-purple" id="ha-badge" style="display:none"></span>
           <span class="badge badge-purple" id="demo-badge" style="display:none">DEMO MODE</span>
         </div>
         <div class="brand-sub">
@@ -1023,6 +1024,7 @@ body {
     if (server.mode === "dell-dynamic" || server.reason.includes("emergency"))
       return `<span class="badge badge-crit">EMERGENCY · ${esc(server.mode.toUpperCase())}</span>`;
     if (server.mode === "skip") return `<span class="badge badge-muted">STANDBY</span>`;
+    if (server.mode === "standby") return `<span class="badge badge-purple">HOT STANDBY</span>`;
     if (server.mode === "static")
       return `<span class="badge badge-ok">STATIC · BAND ${server.band_index}</span>`;
     return `<span class="badge badge-accent">${esc(server.mode.toUpperCase())}</span>`;
@@ -1379,6 +1381,22 @@ body {
   function renderDashboard(data) {
     latestStatus = data;
     document.getElementById("version-badge").textContent = `v${data.version}`;
+    const haBadge = document.getElementById("ha-badge");
+    if (haBadge && data.ha && data.ha.role && data.ha.role !== "standalone") {
+      haBadge.style.display = "inline-flex";
+      if (data.ha.role === "primary") {
+        haBadge.className = "badge badge-ok";
+        haBadge.textContent = "HA PRIMARY";
+      } else if (data.ha.failover_active) {
+        haBadge.className = "badge badge-warn";
+        haBadge.textContent = "FAILOVER ACTIVE";
+      } else {
+        haBadge.className = "badge badge-purple";
+        haBadge.textContent = "HOT STANDBY";
+      }
+    } else if (haBadge) {
+      haBadge.style.display = "none";
+    }
     document.getElementById("demo-badge").style.display = data.demo_mode ? "inline-flex" : "none";
     document.getElementById("live-dot").classList.remove("offline");
     document.getElementById("conn-label").textContent = data.demo_mode ? "Simulated live feed · 5s" : "Live · 5s refresh";

@@ -1,12 +1,14 @@
 use dell_multi_fan_controller::config::{
-    load_config, load_config_metadata_only, FanBand, SecretString, ServerConfig,
+    load_config, load_config_metadata_only, ControllerConfig, FanBand, HaRole, MqttConfig,
+    SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, log_line,
     mark_state_for_reinit, DebugLogger, ServerState,
 };
+use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
-use dell_multi_fan_controller::mqtt::spawn_mqtt_publisher;
+use dell_multi_fan_controller::mqtt::{spawn_mqtt_publisher_with_offline_flag, MqttPublisher};
 use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
@@ -463,7 +465,7 @@ fn main() -> ExitCode {
             None => "disabled".to_string(),
         };
         log_line(&format!(
-            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={} mqtt={mqtt_desc}",
+            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={} mqtt={mqtt_desc} ha_role={}",
             enabled_servers.len(),
             controller_config.loop_interval_seconds,
             controller_config.command_timeout_seconds,
@@ -471,7 +473,8 @@ fn main() -> ExitCode {
                 web_ui_bind.as_str()
             } else {
                 "disabled"
-            }
+            },
+            controller_config.ha.role.as_str()
         ));
         return ExitCode::SUCCESS;
     }
@@ -484,10 +487,11 @@ fn main() -> ExitCode {
     ));
 
     log_line(&format!(
-        "Controller starting (concurrent per-host workers). servers={} loop_interval={}s timeout={}s",
+        "Controller starting (concurrent per-host workers). servers={} loop_interval={}s timeout={}s ha_role={}",
         enabled_servers.len(),
         controller_config.loop_interval_seconds,
-        controller_config.command_timeout_seconds
+        controller_config.command_timeout_seconds,
+        controller_config.ha.role.as_str()
     ));
 
     if controller_config.max_runtime_minutes > 0 {
@@ -544,18 +548,6 @@ fn main() -> ExitCode {
         (None, None)
     };
 
-    let (mqtt_publisher, mqtt_handle) = if let Some(mqtt_cfg) = active_mqtt_config {
-        let (publisher, handle) = spawn_mqtt_publisher(
-            mqtt_cfg,
-            (*enabled_servers).clone(),
-            Arc::clone(&stop_requested),
-        );
-        (Some(publisher), Some(handle))
-    } else {
-        (None, None)
-    };
-
-    let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&stop_requested)));
     let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
         controller_config.debug_log_max_bytes(),
@@ -570,20 +562,227 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
 
-    // Spawn one independent worker thread per enabled host so a slow WAN iDRAC or timeout
-    // never stalls thermal reactions on healthy local hosts.
+    let mut active_workers: Option<ActiveWorkers> = if controller_config.ha.role == HaRole::Standby
+    {
+        log_line(&format!(
+            "HA hot-standby armed (check_interval={}s failover_after={}s failback_delay={}s). Monitoring primary /healthz with 0 IPMI writes.",
+            controller_config.ha.check_interval_seconds,
+            controller_config.ha.failover_after_seconds,
+            controller_config.ha.failback_delay_seconds
+        ));
+        None
+    } else {
+        Some(spawn_active_workers(
+            &controller_config,
+            &enabled_servers,
+            &states,
+            &debug_logger,
+            &telemetry_store,
+            &active_mqtt_config,
+        ))
+    };
+
+    if controller_config.ha.role == HaRole::Standby {
+        let mut ha = HaCoordinator::new(&controller_config.ha);
+        let primary_url = controller_config.ha.primary_url.clone().unwrap_or_default();
+        let probe_timeout = Duration::from_secs(controller_config.ha.primary_timeout_seconds);
+        let check_interval = Duration::from_secs(controller_config.ha.check_interval_seconds);
+        let mut last_probe_ok: Option<bool> = None;
+
+        while !stop_requested.load(Ordering::SeqCst) {
+            if let Some(limit) = max_runtime {
+                if start_instant.elapsed() >= limit {
+                    stop_requested.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+
+            let now = now_epoch_seconds();
+            let probe_res = probe_primary_healthz(&primary_url, probe_timeout);
+            let probe_ok = probe_res.is_ok();
+
+            if last_probe_ok != Some(probe_ok) {
+                match &probe_res {
+                    Ok(()) => log_line("HA peer check: primary /healthz is healthy (HTTP 200)"),
+                    Err(err) => log_line(&format!(
+                        "HA peer check: primary unhealthy ({err}); failover armed after {}s",
+                        controller_config.ha.failover_after_seconds
+                    )),
+                }
+                last_probe_ok = Some(probe_ok);
+            }
+
+            match ha.observe(now, probe_ok) {
+                HaTransition::PromoteToActive => {
+                    log_line(&format!(
+                        "HA FAILOVER: primary unhealthy for >= {}s — promoting to ACTIVE fan control",
+                        controller_config.ha.failover_after_seconds
+                    ));
+                    if let Ok(mut map) = states.lock() {
+                        for s in enabled_servers.iter() {
+                            map.insert(s.name.clone(), initial_state(s));
+                        }
+                    }
+                    active_workers = Some(spawn_active_workers(
+                        &controller_config,
+                        &enabled_servers,
+                        &states,
+                        &debug_logger,
+                        &telemetry_store,
+                        &active_mqtt_config,
+                    ));
+                }
+                HaTransition::DemoteToStandby => {
+                    log_line(&format!(
+                        "HA FAILBACK: primary healthy for >= {}s — yielding back to HOT STANDBY",
+                        controller_config.ha.failback_delay_seconds
+                    ));
+                    if let Some(workers) = active_workers.take() {
+                        // Do NOT publish MQTT offline or run IPMI shutdown-safety on failback:
+                        // Primary is already healthy and actively managing iDRACs.
+                        workers.stop_and_join(false);
+                    }
+                }
+                HaTransition::None => {}
+            }
+
+            if let Some(ref store) = telemetry_store {
+                if let Ok(mut guard) = store.write() {
+                    guard.update_ha_status(
+                        ha.is_active(),
+                        ha.primary_healthy(),
+                        ha.failover_count(),
+                        now,
+                    );
+                }
+            }
+
+            if stop_requested.load(Ordering::SeqCst) {
+                break;
+            }
+            let sleep_dur = match max_runtime {
+                Some(limit) => check_interval.min(limit.saturating_sub(start_instant.elapsed())),
+                None => check_interval,
+            };
+            wait_interruptible(sleep_dur, &stop_requested, &wake_pair);
+        }
+    } else {
+        // Standalone / Primary coordinator loop: waits for SIGTERM/SIGINT or max_runtime_minutes.
+        while !stop_requested.load(Ordering::SeqCst) {
+            if let Some(limit) = max_runtime {
+                if start_instant.elapsed() >= limit {
+                    stop_requested.store(true, Ordering::SeqCst);
+                    let (lock, cvar) = &*wake_pair;
+                    if let Ok(mut stopped) = lock.lock() {
+                        *stopped = true;
+                        cvar.notify_all();
+                    }
+                    break;
+                }
+                let remaining = limit.saturating_sub(start_instant.elapsed());
+                wait_interruptible(
+                    remaining.min(Duration::from_secs(1)),
+                    &stop_requested,
+                    &wake_pair,
+                );
+            } else {
+                wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
+            }
+        }
+    }
+
+    let was_actively_controlling = active_workers.is_some();
+    if let Some(workers) = active_workers.take() {
+        workers.stop_and_join(true);
+    }
+
+    if was_actively_controlling {
+        let final_states = states.lock().map(|g| g.clone()).unwrap_or_default();
+        let shutdown_runner = IpmitoolRunner::default();
+        apply_shutdown_safety_parallel(
+            &shutdown_runner,
+            &enabled_servers,
+            &final_states,
+            controller_config.command_timeout_seconds,
+        );
+    } else {
+        log_line("Hot standby exiting cleanly (0 IPMI shutdown writes needed).");
+    }
+
+    if let Some(handle) = web_handle {
+        let _ = handle.join();
+    }
+    ExitCode::SUCCESS
+}
+
+struct ActiveWorkers {
+    stop_flag: Arc<AtomicBool>,
+    wake_pair: Arc<(Mutex<bool>, Condvar)>,
+    worker_handles: Vec<std::thread::JoinHandle<()>>,
+    mqtt_publish_offline: Arc<AtomicBool>,
+    mqtt_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ActiveWorkers {
+    fn stop_and_join(self, publish_mqtt_offline: bool) {
+        self.mqtt_publish_offline
+            .store(publish_mqtt_offline, Ordering::SeqCst);
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*self.wake_pair;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        for handle in self.worker_handles {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.mqtt_handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_active_workers(
+    controller_config: &ControllerConfig,
+    enabled_servers: &Arc<Vec<ServerConfig>>,
+    states: &Arc<Mutex<HashMap<String, ServerState>>>,
+    debug_logger: &Arc<Mutex<DebugLogger>>,
+    telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
+    active_mqtt_config: &Option<MqttConfig>,
+) -> ActiveWorkers {
+    let cycle_stop = Arc::new(AtomicBool::new(false));
+    let cycle_wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let mqtt_publish_offline = Arc::new(AtomicBool::new(true));
+
+    let (mqtt_publisher, mqtt_handle): (
+        Option<MqttPublisher>,
+        Option<std::thread::JoinHandle<()>>,
+    ) = if let Some(mqtt_cfg) = active_mqtt_config.clone() {
+        let (publisher, handle) = spawn_mqtt_publisher_with_offline_flag(
+            mqtt_cfg,
+            (**enabled_servers).clone(),
+            Arc::clone(&cycle_stop),
+            Arc::clone(&mqtt_publish_offline),
+        );
+        (Some(publisher), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&cycle_stop)));
+    let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
+    let default_timeout = controller_config.command_timeout_seconds;
+
     let mut worker_handles = Vec::with_capacity(enabled_servers.len());
     for server in enabled_servers.iter().cloned() {
-        let stop = Arc::clone(&stop_requested);
-        let wake = Arc::clone(&wake_pair);
+        let stop = Arc::clone(&cycle_stop);
+        let wake = Arc::clone(&cycle_wake);
         let runner = Arc::clone(&loop_runner);
-        let logger = Arc::clone(&debug_logger);
-        let shared_states = Arc::clone(&states);
+        let logger = Arc::clone(debug_logger);
+        let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
-        let default_timeout = controller_config.command_timeout_seconds;
 
         worker_handles.push(std::thread::spawn(move || {
             let mut local_state = initial_state(&server);
@@ -602,7 +801,6 @@ fn main() -> ExitCode {
                     now,
                 );
 
-                // If shutdown arrived mid-IPMI call, exit cleanly without logging a spurious error.
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -645,12 +843,12 @@ fn main() -> ExitCode {
                     }
                     Err(err) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
-                        // Ensure the very first healthy tick after an IPMI outage / iDRAC reboot
-                        // immediately re-applies pre-static OEM commands + manual static fan mode.
                         mark_state_for_reinit(&mut local_state);
                         if consecutive_errors <= 3 || consecutive_errors % 10 == 0 {
                             let note = if consecutive_errors >= 3 {
-                                format!(" (consecutive={consecutive_errors}; throttling repeat logs)")
+                                format!(
+                                    " (consecutive={consecutive_errors}; throttling repeat logs)"
+                                )
                             } else {
                                 String::new()
                             };
@@ -682,46 +880,11 @@ fn main() -> ExitCode {
         }));
     }
 
-    // Coordinator loop: waits for SIGTERM/SIGINT or max_runtime_minutes canary limit.
-    while !stop_requested.load(Ordering::SeqCst) {
-        if let Some(limit) = max_runtime {
-            if start_instant.elapsed() >= limit {
-                stop_requested.store(true, Ordering::SeqCst);
-                let (lock, cvar) = &*wake_pair;
-                if let Ok(mut stopped) = lock.lock() {
-                    *stopped = true;
-                    cvar.notify_all();
-                }
-                break;
-            }
-            let remaining = limit.saturating_sub(start_instant.elapsed());
-            wait_interruptible(
-                remaining.min(Duration::from_secs(1)),
-                &stop_requested,
-                &wake_pair,
-            );
-        } else {
-            wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
-        }
+    ActiveWorkers {
+        stop_flag: cycle_stop,
+        wake_pair: cycle_wake,
+        worker_handles,
+        mqtt_publish_offline,
+        mqtt_handle,
     }
-
-    for handle in worker_handles {
-        let _ = handle.join();
-    }
-
-    let final_states = states.lock().map(|g| g.clone()).unwrap_or_default();
-    let shutdown_runner = IpmitoolRunner::default();
-    apply_shutdown_safety_parallel(
-        &shutdown_runner,
-        &enabled_servers,
-        &final_states,
-        controller_config.command_timeout_seconds,
-    );
-    if let Some(handle) = web_handle {
-        let _ = handle.join();
-    }
-    if let Some(handle) = mqtt_handle {
-        let _ = handle.join();
-    }
-    ExitCode::SUCCESS
 }

@@ -1,4 +1,6 @@
-use crate::config::{ControllerConfig, DebugLogMode, FanBand, SecretString, ServerConfig};
+use crate::config::{
+    ControllerConfig, DebugLogMode, FanBand, HaConfig, SecretString, ServerConfig,
+};
 use crate::controller::log_line;
 use crate::ipmi::{IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
@@ -424,6 +426,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         mqtt: None,
+        ha: HaConfig::default(),
     };
 
     let servers = vec![
