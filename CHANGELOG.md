@@ -4,6 +4,21 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-13
+
+### Added
+- **Per-CPU Socket Temperatures (Zero Extra IPMI Calls):**
+  - Added `parse_temperature_sensors` (`src/ipmi.rs`) to preserve individual CPU socket readings from `ipmitool sdr type temperature` while keeping `max(cpu_temps)` as the fan control metric. Normalizes Dell's generic duplicate `Temp` rows (`entity 3.1`, `3.2`, ...) cleanly into `CPU1`, `CPU2`, ... (and deterministically disambiguates any duplicate sensor labels).
+  - Exposed `cpu_temps_c` and `cpu_socket_skew_c` in `/api/status`, JSONL telemetry logs (and history replay), and MQTT state payloads.
+  - Added compact multi-socket readouts (`CPU1 67°C · CPU2 59°C · Δ8°C`) inside each server card's CPU metric box and history chart tooltips in the Web UI (`web/index.html`).
+  - Added Prometheus metrics `dmfc_server_cpu_sensor_temp_celsius{server="...",sensor="..."}` and `dmfc_server_cpu_socket_skew_celsius{server="..."}` on `GET /metrics`.
+- **Conservative Informational Thermal Maintenance Hints (`src/advisor.rs`, `src/summary.rs`, `src/telemetry.rs`, `web/index.html`):**
+  - Surfaces a calm, informational **Thermal Health Hint** (never an alarm, never increments `warning_count`, and never fires alert webhooks) in both the Web UI and `--summarize-log` when a host sustains either:
+    - Multi-socket median (`p50`) CPU skew `>= 10°C` across `>= 30 minutes` (`>= 10` samples), or
+    - Persistently elevated median `CPU - Inlet` rise (`>= 48°C`) while fans run at median `>= 55%` duty across `>= 30 minutes` (`>= 10` samples).
+  - Added per-socket summary table row (`CPU sockets (p50 / max)`) in `--summarize-log` for multi-socket hosts.
+- **Documentation & Screenshots:** Re-captured `docs/images/webui-dark.png` and `docs/images/webui-light.png` against `v1.8.0 --demo-ui` and codified the release screenshot refresh requirement in `AGENTS.md`.
+
 ## [1.7.0] - 2026-12-13
 
 ### Added

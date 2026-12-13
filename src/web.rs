@@ -7,6 +7,7 @@ use crate::probe::{run_probe, ProbeReport};
 use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -608,6 +609,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             mode: "static".into(),
             reason: "hold band".into(),
             cpu_temp_c: Some(c1_temp),
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c1_temp),
+                ("CPU2".to_string(), c1_temp - 3),
+            ]),
             inlet_temp_c: Some(22 + (phase.cos() > 0.3) as i32),
             exhaust_temp_c: Some(31 + (c1_temp - 50).max(0) / 3),
             fan_pct: Some(c1_pct),
@@ -630,6 +635,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             mode: "static".into(),
             reason: "hold band".into(),
             cpu_temp_c: Some(c2_temp),
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c2_temp),
+                ("CPU2".to_string(), c2_temp - 5),
+            ]),
             inlet_temp_c: Some(24),
             exhaust_temp_c: Some(36 + (c2_temp - 56).max(0) / 2),
             fan_pct: Some(c2_pct),
@@ -644,6 +653,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             mode: "skip".into(),
             reason: "no-cpu-sensors".into(),
             cpu_temp_c: None,
+            cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: Some(21),
             exhaust_temp_c: Some(23),
             fan_pct: None,
@@ -712,7 +722,11 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             mode: "static".into(),
             reason: c1_reason.into(),
             cpu_temp_c: Some(c1_temp),
-            cpu_temps: vec![c1_temp - 2, c1_temp],
+            cpu_temps: vec![c1_temp, c1_temp - 3],
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c1_temp),
+                ("CPU2".to_string(), c1_temp - 3),
+            ]),
             inlet_temp_c: Some(23),
             exhaust_temp_c: Some(32),
             fan_pct: c1_pct,
@@ -782,7 +796,11 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
                 "hold band-reassert".into()
             },
             cpu_temp_c: Some(c2_temp),
-            cpu_temps: vec![c2_temp - 1, c2_temp],
+            cpu_temps: vec![c2_temp, c2_temp - 5],
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c2_temp),
+                ("CPU2".to_string(), c2_temp - 5),
+            ]),
             inlet_temp_c: Some(24),
             exhaust_temp_c: Some(37),
             fan_pct: c2_pct,
@@ -823,6 +841,7 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             reason: "no-cpu-sensors".into(),
             cpu_temp_c: None,
             cpu_temps: Vec::new(),
+            cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: Some(21),
             exhaust_temp_c: Some(23),
             fan_pct: 10,

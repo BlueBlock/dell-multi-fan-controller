@@ -224,9 +224,20 @@ fn parse_reading_rpm(reading: &str) -> Option<u32> {
     num_str.parse::<u32>().ok()
 }
 
-pub fn parse_temperatures(sdr_output: &str) -> (Vec<i32>, Vec<(String, i32)>) {
-    let mut cpu_zone = Vec::new();
-    let mut all_temps = Vec::new();
+/// List of `(sensor_label, temp_c)` temperature readings parsed from IPMI SDR output.
+pub type TempSensorList = Vec<(String, i32)>;
+
+/// Parse CPU-zone temperature sensors as `(sensor_label, temp_c)` pairs alongside all temperature
+/// SDR readings.
+///
+/// Dell PowerEdge iDRAC SDR tables commonly label every CPU sensor generically as `Temp` with
+/// IPMI entity IDs `3.1`, `3.2`, etc. When `name` is `"Temp"` (case-insensitive) and `entity`
+/// starts with `"3."`, this normalizes labels to `CPU1`, `CPU2`, ... so multi-socket readings
+/// never collide in JSON maps, Prometheus labels, or the Web UI. Any remaining duplicate labels
+/// are deterministically disambiguated (`<label> 1`, `<label> 2`, ...).
+pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSensorList) {
+    let mut cpu_zone: Vec<(String, i32)> = Vec::new();
+    let mut all_temps: Vec<(String, i32)> = Vec::new();
 
     for line in sdr_output.lines() {
         let Some((name, entity, reading)) = parse_sdr_columns(line) else {
@@ -241,24 +252,52 @@ pub fn parse_temperatures(sdr_output: &str) -> (Vec<i32>, Vec<(String, i32)>) {
 
         // Prefer CPU-like sensors. On Dell, entity 3.x commonly maps to CPU zone.
         if lower_name.contains("cpu") || entity.starts_with("3.") {
-            cpu_zone.push(temp);
+            let label = if name.eq_ignore_ascii_case("temp") {
+                match entity.strip_prefix("3.") {
+                    Some(idx) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
+                        format!("CPU{idx}")
+                    }
+                    _ => format!("CPU{}", cpu_zone.len() + 1),
+                }
+            } else {
+                name.to_string()
+            };
+            cpu_zone.push((label, temp));
         }
     }
 
-    if !cpu_zone.is_empty() {
-        return (cpu_zone, all_temps);
+    if cpu_zone.is_empty() {
+        cpu_zone = all_temps
+            .iter()
+            .filter(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                !lower.contains("inlet") && !lower.contains("exhaust") && !lower.contains("ambient")
+            })
+            .cloned()
+            .collect();
     }
 
-    let fallback = all_temps
-        .iter()
-        .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            !lower.contains("inlet") && !lower.contains("exhaust") && !lower.contains("ambient")
-        })
-        .map(|(_, temp)| *temp)
-        .collect();
+    let mut totals: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (label, _) in &cpu_zone {
+        *totals.entry(label.clone()).or_insert(0) += 1;
+    }
+    if totals.values().any(|&c| c > 1) {
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (label, _) in &mut cpu_zone {
+            if totals.get(label).copied().unwrap_or(0) > 1 {
+                let n = seen.entry(label.clone()).or_insert(0);
+                *n += 1;
+                *label = format!("{label} {n}");
+            }
+        }
+    }
 
-    (fallback, all_temps)
+    (cpu_zone, all_temps)
+}
+
+pub fn parse_temperatures(sdr_output: &str) -> (Vec<i32>, Vec<(String, i32)>) {
+    let (cpu_sensors, all_temps) = parse_temperature_sensors(sdr_output);
+    (cpu_sensors.into_iter().map(|(_, t)| t).collect(), all_temps)
 }
 
 pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {

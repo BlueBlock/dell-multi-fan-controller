@@ -8,8 +8,14 @@
 
 use crate::config::{FanBand, ServerConfig};
 use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 
 pub const MIN_ADVISOR_SAMPLES: usize = 20;
+pub const MIN_HEALTH_HINT_SAMPLES: usize = 10;
+pub const MIN_HEALTH_HINT_SPAN_SECONDS: f64 = 1_800.0;
+pub const SOCKET_SKEW_HINT_THRESHOLD_C: i32 = 10;
+pub const THERMAL_DELTA_HINT_THRESHOLD_C: i32 = 48;
+pub const THERMAL_DELTA_MIN_FAN_PCT: u8 = 55;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThermalSample {
@@ -186,4 +192,152 @@ pub fn to_fan_bands(advice: &CurveAdvice) -> Vec<FanBand> {
             fan_pct: b.fan_pct,
         })
         .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct ThermalHealthSample {
+    pub epoch: f64,
+    pub cpu_temp_c: i32,
+    pub cpu_temps_c: BTreeMap<String, i32>,
+    pub inlet_temp_c: Option<i32>,
+    pub fan_pct: Option<u8>,
+}
+
+/// Conservative, informational thermal maintenance hint (never treated as an alarm).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ThermalHealthHint {
+    pub code: String,
+    pub title: String,
+    pub message: String,
+    pub median_skew_c: Option<i32>,
+    pub median_delta_c: Option<i32>,
+    pub observation_minutes: u64,
+}
+
+fn format_minutes_brief(mins: u64) -> String {
+    if mins >= 120 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Evaluate observed host telemetry for conservative, informational thermal maintenance hints:
+/// 1. Sustained multi-socket CPU skew: median (`p50`) skew >= `10C` across >= 30 minutes
+///    and >= 10 multi-socket samples.
+/// 2. Persistently elevated `CPU - Inlet` rise at high fan duty: median rise >= `48C`
+///    while median fan duty >= `55%` across >= 30 minutes and >= 10 samples.
+pub fn compute_thermal_health_hints(samples: &[ThermalHealthSample]) -> Vec<ThermalHealthHint> {
+    let mut hints = Vec::new();
+
+    // 1. Multi-socket CPU skew check
+    let multi: Vec<&ThermalHealthSample> = samples
+        .iter()
+        .filter(|s| s.epoch > 0.0 && s.cpu_temps_c.len() >= 2)
+        .collect();
+    if multi.len() >= MIN_HEALTH_HINT_SAMPLES {
+        let min_ep = multi.iter().map(|s| s.epoch).fold(f64::INFINITY, f64::min);
+        let max_ep = multi
+            .iter()
+            .map(|s| s.epoch)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span = max_ep - min_ep;
+        if span >= MIN_HEALTH_HINT_SPAN_SECONDS {
+            let mut skews = Vec::with_capacity(multi.len());
+            let mut pair_counts: HashMap<(&str, &str), usize> = HashMap::new();
+            for s in &multi {
+                if let (Some((cool_k, cool_v)), Some((hot_k, hot_v))) = (
+                    s.cpu_temps_c.iter().min_by_key(|(_, &t)| t),
+                    s.cpu_temps_c.iter().max_by_key(|(_, &t)| t),
+                ) {
+                    skews.push(hot_v - cool_v);
+                    if hot_v > cool_v {
+                        *pair_counts
+                            .entry((hot_k.as_str(), cool_k.as_str()))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            skews.sort_unstable();
+            let median_skew = percentile_sorted(&skews, 0.50);
+            if median_skew >= SOCKET_SKEW_HINT_THRESHOLD_C {
+                let obs_mins = (span / 60.0).round().max(30.0) as u64;
+                let dur = format_minutes_brief(obs_mins);
+                let pair_note = pair_counts
+                    .into_iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|((hot, cool), _)| format!("{hot} hotter than {cool} across {dur}"))
+                    .unwrap_or_else(|| format!("across {dur}"));
+                hints.push(ThermalHealthHint {
+                    code: "cpu-socket-skew".to_string(),
+                    title: format!("Sustained +{median_skew}C CPU socket skew"),
+                    message: format!(
+                        "Sustained +{median_skew}C CPU socket skew detected ({pair_note}) — could reflect uneven workload or 1U airflow, dust-packed heatsink fins, heatsink mounting, or aging thermal paste worth inspecting at your next maintenance window."
+                    ),
+                    median_skew_c: Some(median_skew),
+                    median_delta_c: None,
+                    observation_minutes: obs_mins,
+                });
+            }
+        }
+    }
+
+    // 2. Persistently elevated CPU - Inlet thermal rise under sustained high fan duty
+    let delta_samples: Vec<(&ThermalHealthSample, i32, u8)> = samples
+        .iter()
+        .filter_map(|s| {
+            if s.epoch <= 0.0 {
+                return None;
+            }
+            let inlet = s.inlet_temp_c?;
+            let fan = s.fan_pct?;
+            Some((s, s.cpu_temp_c - inlet, fan))
+        })
+        .collect();
+    if delta_samples.len() >= MIN_HEALTH_HINT_SAMPLES {
+        let min_ep = delta_samples
+            .iter()
+            .map(|(s, _, _)| s.epoch)
+            .fold(f64::INFINITY, f64::min);
+        let max_ep = delta_samples
+            .iter()
+            .map(|(s, _, _)| s.epoch)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span = max_ep - min_ep;
+        if span >= MIN_HEALTH_HINT_SPAN_SECONDS {
+            let mut deltas: Vec<i32> = delta_samples.iter().map(|(_, d, _)| *d).collect();
+            let mut fans: Vec<i32> = delta_samples
+                .iter()
+                .map(|(_, _, f)| i32::from(*f))
+                .collect();
+            deltas.sort_unstable();
+            fans.sort_unstable();
+            let p50_delta = percentile_sorted(&deltas, 0.50);
+            let p50_fan = percentile_sorted(&fans, 0.50);
+            if p50_delta >= THERMAL_DELTA_HINT_THRESHOLD_C
+                && p50_fan >= i32::from(THERMAL_DELTA_MIN_FAN_PCT)
+            {
+                let obs_mins = (span / 60.0).round().max(30.0) as u64;
+                let dur = format_minutes_brief(obs_mins);
+                hints.push(ThermalHealthHint {
+                    code: "high-thermal-delta".to_string(),
+                    title: format!("Elevated CPU-to-inlet rise (+{p50_delta}C at {p50_fan}% fan)"),
+                    message: format!(
+                        "Persistently high CPU-to-inlet temperature rise (median +{p50_delta}C while fans ran at median {p50_fan}% duty over {dur}) — could reflect sustained heavy load, restricted rack airflow, dust-packed heatsink fins, or aging thermal paste worth inspecting at your next maintenance window."
+                    ),
+                    median_skew_c: None,
+                    median_delta_c: Some(p50_delta),
+                    observation_minutes: obs_mins,
+                });
+            }
+        }
+    }
+
+    hints
 }

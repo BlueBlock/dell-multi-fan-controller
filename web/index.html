@@ -448,6 +448,26 @@ body {
   font-family: var(--font-mono);
 }
 
+.socket-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  margin-top: 3px;
+  font-family: var(--font-mono);
+  line-height: 1.3;
+}
+
+.socket-row span {
+  white-space: nowrap;
+}
+
+.socket-skew-hi {
+  color: var(--accent);
+  font-weight: 700;
+}
+
 .temp-bar {
   height: 4px;
   border-radius: 99px;
@@ -607,6 +627,8 @@ body {
 .host-warn-pill.crit { background: var(--crit-soft); border-color: rgba(251,113,133,0.3); color: var(--crit); }
 .host-warn-pill.warn { background: var(--warn-soft); border-color: rgba(251,191,36,0.3); color: var(--warn); }
 .host-warn-pill.info { background: var(--surface-3); border-color: var(--border); color: var(--text-muted); }
+.host-warn-pill.hint { background: var(--accent-soft); border-color: rgba(56,189,248,0.28); color: var(--text); align-items: flex-start; line-height: 1.4; }
+.host-warn-pill.hint strong { color: var(--accent); white-space: nowrap; }
 
 /* Events Panel */
 .events-card {
@@ -1241,6 +1263,12 @@ body {
           <strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span>
         </div>`);
     }
+    (server.thermal_health_hints || []).forEach(h => {
+      warnItems.push(`
+        <div class="host-warn-pill hint" title="Informational thermal maintenance hint (not an alarm)">
+          <strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span>
+        </div>`);
+    });
     if (server.curve_advice) {
       warnItems.push(`
         <details class="host-warn-pill info" style="display:block;cursor:pointer">
@@ -1255,6 +1283,14 @@ body {
     const warningsHtml = warnItems.length
       ? `<div class="host-warnings">${warnItems.join("")}</div>`
       : "";
+
+    const cpuSocketEntries = Object.entries(server.cpu_temps_c || {});
+    const cpuSocketsHtml = cpuSocketEntries.length >= 2
+      ? `<div class="socket-row" title="Individual CPU socket temperatures">${cpuSocketEntries.map(([k, v]) => `<span>${esc(k)} ${v}°</span>`).join("")}${server.cpu_socket_skew_c != null ? `<span class="${server.cpu_socket_skew_c >= 10 ? "socket-skew-hi" : ""}">Δ${server.cpu_socket_skew_c}°</span>` : ""}</div>`
+      : "";
+    const cpuBoxTitle = cpuSocketEntries.length
+      ? `CPU sensors: ${cpuSocketEntries.map(([k, v]) => `${k} ${v}°C`).join(", ")}`
+      : "Max CPU-zone temperature";
 
     const histPoints = historyCache[server.index] || [];
 
@@ -1280,9 +1316,10 @@ body {
         ${warningsHtml}
 
         <div class="metrics-strip">
-          <div class="metric-box">
+          <div class="metric-box" title="${esc(cpuBoxTitle)}">
             <div class="label">CPU Max Temp</div>
             <div class="val" style="color:${tCol}">${server.cpu_temp_c != null ? `${server.cpu_temp_c}°C` : "--"}</div>
+            ${cpuSocketsHtml}
             <div class="sub">Emerg ${server.emergency_threshold_c}°C${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${(server.temp_slope_c_per_min > 0 ? "+" : "")}${Number(server.temp_slope_c_per_min).toFixed(1)}°C/m` : ""}</div>
             <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
           </div>
@@ -1347,9 +1384,15 @@ body {
         const p = points[Math.round(rel * (points.length - 1))];
         if (!p) return;
         tip.style.display = "block";
+        const sockEntries = Object.entries(p.cpu_temps_c || {});
+        const cpuTip = p.cpu_temp_c != null
+          ? (sockEntries.length >= 2
+              ? `CPU: ${p.cpu_temp_c}°C (${sockEntries.map(([k, v]) => `${esc(k)} ${v}`).join(" / ")})`
+              : `CPU: ${p.cpu_temp_c}°C`)
+          : null;
         tip.innerHTML = [
           `<strong>${esc(p.ts || "")}</strong>`,
-          p.cpu_temp_c != null ? `CPU: ${p.cpu_temp_c}°C` : null,
+          cpuTip,
           p.inlet_temp_c != null ? `Inlet: ${p.inlet_temp_c}°C` : null,
           p.fan_pct != null ? `Fan: ${p.fan_pct}%` : null,
           p.max_fan_rpm != null ? `RPM: ${p.max_fan_rpm.toLocaleString()}` : null,

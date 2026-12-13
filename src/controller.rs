@@ -1,12 +1,12 @@
 use crate::config::{ControlStrategy, DebugLogMode, FanBand, PidConfig, ServerConfig};
 use crate::ipmi::{
-    apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperatures, IpmiRunner,
+    apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperature_sensors, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
 use crate::telemetry::{FanReading, HostTickSnapshot};
 use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -581,6 +581,16 @@ fn insert_ambient_temps(
     }
 }
 
+fn insert_cpu_temps(payload: &mut Map<String, Value>, cpu_temps_c: &BTreeMap<String, i32>) {
+    if !cpu_temps_c.is_empty() {
+        let mut obj = Map::with_capacity(cpu_temps_c.len());
+        for (sensor, temp) in cpu_temps_c {
+            obj.insert(sensor.clone(), Value::from(*temp));
+        }
+        payload.insert("cpu_temps_c".into(), Value::Object(obj));
+    }
+}
+
 pub fn control_server<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -609,7 +619,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     now_epoch: f64,
 ) -> Result<(ServerState, HostTickSnapshot), String> {
     let sdr = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
-    let (cpu_temps, all_temps) = parse_temperatures(&sdr);
+    let (cpu_sensors, all_temps) = parse_temperature_sensors(&sdr);
+    let cpu_temps: Vec<i32> = cpu_sensors.iter().map(|(_, t)| *t).collect();
+    let cpu_temps_c: BTreeMap<String, i32> = cpu_sensors.into_iter().collect();
     let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
 
     let fan_sdr = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
@@ -660,6 +672,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reason: "no-cpu-sensors".to_string(),
             cpu_temp_c: None,
             cpu_temps: Vec::new(),
+            cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
@@ -718,6 +731,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(emergency_fan));
             payload.insert("band_index".into(), Value::from(emergency_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
@@ -741,6 +755,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 reason: "emergency-static-hold".to_string(),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
+                cpu_temps_c,
                 inlet_temp_c: inlet_temp,
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: emergency_fan,
@@ -779,6 +794,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             );
             payload.insert("fan_pct".into(), Value::from(state.fan_pct));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
@@ -802,6 +818,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 reason: "emergency-enter".to_string(),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
+                cpu_temps_c,
                 inlet_temp_c: inlet_temp,
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: state.fan_pct,
@@ -838,6 +855,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         );
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
@@ -846,6 +864,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reason: "emergency-hold".to_string(),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
+            cpu_temps_c,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
@@ -894,6 +913,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(desired_fan));
             payload.insert("band_index".into(), Value::from(desired_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
@@ -917,6 +937,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 reason: "emergency-exit".to_string(),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
+                cpu_temps_c,
                 inlet_temp_c: inlet_temp,
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: desired_fan,
@@ -954,6 +975,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         payload.insert("release_c".into(), Value::from(emergency_release_temp));
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
@@ -962,6 +984,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reason: "await-recovery".to_string(),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
+            cpu_temps_c,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
@@ -1083,6 +1106,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         if inlet_boost_active {
             payload.insert("inlet_boost".into(), Value::from(true));
         }
+        insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
@@ -1106,6 +1130,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reason: reason_with_inlet,
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
+            cpu_temps_c,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: desired_fan,
@@ -1167,6 +1192,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     if inlet_boost_active {
         payload.insert("inlet_boost".into(), Value::from(true));
     }
+    insert_cpu_temps(&mut payload, &cpu_temps_c);
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
     debug_logger.write_event(payload);
 
@@ -1190,6 +1216,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         reason,
         cpu_temp_c: Some(max_cpu),
         cpu_temps,
+        cpu_temps_c,
         inlet_temp_c: inlet_temp,
         exhaust_temp_c: exhaust_temp,
         fan_pct: state.fan_pct,
