@@ -325,6 +325,16 @@ fn format_minutes_brief(mins: u64) -> String {
 /// 2. Persistently elevated `CPU - Inlet` rise at high fan duty: median rise >= `48C`
 ///    while median fan duty >= `55%` across >= 30 minutes and >= 10 samples.
 pub fn compute_thermal_health_hints(samples: &[ThermalHealthSample]) -> Vec<ThermalHealthHint> {
+    compute_thermal_health_hints_with_threshold(samples, SOCKET_SKEW_HINT_THRESHOLD_C)
+}
+
+/// Same as [`compute_thermal_health_hints`], allowing a custom per-server CPU socket skew
+/// threshold (in °C) for chassis with expected front-to-back CPU airflow gradients.
+pub fn compute_thermal_health_hints_with_threshold(
+    samples: &[ThermalHealthSample],
+    skew_threshold_c: i32,
+) -> Vec<ThermalHealthHint> {
+    let skew_threshold_c = skew_threshold_c.max(1);
     let mut hints = Vec::new();
 
     // 1. Multi-socket CPU skew check
@@ -357,7 +367,7 @@ pub fn compute_thermal_health_hints(samples: &[ThermalHealthSample]) -> Vec<Ther
             }
             skews.sort_unstable();
             let median_skew = percentile_sorted(&skews, 0.50);
-            if median_skew >= SOCKET_SKEW_HINT_THRESHOLD_C {
+            if median_skew >= skew_threshold_c {
                 let obs_mins = (span / 60.0).round().max(30.0) as u64;
                 let dur = format_minutes_brief(obs_mins);
                 let pair_note = pair_counts

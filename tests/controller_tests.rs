@@ -4646,3 +4646,136 @@ fn test_presets_defaults_inheritance_probe_generate_config_and_full_example_conf
     assert_eq!(gsrvs[0].idrac_host, "192.0.2.30");
     assert!(!gsrvs[0].monitor_only);
 }
+
+#[test]
+fn test_thermal_hints_config_overrides_hot_reload_and_web_ui_acknowledge_flow() {
+    // 1) Config parsing: defaults inheritance + per-server override + range validation
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("hints.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "defaults": {
+                "thermal_hints_enabled": true,
+                "thermal_hint_skew_threshold_c": 14
+            },
+            "servers": [
+                {
+                    "name": "node-1u",
+                    "idrac_host": "192.0.2.40",
+                    "idrac_username": "root",
+                    "idrac_password": "pw",
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+                },
+                {
+                    "name": "node-muted",
+                    "idrac_host": "192.0.2.41",
+                    "idrac_username": "root",
+                    "idrac_password": "pw",
+                    "thermal_hints_enabled": false,
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ctrl, srvs) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert!(srvs[0].thermal_hints_enabled);
+    assert_eq!(srvs[0].thermal_hint_skew_threshold_c, Some(14));
+    assert!(!srvs[1].thermal_hints_enabled);
+
+    // Invalid skew threshold fails cleanly
+    let bad_path = tmp.path().join("bad_hints.json");
+    fs::write(
+        &bad_path,
+        json!({
+            "servers": [{
+                "name": "node-bad",
+                "idrac_host": "192.0.2.42",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "thermal_hint_skew_threshold_c": 2,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_path, |_| None).unwrap_err();
+    assert!(err.contains("thermal_hint_skew_threshold_c"));
+
+    // 2) TelemetryState respects custom threshold (14C suppresses 12C skew) & hot-reload toggling
+    let mut tel = TelemetryState::new(&ctrl, &srvs, 1000.0, false);
+    for i in 0..12 {
+        let mut temps = std::collections::BTreeMap::new();
+        temps.insert("CPU1".to_string(), 66);
+        temps.insert("CPU2".to_string(), 54); // 12C skew: >= default 10C, but < custom 14C!
+        let tick = dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(66),
+            cpu_temps_c: temps,
+            inlet_temp_c: Some(22),
+            fan_pct: 20,
+            ..Default::default()
+        };
+        let ep = 1000.0 + (i as f64) * 200.0; // spans 2200s (> 30m)
+        tel.record_tick("node-1u", tick.clone(), ep);
+        tel.record_tick("node-muted", tick, ep);
+    }
+    assert!(tel.servers[0].thermal_health_hints.is_empty());
+    assert!(tel.servers[1].thermal_health_hints.is_empty());
+
+    // Lowering node-1u threshold via hot-reload to 10C immediately surfaces the 12C skew hint
+    let mut reloaded = srvs.clone();
+    reloaded[0].thermal_hint_skew_threshold_c = Some(10);
+    tel.apply_hot_reload_configs(&reloaded, 4000.0);
+    assert_eq!(tel.servers[0].thermal_health_hints.len(), 1);
+    assert_eq!(
+        tel.servers[0].thermal_health_hints[0].code,
+        "cpu-socket-skew"
+    );
+    assert_eq!(
+        tel.servers[0].thermal_health_hints[0].median_skew_c,
+        Some(12)
+    );
+
+    // Disabling hints via hot-reload clears them cleanly
+    reloaded[0].thermal_hints_enabled = false;
+    tel.apply_hot_reload_configs(&reloaded, 4030.0);
+    assert!(tel.servers[0].thermal_health_hints.is_empty());
+
+    // 3) Summary report respects thermal_hints_enabled and thermal_hint_skew_threshold_c
+    let mut jsonl = String::new();
+    for i in 0..12 {
+        let mins = i * 4; // 0m..44m (> 30m span)
+        jsonl.push_str(&format!(
+            "{{\"ts\":\"2026-04-01T12:{:02}:00Z\",\"server\":\"node-1u\",\"mode\":\"static\",\"reason\":\"hold band\",\"temp_c\":66,\"cpu_temps_c\":{{\"CPU1\":66,\"CPU2\":54}},\"inlet_temp_c\":22,\"fan_pct\":20}}\n",
+            mins
+        ));
+    }
+    let summary = dell_multi_fan_controller::summary::LogSummary::from_jsonl(&jsonl);
+    let md_muted = summary.to_markdown(Some(&reloaded));
+    assert!(!md_muted.contains("Thermal health hint"));
+    reloaded[0].thermal_hints_enabled = true;
+    reloaded[0].thermal_hint_skew_threshold_c = Some(14); // 12C skew < 14C -> suppressed
+    let md_high_thresh = summary.to_markdown(Some(&reloaded));
+    assert!(!md_high_thresh.contains("Thermal health hint"));
+    reloaded[0].thermal_hint_skew_threshold_c = Some(10); // 12C skew >= 10C -> shown
+    let md_active = summary.to_markdown(Some(&reloaded));
+    assert!(md_active.contains("Thermal health hint"));
+
+    // 4) Embedded Web UI contains 30d Acknowledge, auto-resurface worsening, top banner, & Table View badge
+    let html_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("index.html");
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("dmfc-acked-hints"));
+    assert!(html.contains("HINT_RESURFACE_DELTA_C"));
+    assert!(html.contains("function acknowledgeHint("));
+    assert!(html.contains("function unacknowledgeHint("));
+    assert!(html.contains("Acknowledge (30d)"));
+    assert!(html.contains("data-banner-ack-server"));
+    assert!(html.contains(">HINT<"));
+}
