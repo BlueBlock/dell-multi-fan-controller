@@ -4,6 +4,26 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-13
+
+### Added
+- **Concurrent per-host polling workers:** Each enabled server now runs on its own independent polling thread so a slow WAN iDRAC or unreachable host timeout never delays thermal reactions on healthy local hosts. Active `ipmitool` calls wake and abort cleanly on `SIGTERM`/`SIGINT`, and shutdown safety writes execute in parallel.
+- **Automatic runtime adaptive anti-hunting (`auto_damp_hunting`, default `true`):**
+  - Replaced raw transition counts with **direction reversal** (`up <-> down`) tracking over a 60-minute sliding window so normal workload ramps (`0 -> 1 -> 2 -> 1 -> 0`) never false-positive.
+  - When `>= 3` reversals occur in 60m, temporarily boosts effective `hysteresis_down_c` (`+1C` at L1; `+2C` at L2 at `>= 5` reversals) and `min_step_hold_seconds` (`2x` / `3x`, capped at `600s`), decaying back to baseline once calm (`<= 1` reversal). **Step-up remains 100% immediate** regardless of damping level.
+  - Emits concrete, copy-pasteable curve tuning suggestions in both the Web UI and `--summarize-log` output (showing effective damping level and suggested `hysteresis_down_c`, `min_step_hold_seconds`, intermediate band, or `max_step_down_bands`).
+- **Optional gradual step-down (`max_step_down_bands`):** New per-server optional setting (default `null` / unlimited) that limits cooldown steps to at most `N` bands per dwell period (e.g., `1`) to prevent abrupt multi-band drops and immediate reheat bounces. Step-up remains immediate.
+- **Read-only Prometheus metrics (`GET /metrics`) & loop-liveness probe (`GET /healthz`):**
+  - `GET /metrics` exposes `dmfc_*` Prometheus text-exposition gauges and counters (`dmfc_up`, `dmfc_uptime_seconds`, CPU/inlet/exhaust temps, fan duty %, per-fan RPM, active band/mode, emergency state, adaptive damping level, 1h reversals, IPMI error/RPM-guard/transition counters) — strictly credential-free with labels limited to `server`, `fan`, `mode`, and `direction`.
+  - `GET /healthz` returns `200 OK` when the control loop is starting or actively completing host cycles and `503 Service Unavailable` if no cycle completes within the staleness threshold (`max(loop_interval * 4, max_host_timeout * 2, 120)` seconds).
+
+### Changed
+- **Safer shutdown default under `force_static_mode: true`:** When `shutdown_fan_pct` is omitted, graceful shutdown now preserves each host's active `fan_pct` (`max(state.fan_pct, fan_curve[0].fan_pct)`, logged as `shutdown-safety-preserve`) instead of dropping a warm server down to its idle `fan_curve[0]` floor during container restarts. Explicit `shutdown_fan_pct` continues to take precedence whenever configured.
+- **Supply-chain & CI hardening:** Migrated from `chrono` (`RUSTSEC-2026-0543`) to `jiff 1.1`, set MSRV `1.85`, added `cargo-deny` (`deny.toml`), `zizmor`, OpenSSF Scorecard, and Dependabot automation.
+
+### Tests
+- Expanded test suite to 48 unit & integration tests covering concurrent/parallel shutdown preservation, `max_step_down_bands`, reversal-based hunting detection, L1/L2 adaptive damping & decay, concrete tuning hints, `/metrics` Prometheus exposition & credential-free checks, and `/healthz` active vs. stale responses.
+
 ## [1.3.0] - 2026-12-13
 
 ### Added

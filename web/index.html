@@ -1148,10 +1148,12 @@ body {
     const tCol = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
 
     const dwellElapsed = server.last_change_epoch > 0 ? Math.max(0, Math.floor(nowEpoch - server.last_change_epoch)) : 0;
-    const dwellLeft = Math.max(0, server.min_step_hold_seconds - dwellElapsed);
+    const effDwell = server.effective_dwell_seconds || server.min_step_hold_seconds;
+    const effHyst = server.effective_hysteresis_c != null ? server.effective_hysteresis_c : server.hysteresis_down_c;
+    const dwellLeft = Math.max(0, effDwell - dwellElapsed);
     const dwellText = server.mode === "static"
       ? (dwellLeft > 0 ? `Dwell ${dwellLeft}s left` : `Dwell ready`)
-      : `Hold ${server.min_step_hold_seconds}s`;
+      : `Hold ${effDwell}s`;
 
     const ambientLine = [
       server.inlet_temp_c != null ? `Inlet ${server.inlet_temp_c}°C` : null,
@@ -1162,11 +1164,18 @@ body {
       ? `<div class="fans-grid">${server.fans.map(f => renderFanTile(f, server.max_fan_rpm_guard)).join("")}</div>`
       : `<div class="empty-note">No fan RPM sensors reported on last sweep</div>`;
 
-    const warningsHtml = (server.warnings && server.warnings.length)
-      ? `<div class="host-warnings">${server.warnings.map(w => `
-          <div class="host-warn-pill ${esc(w.level)}">
-            <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
-          </div>`).join("")}</div>`
+    const warnItems = (server.warnings || []).map(w => `
+      <div class="host-warn-pill ${esc(w.level)}">
+        <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
+      </div>`);
+    if (server.tuning_suggestion) {
+      warnItems.push(`
+        <div class="host-warn-pill info">
+          <strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span>
+        </div>`);
+    }
+    const warningsHtml = warnItems.length
+      ? `<div class="host-warnings">${warnItems.join("")}</div>`
       : "";
 
     const histPoints = historyCache[server.index] || [];
@@ -1179,6 +1188,7 @@ body {
               <h3 class="server-name">${esc(server.name)}</h3>
               ${statusBadge(server)}
               ${server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
+              ${server.adaptive_damping_level > 0 ? `<span class="badge badge-accent" title="Adaptive anti-hunting active">DAMP L${server.adaptive_damping_level}</span>` : ""}
             </div>
             <div class="server-meta">
               reason=${esc(server.reason)} · updated=${esc(server.last_updated_ts || "pending")}
@@ -1209,7 +1219,7 @@ body {
           <div class="metric-box">
             <div class="label">Damping &amp; Guard</div>
             <div class="val" style="font-size:0.95rem;margin-top:5px">${esc(dwellText)}</div>
-            <div class="sub">Hyst -${server.hysteresis_down_c}°C · ${server.max_fan_rpm_guard ? `Guard ${server.max_fan_rpm_guard}` : "No RPM guard"}</div>
+            <div class="sub">Hyst -${effHyst}°C${server.adaptive_damping_level > 0 ? " (auto)" : ""} · ${server.max_fan_rpm_guard ? `Guard ${server.max_fan_rpm_guard}` : "No RPM guard"}</div>
           </div>
         </div>
 

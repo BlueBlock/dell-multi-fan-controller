@@ -2,6 +2,8 @@ use crate::config::ServerConfig;
 use crate::controller::log_line;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,8 +32,18 @@ pub fn build_ipmitool_args(server: &ServerConfig, args: &[&str]) -> Vec<String> 
     cmd_args
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct IpmitoolRunner;
+#[derive(Debug, Default, Clone)]
+pub struct IpmitoolRunner {
+    stop_flag: Option<Arc<AtomicBool>>,
+}
+
+impl IpmitoolRunner {
+    pub fn with_stop_flag(stop_flag: Arc<AtomicBool>) -> Self {
+        Self {
+            stop_flag: Some(stop_flag),
+        }
+    }
+}
 
 impl IpmiRunner for IpmitoolRunner {
     fn run(
@@ -75,6 +87,17 @@ impl IpmiRunner for IpmitoolRunner {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
+                    if self
+                        .stop_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::SeqCst))
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err("ipmitool aborted due to shutdown signal".to_string());
+                    }
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();

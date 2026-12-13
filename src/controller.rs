@@ -6,13 +6,18 @@ use crate::probe::sanitize_command_error;
 use crate::telemetry::{FanReading, HostTickSnapshot};
 use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const REVERSAL_WINDOW_SECONDS: f64 = 3600.0;
+const ADAPTIVE_DWELL_CAP_SECONDS: u64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlMode {
+    #[default]
     Static,
     DellDynamic,
 }
@@ -26,7 +31,7 @@ impl ControlMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerState {
     pub mode: ControlMode,
     pub band_index: usize,
@@ -34,6 +39,115 @@ pub struct ServerState {
     pub last_change_epoch: f64,
     pub loops_since_reassert: u32,
     pub initialized: bool,
+    /// Last band movement direction: `1` = up, `-1` = down, `0` = none yet.
+    pub last_step_direction: i8,
+    /// Sliding 60-minute window of `(epoch, low_band, high_band)` direction reversals.
+    pub recent_reversals: VecDeque<(f64, usize, usize)>,
+    /// Current runtime adaptive damping level (`0` = off, `1` = +1C / 2x dwell, `2` = +2C / 3x dwell).
+    pub adaptive_damping_level: u8,
+}
+
+pub fn effective_damping(server: &ServerConfig, level: u8) -> (i32, u64) {
+    if !server.auto_damp_hunting || level == 0 {
+        return (server.hysteresis_down_c, server.min_step_hold_seconds);
+    }
+    match level {
+        1 => (
+            server.hysteresis_down_c + 1,
+            server
+                .min_step_hold_seconds
+                .saturating_mul(2)
+                .min(ADAPTIVE_DWELL_CAP_SECONDS)
+                .max(server.min_step_hold_seconds),
+        ),
+        _ => (
+            server.hysteresis_down_c + 2,
+            server
+                .min_step_hold_seconds
+                .saturating_mul(3)
+                .min(ADAPTIVE_DWELL_CAP_SECONDS)
+                .max(server.min_step_hold_seconds),
+        ),
+    }
+}
+
+/// Compute a concrete, copy-pasteable curve tuning suggestion for an oscillating band pair.
+pub fn build_hunting_suggestion(
+    server: &ServerConfig,
+    reversals: &VecDeque<(f64, usize, usize)>,
+) -> Option<String> {
+    if reversals.len() < 3 {
+        return None;
+    }
+
+    let mut pair_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    for &(_, low, high) in reversals {
+        *pair_counts.entry((low, high)).or_insert(0) += 1;
+    }
+    let (&(low_idx, high_idx), _) = pair_counts.iter().max_by_key(|(_, &c)| c)?;
+    let low_band = server.fan_curve.get(low_idx)?;
+    let high_band = server.fan_curve.get(high_idx)?;
+
+    let suggested_hyst = server.hysteresis_down_c + 1;
+    let suggested_dwell = server
+        .min_step_hold_seconds
+        .saturating_mul(2)
+        .min(ADAPTIVE_DWELL_CAP_SECONDS)
+        .max(server.min_step_hold_seconds);
+
+    let mut suggestion = format!(
+        "Oscillating between Band {low_idx} ({}C->{}%) and Band {high_idx} ({}C->{}%): try \"hysteresis_down_c\": {suggested_hyst}, \"min_step_hold_seconds\": {suggested_dwell}",
+        low_band.temp_gte_c, low_band.fan_pct, high_band.temp_gte_c, high_band.fan_pct
+    );
+
+    if low_band.temp_gte_c > 0
+        && high_band.temp_gte_c - low_band.temp_gte_c >= 4
+        && high_band.fan_pct > low_band.fan_pct + 1
+    {
+        let mid_temp = low_band.temp_gte_c + (high_band.temp_gte_c - low_band.temp_gte_c) / 2;
+        let mid_pct = low_band.fan_pct + (high_band.fan_pct - low_band.fan_pct) / 2;
+        suggestion.push_str(&format!(
+            ", or insert intermediate band {{\"temp_gte_c\": {mid_temp}, \"fan_pct\": {mid_pct}}}"
+        ));
+    }
+
+    if high_idx.saturating_sub(low_idx) > 1 && server.max_step_down_bands.is_none() {
+        suggestion.push_str(", or set \"max_step_down_bands\": 1");
+    }
+
+    Some(suggestion)
+}
+
+fn prune_and_evaluate_damping(
+    server: &ServerConfig,
+    reversals: &mut VecDeque<(f64, usize, usize)>,
+    current_level: u8,
+    now_epoch: f64,
+) -> u8 {
+    let cutoff = now_epoch - REVERSAL_WINDOW_SECONDS;
+    while let Some(&(ts, _, _)) = reversals.front() {
+        if ts < cutoff {
+            reversals.pop_front();
+        } else {
+            break;
+        }
+    }
+
+    if !server.auto_damp_hunting {
+        return 0;
+    }
+
+    let count = reversals.len();
+    if count >= 5 {
+        2
+    } else if count >= 3 {
+        current_level.max(1)
+    } else if count <= 1 {
+        0
+    } else {
+        // Hold existing level while 2 reversals remain in the window; decays cleanly once <= 1.
+        current_level
+    }
 }
 
 pub fn timestamp_now() -> String {
@@ -70,11 +184,25 @@ pub struct DebugLogger {
     mode: DebugLogMode,
     last_mode_by_server: HashMap<String, String>,
     error_reported: bool,
+    buffer_mode: bool,
+    buffered: Vec<Map<String, Value>>,
 }
 
 impl DebugLogger {
     pub fn new(path: Option<String>) -> Self {
         Self::with_options(path, 10 * 1024 * 1024, 3, DebugLogMode::All)
+    }
+
+    /// Create an in-memory buffering logger for worker threads to flush into a shared `DebugLogger`.
+    pub fn buffered() -> Self {
+        Self {
+            buffer_mode: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn take_buffered(&mut self) -> Vec<Map<String, Value>> {
+        std::mem::take(&mut self.buffered)
     }
 
     pub fn with_options(
@@ -90,6 +218,8 @@ impl DebugLogger {
             mode,
             last_mode_by_server: HashMap::new(),
             error_reported: false,
+            buffer_mode: false,
+            buffered: Vec::new(),
         }
     }
 
@@ -173,6 +303,10 @@ impl DebugLogger {
     }
 
     pub fn write_event(&mut self, mut payload: Map<String, Value>) {
+        if self.buffer_mode {
+            self.buffered.push(payload);
+            return;
+        }
         if self.path.is_none() || !self.should_record(&payload) {
             return;
         }
@@ -239,6 +373,9 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         last_change_epoch: 0.0,
         loops_since_reassert: 0,
         initialized: false,
+        last_step_direction: 0,
+        recent_reversals: VecDeque::new(),
+        adaptive_damping_level: 0,
     }
 }
 
@@ -266,17 +403,24 @@ pub fn maybe_change_band(
         return (desired, "startup-init");
     }
 
+    // Step-UP is ALWAYS immediate — never delayed by adaptive damping or step limits.
     if desired > state.band_index {
         return (desired, "band up");
     }
 
     if desired < state.band_index {
+        let (eff_hyst, eff_dwell) = effective_damping(server, state.adaptive_damping_level);
         let current_floor = server.fan_curve[state.band_index].temp_gte_c;
-        let down_allowed_temp = current_floor - server.hysteresis_down_c;
-        let held_long_enough =
-            (now_epoch - state.last_change_epoch) >= server.min_step_hold_seconds as f64;
+        let down_allowed_temp = current_floor - eff_hyst;
+        let held_long_enough = (now_epoch - state.last_change_epoch) >= eff_dwell as f64;
         if max_cpu_temp <= down_allowed_temp && held_long_enough {
-            return (desired, "band down");
+            let target = match server.max_step_down_bands {
+                Some(max_step) if max_step >= 1 => {
+                    desired.max(state.band_index.saturating_sub(max_step))
+                }
+                _ => desired,
+            };
+            return (target, "band down");
         }
         return (state.band_index, "hold down");
     }
@@ -358,6 +502,15 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         .map(|(name, rpm)| FanReading { name, rpm })
         .collect();
 
+    let mut reversals = state.recent_reversals.clone();
+    let mut damping_level = prune_and_evaluate_damping(
+        server,
+        &mut reversals,
+        state.adaptive_damping_level,
+        now_epoch,
+    );
+    let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
+
     if cpu_temps.is_empty() {
         // Common when host OS/CPUs are powered off but iDRAC remains reachable.
         // Skip control writes instead of error-spamming every loop.
@@ -398,6 +551,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
+            adaptive_damping_level: damping_level,
+            effective_hysteresis_c: eff_hyst,
+            effective_dwell_seconds: eff_dwell,
+            reversals_1h: reversals.len(),
+            tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
         return Ok((state.clone(), snap));
     }
@@ -437,6 +595,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
+                last_step_direction: 1,
+                recent_reversals: reversals.clone(),
+                adaptive_damping_level: damping_level,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -452,6 +613,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 max_fan_rpm,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
+                adaptive_damping_level: damping_level,
+                effective_hysteresis_c: eff_hyst,
+                effective_dwell_seconds: eff_dwell,
+                reversals_1h: reversals.len(),
+                tuning_suggestion: build_hunting_suggestion(server, &reversals),
             };
             return Ok((next, snap));
         }
@@ -484,6 +650,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
+                last_step_direction: state.last_step_direction,
+                recent_reversals: reversals.clone(),
+                adaptive_damping_level: damping_level,
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
@@ -499,6 +668,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 max_fan_rpm,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
+                adaptive_damping_level: damping_level,
+                effective_hysteresis_c: eff_hyst,
+                effective_dwell_seconds: eff_dwell,
+                reversals_1h: reversals.len(),
+                tuning_suggestion: build_hunting_suggestion(server, &reversals),
             };
             return Ok((next, snap));
         }
@@ -536,6 +710,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
+            adaptive_damping_level: damping_level,
+            effective_hysteresis_c: eff_hyst,
+            effective_dwell_seconds: eff_dwell,
+            reversals_1h: reversals.len(),
+            tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
         return Ok((state.clone(), snap));
     }
@@ -573,6 +752,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
+                last_step_direction: 0,
+                recent_reversals: reversals.clone(),
+                adaptive_damping_level: damping_level,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -588,6 +770,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 max_fan_rpm,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
+                adaptive_damping_level: damping_level,
+                effective_hysteresis_c: eff_hyst,
+                effective_dwell_seconds: eff_dwell,
+                reversals_1h: reversals.len(),
+                tuning_suggestion: build_hunting_suggestion(server, &reversals),
             };
             return Ok((next, snap));
         }
@@ -626,14 +813,50 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
+            adaptive_damping_level: damping_level,
+            effective_hysteresis_c: eff_hyst,
+            effective_dwell_seconds: eff_dwell,
+            reversals_1h: reversals.len(),
+            tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
         return Ok((state.clone(), snap));
     }
 
-    let (desired_idx, base_reason) = maybe_change_band(server, state, max_cpu, now_epoch);
+    let mut eval_state = state.clone();
+    eval_state.adaptive_damping_level = damping_level;
+    let (desired_idx, base_reason) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
     let desired_fan = server.fan_curve[desired_idx].fan_pct;
 
     if !state.initialized || desired_fan != state.fan_pct {
+        let mut next_dir = state.last_step_direction;
+        if state.initialized && desired_idx != state.band_index {
+            let new_dir: i8 = if desired_idx > state.band_index {
+                1
+            } else {
+                -1
+            };
+            if state.last_step_direction != 0 && new_dir != state.last_step_direction {
+                let low = state.band_index.min(desired_idx);
+                let high = state.band_index.max(desired_idx);
+                reversals.push_back((now_epoch, low, high));
+                let new_level =
+                    prune_and_evaluate_damping(server, &mut reversals, damping_level, now_epoch);
+                if new_level > damping_level {
+                    let (nh, nd) = effective_damping(server, new_level);
+                    log_line(&format!(
+                        "[{}] adaptive-anti-hunting=L{new_level} reversals_1h={} eff_hyst={}C eff_dwell={}s",
+                        server.name,
+                        reversals.len(),
+                        nh,
+                        nd
+                    ));
+                }
+                damping_level = new_level;
+            }
+            next_dir = new_dir;
+        }
+        let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
+
         apply_user_static(runner, server, desired_fan, timeout_seconds)?;
         log_line(&format!(
             "[{}] temp={}C mode=static fan={}% reason={} band={}",
@@ -652,6 +875,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             Value::from(server.fan_curve[desired_idx].temp_gte_c),
         );
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if damping_level > 0 {
+            payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
+        }
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
@@ -662,6 +888,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             last_change_epoch: now_epoch,
             loops_since_reassert: 0,
             initialized: true,
+            last_step_direction: next_dir,
+            recent_reversals: reversals.clone(),
+            adaptive_damping_level: damping_level,
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
@@ -677,6 +906,11 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             max_fan_rpm,
             last_change_epoch: now_epoch,
             loops_since_reassert: 0,
+            adaptive_damping_level: damping_level,
+            effective_hysteresis_c: eff_hyst,
+            effective_dwell_seconds: eff_dwell,
+            reversals_1h: reversals.len(),
+            tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
         return Ok((next, snap));
     }
@@ -716,6 +950,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         Value::from(server.fan_curve[state.band_index].temp_gte_c),
     );
     payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+    if damping_level > 0 {
+        payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
+    }
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
     debug_logger.write_event(payload);
 
@@ -726,6 +963,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         last_change_epoch: state.last_change_epoch,
         loops_since_reassert,
         initialized: true,
+        last_step_direction: state.last_step_direction,
+        recent_reversals: reversals.clone(),
+        adaptive_damping_level: damping_level,
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -741,8 +981,49 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         max_fan_rpm,
         last_change_epoch: state.last_change_epoch,
         loops_since_reassert,
+        adaptive_damping_level: damping_level,
+        effective_hysteresis_c: eff_hyst,
+        effective_dwell_seconds: eff_dwell,
+        reversals_1h: reversals.len(),
+        tuning_suggestion: build_hunting_suggestion(server, &reversals),
     };
     Ok((next, snap))
+}
+
+fn apply_shutdown_for_one<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    live_state: Option<&ServerState>,
+    default_timeout_seconds: u64,
+) {
+    let host_timeout = server.effective_timeout(default_timeout_seconds);
+    let result = if server.force_static_mode {
+        let floor = server.fan_curve[0].fan_pct;
+        let (safety_fan, reason) = match server.shutdown_fan_pct {
+            Some(explicit) => (explicit, "shutdown-safety-static"),
+            None => match live_state {
+                Some(st) if st.initialized => (st.fan_pct.max(floor), "shutdown-safety-preserve"),
+                _ => (floor, "shutdown-safety-static"),
+            },
+        };
+        apply_user_static(runner, server, safety_fan, host_timeout).map(|()| {
+            log_line(&format!(
+                "[{}] mode=static fan={}% reason={reason}",
+                server.name, safety_fan
+            ));
+        })
+    } else {
+        apply_dell_dynamic(runner, server, host_timeout).map(|()| {
+            log_line(&format!(
+                "[{}] mode=dell-dynamic reason=shutdown-safety",
+                server.name
+            ));
+        })
+    };
+
+    if let Err(err) = result {
+        log_line(&format!("[{}] shutdown-error={err}", server.name));
+    }
 }
 
 pub fn apply_shutdown_safety<R: IpmiRunner>(
@@ -750,32 +1031,41 @@ pub fn apply_shutdown_safety<R: IpmiRunner>(
     enabled_servers: &[ServerConfig],
     default_timeout_seconds: u64,
 ) {
+    apply_shutdown_safety_with_states(runner, enabled_servers, None, default_timeout_seconds);
+}
+
+pub fn apply_shutdown_safety_with_states<R: IpmiRunner>(
+    runner: &R,
+    enabled_servers: &[ServerConfig],
+    live_states: Option<&HashMap<String, ServerState>>,
+    default_timeout_seconds: u64,
+) {
     log_line(
         "Stop or time limit reached. Applying shutdown safety profile for all enabled servers.",
     );
     for server in enabled_servers {
-        let host_timeout = server.effective_timeout(default_timeout_seconds);
-        let result = if server.force_static_mode {
-            let safety_fan = server
-                .shutdown_fan_pct
-                .unwrap_or(server.fan_curve[0].fan_pct);
-            apply_user_static(runner, server, safety_fan, host_timeout).map(|()| {
-                log_line(&format!(
-                    "[{}] mode=static fan={}% reason=shutdown-safety-static",
-                    server.name, safety_fan
-                ));
-            })
-        } else {
-            apply_dell_dynamic(runner, server, host_timeout).map(|()| {
-                log_line(&format!(
-                    "[{}] mode=dell-dynamic reason=shutdown-safety",
-                    server.name
-                ));
-            })
-        };
-
-        if let Err(err) = result {
-            log_line(&format!("[{}] shutdown-error={err}", server.name));
-        }
+        let st = live_states.and_then(|m| m.get(&server.name));
+        apply_shutdown_for_one(runner, server, st, default_timeout_seconds);
     }
+}
+
+/// Apply shutdown safety profiles concurrently across all enabled hosts so slow WAN iDRACs
+/// do not delay safety writes for healthy local hosts inside Docker's stop grace period.
+pub fn apply_shutdown_safety_parallel<R: IpmiRunner + Sync>(
+    runner: &R,
+    enabled_servers: &[ServerConfig],
+    live_states: &HashMap<String, ServerState>,
+    default_timeout_seconds: u64,
+) {
+    log_line(
+        "Stop or time limit reached. Applying shutdown safety profile for all enabled servers (parallel).",
+    );
+    thread::scope(|scope| {
+        for server in enabled_servers {
+            let st = live_states.get(&server.name);
+            scope.spawn(move || {
+                apply_shutdown_for_one(runner, server, st, default_timeout_seconds);
+            });
+        }
+    });
 }

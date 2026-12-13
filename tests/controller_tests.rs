@@ -3,8 +3,9 @@ use dell_multi_fan_controller::config::{
     DebugLogMode, FanBand, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, control_server, control_server_with_snapshot, initial_state,
-    maybe_change_band, rotated_log_path, ControlMode, DebugLogger, ServerState,
+    apply_shutdown_safety, apply_shutdown_safety_parallel, apply_shutdown_safety_with_states,
+    build_hunting_suggestion, control_server, control_server_with_snapshot, effective_damping,
+    initial_state, maybe_change_band, rotated_log_path, ControlMode, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
@@ -119,6 +120,8 @@ fn make_server() -> ServerConfig {
         shutdown_fan_pct: Some(25),
         max_fan_rpm_guard: Some(9000),
         command_timeout_seconds: None,
+        max_step_down_bands: None,
+        auto_damp_hunting: true,
         fan_curve: vec![
             FanBand {
                 temp_gte_c: 0,
@@ -209,6 +212,7 @@ fn test_step_up_is_immediate() {
         last_change_epoch: 1000.0,
         loops_since_reassert: 0,
         initialized: true,
+        ..ServerState::default()
     };
     let (idx, reason) = maybe_change_band(&srv, &state, 66, 1005.0);
     assert_eq!(idx, 2);
@@ -227,6 +231,7 @@ fn test_step_down_requires_hysteresis_and_dwell() {
         last_change_epoch: 1000.0,
         loops_since_reassert: 0,
         initialized: true,
+        ..ServerState::default()
     };
 
     // Within hysteresis window (65 - 2 = 63; 64 is too warm)
@@ -434,6 +439,7 @@ fn test_emergency_force_static_uses_top_band() {
         last_change_epoch: 100.0,
         loops_since_reassert: 0,
         initialized: true,
+        ..ServerState::default()
     };
     let hot_sdr = "Temp | 0Eh | ok | 3.1 | 75 degrees C\n";
     let mock = MockIpmi::from_outputs(&[hot_sdr, SAMPLE_FAN_SDR, "", ""]);
@@ -463,6 +469,7 @@ fn test_emergency_dynamic_mode_and_recovery() {
         last_change_epoch: 100.0,
         loops_since_reassert: 0,
         initialized: true,
+        ..ServerState::default()
     };
     let hot_sdr = "Temp | 0Eh | ok | 3.1 | 73 degrees C\n";
     let warm_sdr = "Temp | 0Eh | ok | 3.1 | 70 degrees C\n";
@@ -501,6 +508,7 @@ fn test_rpm_guard_triggers_immediate_reassert() {
         last_change_epoch: 100.0,
         loops_since_reassert: 0,
         initialized: true,
+        ..ServerState::default()
     };
     let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
     let runaway_fan_sdr = "Fan1 | 30h | ok | 7.1 | 11500 RPM\n";
@@ -524,6 +532,7 @@ fn test_periodic_reassert_triggers_after_configured_loops() {
         last_change_epoch: 100.0,
         loops_since_reassert: 1,
         initialized: true,
+        ..ServerState::default()
     };
     let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
     let mock = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
@@ -1318,4 +1327,495 @@ fn test_summarize_log_handles_rfc3339_tz_change_and_none_rpm_guard() {
     );
     assert!(md.contains("rpm_guard=none"));
     assert!(!md.contains("rpm_guard=None"));
+}
+
+#[test]
+fn test_shutdown_safety_preserves_active_fan_pct_when_omitted() {
+    // Warm host with force_static_mode: true and shutdown_fan_pct: None preserves active fan_pct (35%)
+    // instead of dropping to fan_curve[0] (10%).
+    let mut warm_host = make_server();
+    warm_host.name = "warm-node".to_string();
+    warm_host.force_static_mode = true;
+    warm_host.shutdown_fan_pct = None;
+
+    let mut uninit_host = make_server();
+    uninit_host.name = "cold-node".to_string();
+    uninit_host.force_static_mode = true;
+    uninit_host.shutdown_fan_pct = None;
+
+    let mut explicit_host = make_server();
+    explicit_host.name = "explicit-node".to_string();
+    explicit_host.force_static_mode = true;
+    explicit_host.shutdown_fan_pct = Some(30);
+
+    let mut states = HashMap::new();
+    states.insert(
+        "warm-node".to_string(),
+        ServerState {
+            mode: ControlMode::Static,
+            band_index: 2,
+            fan_pct: 35,
+            initialized: true,
+            ..ServerState::default()
+        },
+    );
+    // cold-node has initialized=false, so it falls back to fan_curve[0] (10%).
+    states.insert("cold-node".to_string(), initial_state(&uninit_host));
+    states.insert(
+        "explicit-node".to_string(),
+        ServerState {
+            mode: ControlMode::Static,
+            band_index: 2,
+            fan_pct: 45,
+            initialized: true,
+            ..ServerState::default()
+        },
+    );
+
+    let mock = MockIpmi::from_outputs(&["", "", "", "", "", ""]);
+    apply_shutdown_safety_with_states(
+        &mock,
+        &[warm_host, uninit_host, explicit_host],
+        Some(&states),
+        20,
+    );
+
+    let args = mock.recorded_args();
+    assert_eq!(args.len(), 6);
+    // warm-node: 35% = 0x23
+    assert_eq!(args[1], vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x23"]);
+    // cold-node: 10% = 0x0a
+    assert_eq!(args[3], vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x0a"]);
+    // explicit-node: explicit 30% = 0x1e overrides active 45%
+    assert_eq!(args[5], vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x1e"]);
+}
+
+#[test]
+fn test_apply_shutdown_safety_parallel_covers_all_hosts() {
+    let mut s1 = make_server();
+    s1.name = "node-a".to_string();
+    s1.force_static_mode = true;
+    s1.shutdown_fan_pct = None;
+
+    let mut s2 = make_server();
+    s2.name = "node-b".to_string();
+    s2.force_static_mode = false;
+
+    let mut states = HashMap::new();
+    states.insert(
+        "node-a".to_string(),
+        ServerState {
+            fan_pct: 28,
+            initialized: true,
+            ..ServerState::default()
+        },
+    );
+
+    let mock = MockIpmi::from_outputs(&["", "", ""]);
+    apply_shutdown_safety_parallel(&mock, &[s1, s2], &states, 20);
+
+    let calls = mock.calls.lock().unwrap();
+    // node-a gets 2 static commands (0x01 0x00 + 0x02 0xff 0x1c); node-b gets 1 dynamic command (0x01 0x01)
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .any(|(name, args, _)| name == "node-a"
+                && args.last().map(String::as_str) == Some("0x1c"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(name, args, _)| name == "node-b"
+                && args.last().map(String::as_str) == Some("0x01"))
+    );
+}
+
+#[test]
+fn test_gradual_step_down_respects_max_step_down_bands() {
+    let mut srv = make_server();
+    srv.hysteresis_down_c = 2;
+    srv.min_step_hold_seconds = 60;
+    srv.max_step_down_bands = Some(1);
+    srv.fan_curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 10,
+        },
+        FanBand {
+            temp_gte_c: 55,
+            fan_pct: 15,
+        },
+        FanBand {
+            temp_gte_c: 62,
+            fan_pct: 22,
+        },
+        FanBand {
+            temp_gte_c: 68,
+            fan_pct: 32,
+        },
+    ];
+
+    // Step-up from Band 0 to Band 3 is STILL immediate (never throttled by max_step_down_bands).
+    let state_b0 = ServerState {
+        band_index: 0,
+        fan_pct: 10,
+        last_change_epoch: 100.0,
+        initialized: true,
+        ..ServerState::default()
+    };
+    assert_eq!(
+        maybe_change_band(&srv, &state_b0, 70, 105.0),
+        (3, "band up")
+    );
+
+    // Step-down from Band 3 when CPU drops to 40C (Band 0 desired) caps at Band 2 (3 - 1 = 2).
+    let state_b3 = ServerState {
+        band_index: 3,
+        fan_pct: 32,
+        last_change_epoch: 100.0,
+        initialized: true,
+        ..ServerState::default()
+    };
+    assert_eq!(
+        maybe_change_band(&srv, &state_b3, 40, 200.0),
+        (2, "band down")
+    );
+
+    // Next dwell interval: Band 2 -> Band 1.
+    let state_b2 = ServerState {
+        band_index: 2,
+        fan_pct: 22,
+        last_change_epoch: 200.0,
+        initialized: true,
+        ..ServerState::default()
+    };
+    assert_eq!(
+        maybe_change_band(&srv, &state_b2, 40, 300.0),
+        (1, "band down")
+    );
+}
+
+#[test]
+fn test_monotonic_ramp_does_not_trigger_hunting_or_damping() {
+    let mut srv = make_server();
+    srv.hysteresis_down_c = 2;
+    srv.min_step_hold_seconds = 60;
+    srv.auto_damp_hunting = true;
+
+    let mut state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let mut telemetry =
+        TelemetryState::new(&make_controller_config(), &[srv.clone()], 1000.0, false);
+
+    // Startup at Band 0 (45C), then ramp up 0 -> 1 -> 2, then cool smoothly 2 -> 1 -> 0.
+    // That is only 1 direction reversal (up -> down at peak), NOT hunting.
+    let script = [
+        (45, 1000.0, true), // startup-init -> B0
+        (58, 1030.0, true), // up -> B1
+        (67, 1060.0, true), // up -> B2
+        (60, 1200.0, true), // down -> B1 (1 reversal)
+        (45, 1400.0, true), // down -> B0 (same direction, still 1 reversal)
+    ];
+
+    for (temp, now, writes_static) in script {
+        let sdr = format!("Temp | 0Eh | ok | 3.1 | {temp} degrees C\n");
+        let mock = if writes_static {
+            MockIpmi::from_outputs(&[&sdr, SAMPLE_FAN_SDR, "", ""])
+        } else {
+            MockIpmi::from_outputs(&[&sdr, SAMPLE_FAN_SDR])
+        };
+        let (next, snap) =
+            control_server_with_snapshot(&mock, &srv, &state, 20, &mut logger, now).unwrap();
+        state = next;
+        telemetry.record_tick(&srv.name, snap, now);
+    }
+
+    assert_eq!(state.adaptive_damping_level, 0);
+    assert_eq!(state.recent_reversals.len(), 1);
+    assert!(
+        telemetry.servers[0].warnings.is_empty(),
+        "monotonic ramp should not trigger hunting warning: {:?}",
+        telemetry.servers[0].warnings
+    );
+}
+
+#[test]
+fn test_adaptive_anti_hunting_activates_keeps_step_up_immediate_and_decays() {
+    let mut srv = make_server();
+    srv.hysteresis_down_c = 2;
+    srv.min_step_hold_seconds = 60;
+    srv.auto_damp_hunting = true;
+
+    let mut state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+
+    // Startup at Band 0 (45C)
+    let mut run_step = |temp: i32, now: f64, s: &ServerState| {
+        let sdr = format!("Temp | 0Eh | ok | 3.1 | {temp} degrees C\n");
+        let mock = MockIpmi::from_outputs(&[&sdr, SAMPLE_FAN_SDR, "", ""]);
+        control_server_with_snapshot(&mock, &srv, s, 20, &mut logger, now).unwrap()
+    };
+
+    let (next, _) = run_step(45, 1000.0, &state);
+    state = next;
+    // B0 -> B1 (up)
+    let (next, _) = run_step(56, 1030.0, &state);
+    state = next;
+    // B1 -> B0 (down -> reversal #1)
+    let (next, _) = run_step(52, 1100.0, &state);
+    state = next;
+    // B0 -> B1 (up -> reversal #2)
+    let (next, _) = run_step(56, 1130.0, &state);
+    state = next;
+    // B1 -> B0 (down -> reversal #3 => Level 1 adaptive damping activates!)
+    let (next, snap_l1) = run_step(52, 1200.0, &state);
+    state = next;
+    assert_eq!(state.adaptive_damping_level, 1);
+    assert_eq!(snap_l1.effective_hysteresis_c, 3); // 2 + 1
+    assert_eq!(snap_l1.effective_dwell_seconds, 120); // 60 * 2
+
+    // Step-UP is STILL immediate even under Level 1 damping!
+    let (next, snap_up) = run_step(56, 1210.0, &state);
+    state = next;
+    assert_eq!(state.band_index, 1);
+    assert_eq!(snap_up.reason, "band up");
+
+    // Step-DOWN at 53C (which passed baseline 55-2=53C) is now HELD under L1 (55-3=52C)!
+    assert_eq!(
+        maybe_change_band(&srv, &state, 53, 1500.0),
+        (1, "hold down")
+    );
+    // Step-DOWN at 52C after only 80s (which passed baseline 60s) is HELD under L1 (120s)!
+    assert_eq!(
+        maybe_change_band(&srv, &state, 52, 1290.0),
+        (1, "hold down")
+    );
+
+    // Push one more reversal (#5) to hit Level 2 damping (+2C, 3x dwell).
+    let (next, _) = run_step(51, 1400.0, &state);
+    state = next;
+    assert_eq!(state.adaptive_damping_level, 2);
+    assert_eq!(effective_damping(&srv, 2), (4, 180));
+
+    // Verify concrete suggestion for Band 0 (0C floor) does NOT suggest a bogus 27C band,
+    // while Band 1 (55C) <-> Band 2 (65C) DOES suggest midpoint {"temp_gte_c": 60, "fan_pct": 20}.
+    let suggestion = build_hunting_suggestion(&srv, &state.recent_reversals).unwrap();
+    assert!(
+        suggestion.contains("hysteresis_down_c"),
+        "expected hysteresis recommendation: {suggestion}"
+    );
+    assert!(
+        suggestion.contains("min_step_hold_seconds"),
+        "expected dwell recommendation: {suggestion}"
+    );
+    assert!(
+        !suggestion.contains("intermediate band"),
+        "should not suggest midpoint against 0C catch-all band: {suggestion}"
+    );
+    let mut mid_reversals = VecDeque::new();
+    mid_reversals.push_back((100.0, 1, 2));
+    mid_reversals.push_back((200.0, 1, 2));
+    mid_reversals.push_back((300.0, 1, 2));
+    let mid_suggestion = build_hunting_suggestion(&srv, &mid_reversals).unwrap();
+    assert!(
+        mid_suggestion.contains("{\"temp_gte_c\": 60, \"fan_pct\": 20}"),
+        "expected midpoint band between 55C->15% and 65C->25%: {mid_suggestion}"
+    );
+
+    // After > 60 minutes of calm (> 3600s later), reversals expire and damping decays back to L0.
+    let (next, snap_calm) = run_step(45, 5200.0, &state);
+    state = next;
+    assert_eq!(state.adaptive_damping_level, 0);
+    assert_eq!(snap_calm.effective_hysteresis_c, 2);
+    assert_eq!(snap_calm.effective_dwell_seconds, 60);
+}
+
+#[test]
+fn test_adaptive_anti_hunting_can_be_disabled() {
+    let mut srv = make_server();
+    srv.hysteresis_down_c = 2;
+    srv.min_step_hold_seconds = 60;
+    srv.auto_damp_hunting = false;
+
+    let mut state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let mut run_step = |temp: i32, now: f64, s: &ServerState| {
+        let sdr = format!("Temp | 0Eh | ok | 3.1 | {temp} degrees C\n");
+        let mock = MockIpmi::from_outputs(&[&sdr, SAMPLE_FAN_SDR, "", ""]);
+        control_server_with_snapshot(&mock, &srv, s, 20, &mut logger, now)
+            .unwrap()
+            .0
+    };
+
+    state = run_step(45, 1000.0, &state);
+    state = run_step(56, 1030.0, &state);
+    state = run_step(52, 1100.0, &state);
+    state = run_step(56, 1130.0, &state);
+    state = run_step(52, 1200.0, &state);
+    assert_eq!(state.recent_reversals.len(), 3);
+    assert_eq!(state.adaptive_damping_level, 0);
+}
+
+#[test]
+fn test_config_parses_v14_fields_and_rejects_zero_max_step_down() {
+    let tmp = TempDir::new().unwrap();
+
+    // Valid config with max_step_down_bands: 1 and auto_damp_hunting: false
+    let valid_path = tmp.path().join("valid.json");
+    fs::write(
+        &valid_path,
+        json!({
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "max_step_down_bands": 1,
+                "auto_damp_hunting": false,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_ctrl, servers) = load_config_with_env(&valid_path, |_| None).unwrap();
+    assert_eq!(servers[0].max_step_down_bands, Some(1));
+    assert!(!servers[0].auto_damp_hunting);
+
+    // Invalid config with max_step_down_bands: 0
+    let invalid_path = tmp.path().join("invalid.json");
+    fs::write(
+        &invalid_path,
+        json!({
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "max_step_down_bands": 0,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&invalid_path, |_| None).unwrap_err();
+    assert!(err.contains("max_step_down_bands"));
+}
+
+#[test]
+fn test_prometheus_metrics_endpoint_is_valid_and_credential_free() {
+    let mut srv = make_server();
+    srv.name = "node-metrics".to_string();
+    srv.idrac_host = "198.51.100.77".to_string();
+    srv.idrac_username = "idrac-admin-secret".to_string();
+    srv.idrac_password = SecretString::new("super-secret-pw-999");
+
+    let ctrl = make_controller_config();
+    let mut state = TelemetryState::new(&ctrl, &[srv.clone()], 1000.0, false);
+
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_next, snap) =
+        control_server_with_snapshot(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1010.0)
+            .unwrap();
+    state.record_tick(&srv.name, snap, 1010.0);
+
+    let ctx = WebContext {
+        telemetry: Arc::new(RwLock::new(state)),
+        servers: Arc::new(vec![srv]),
+        default_timeout_seconds: 20,
+        demo_mode: false,
+    };
+
+    let noop = MockIpmi::from_outputs(&[]);
+    let resp = route_request("GET", "/metrics", &ctx, &noop);
+    assert_eq!(resp.status_code, 200);
+    assert!(resp.content_type.starts_with("text/plain; version=0.0.4"));
+    let body = String::from_utf8(resp.body).unwrap();
+
+    // Expected core Prometheus gauges and counters
+    assert!(body.contains("dmfc_up "));
+    assert!(body.contains("dmfc_uptime_seconds "));
+    assert!(body.contains("dmfc_server_cpu_temp_celsius{server=\"node-metrics\"} 58\n"));
+    assert!(body.contains("dmfc_server_inlet_temp_celsius{server=\"node-metrics\"} 23\n"));
+    assert!(body.contains("dmfc_server_exhaust_temp_celsius{server=\"node-metrics\"} 31\n"));
+    assert!(body.contains("dmfc_server_fan_duty_percent{server=\"node-metrics\"} 15\n"));
+    assert!(body.contains("dmfc_server_fan_rpm{server=\"node-metrics\",fan=\"Fan1\"} 3600\n"));
+    assert!(body.contains("dmfc_server_adaptive_damping_level{server=\"node-metrics\"} 0\n"));
+    assert!(body.contains("dmfc_server_ipmi_errors_total{server=\"node-metrics\"} 0\n"));
+
+    // Strict credential & host privacy check
+    assert!(!body.contains("198.51.100.77"));
+    assert!(!body.contains("idrac-admin-secret"));
+    assert!(!body.contains("super-secret-pw-999"));
+}
+
+#[test]
+fn test_healthz_reports_200_active_and_503_stale() {
+    let srv = make_server();
+    let mut ctrl = make_controller_config();
+    ctrl.loop_interval_seconds = 30;
+    ctrl.command_timeout_seconds = 20;
+
+    // 1. Freshly started (within startup grace): healthy (200)
+    let state_fresh = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    assert!(state_fresh.liveness_check(1010.0).0);
+
+    // 2. Active tick completed recently: healthy (200)
+    let mut state_active = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    state_active.last_activity_epoch = 1500.0;
+    assert!(state_active.liveness_check(1550.0).0);
+
+    // 3. Stale beyond max(30*4, 20*2, 120) = 120s: unhealthy (503)
+    let (healthy, details) = state_active.liveness_check(1700.0);
+    assert!(!healthy);
+    assert_eq!(details["stale_threshold_seconds"], 120);
+
+    // Verify HTTP route returns 503 when TelemetryState is stale
+    let stale_state = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1.0, false);
+    let ctx = WebContext {
+        telemetry: Arc::new(RwLock::new(stale_state)),
+        servers: Arc::new(vec![srv]),
+        default_timeout_seconds: 20,
+        demo_mode: false,
+    };
+    let noop = MockIpmi::from_outputs(&[]);
+    let resp = route_request("GET", "/healthz", &ctx, &noop);
+    assert_eq!(resp.status_code, 503);
+    let body = String::from_utf8(resp.body).unwrap();
+    assert!(body.contains("\"status\":\"stale\""));
+}
+
+#[test]
+fn test_summarize_log_detects_reversals_and_emits_tuning_suggestion() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("hunt.jsonl");
+
+    // 4 reversals between Band 0 and Band 1 within 15 minutes
+    let lines = [
+        json!({"ts":"2026-12-13T18:00:00+00:00","server":"s1","mode":"static","reason":"startup-init","temp_c":50,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T18:02:00+00:00","server":"s1","mode":"static","reason":"band up","temp_c":56,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+        json!({"ts":"2026-12-13T18:04:00+00:00","server":"s1","mode":"static","reason":"band down","temp_c":52,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T18:06:00+00:00","server":"s1","mode":"static","reason":"band up","temp_c":56,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+        json!({"ts":"2026-12-13T18:08:00+00:00","server":"s1","mode":"static","reason":"band down","temp_c":52,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T18:10:00+00:00","server":"s1","mode":"static","reason":"band up","temp_c":56,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+    ];
+    fs::write(&log_file, lines.join("\n") + "\n").unwrap();
+
+    let mut srv = make_server();
+    srv.name = "s1".to_string();
+
+    let md = summarize_log_path(&log_file)
+        .unwrap()
+        .to_markdown(Some(&[srv]));
+    assert!(
+        md.contains("`4` reversals - possible band hunting"),
+        "expected reversal counter in summary:\n{md}"
+    );
+    assert!(
+        md.contains("**Tuning suggestion:**"),
+        "expected concrete tuning hint in summary:\n{md}"
+    );
 }
