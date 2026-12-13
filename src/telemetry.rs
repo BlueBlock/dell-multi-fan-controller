@@ -1,4 +1,4 @@
-use crate::config::{ControllerConfig, ServerConfig};
+use crate::config::{ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
 use crate::probe::sanitize_command_error;
 use crate::summary::{discover_log_files, LogSummary};
@@ -284,6 +284,10 @@ pub struct TelemetryState {
     pub debug_log_path: Option<String>,
     pub debug_log_writable: bool,
     pub demo_mode: bool,
+    pub ha_role: String,
+    pub ha_active: bool,
+    pub ha_primary_healthy: Option<bool>,
+    pub ha_failover_count: u64,
     pub servers: Vec<LiveHostSnapshot>,
     pub events: VecDeque<TimelineEvent>,
     name_to_index: HashMap<String, usize>,
@@ -300,10 +304,16 @@ impl TelemetryState {
         let mut name_to_index = HashMap::with_capacity(enabled_servers.len());
         let mut max_host_timeout = controller_config.command_timeout_seconds;
 
+        let ha_active = controller_config.ha.role != HaRole::Standby;
         for (idx, srv) in enabled_servers.iter().enumerate() {
             max_host_timeout = max_host_timeout
                 .max(srv.effective_timeout(controller_config.command_timeout_seconds));
-            servers.push(LiveHostSnapshot::from_config(idx, srv));
+            let mut host_snap = LiveHostSnapshot::from_config(idx, srv);
+            if !ha_active {
+                host_snap.mode = "standby".to_string();
+                host_snap.reason = "ha-hot-standby".to_string();
+            }
+            servers.push(host_snap);
             name_to_index.insert(srv.name.clone(), idx);
         }
 
@@ -317,6 +327,10 @@ impl TelemetryState {
             debug_log_path: controller_config.debug_log_path.clone(),
             debug_log_writable: true,
             demo_mode,
+            ha_role: controller_config.ha.role.as_str().to_string(),
+            ha_active,
+            ha_primary_healthy: None,
+            ha_failover_count: 0,
             servers,
             events: VecDeque::new(),
             name_to_index,
@@ -547,6 +561,54 @@ impl TelemetryState {
 
     /// Loop-liveness evaluation for `GET /healthz`.
     /// Returns `(true, payload)` for `200 OK`, or `(false, payload)` for `503 Service Unavailable`.
+    /// Update HA hot-standby / failover status for Web UI, `/healthz`, and Prometheus `/metrics`.
+    pub fn update_ha_status(
+        &mut self,
+        active: bool,
+        primary_healthy: Option<bool>,
+        failover_count: u64,
+        now_epoch: f64,
+    ) {
+        let prev_active = self.ha_active;
+        self.ha_active = active;
+        self.ha_primary_healthy = primary_healthy;
+        self.ha_failover_count = failover_count;
+
+        if !prev_active && active {
+            self.last_activity_epoch = now_epoch;
+            self.push_event(TimelineEvent {
+                ts: timestamp_now(),
+                epoch: now_epoch,
+                server_index: 0,
+                server: "ha-coordinator".to_string(),
+                level: "warn".to_string(),
+                mode: "failover".to_string(),
+                reason: "ha-failover-promote".to_string(),
+                detail: "Primary unhealthy — standby promoted to ACTIVE fan control".to_string(),
+            });
+            for host in &mut self.servers {
+                host.mode = "initializing".to_string();
+                host.reason = "ha-failover-promote".to_string();
+            }
+        } else if prev_active && !active {
+            self.push_event(TimelineEvent {
+                ts: timestamp_now(),
+                epoch: now_epoch,
+                server_index: 0,
+                server: "ha-coordinator".to_string(),
+                level: "info".to_string(),
+                mode: "standby".to_string(),
+                reason: "ha-failback-standby".to_string(),
+                detail: "Primary recovered — yielded back to HOT STANDBY".to_string(),
+            });
+            for host in &mut self.servers {
+                host.mode = "standby".to_string();
+                host.reason = "ha-hot-standby".to_string();
+                host.warnings.clear();
+            }
+        }
+    }
+
     pub fn liveness_check(&self, now_epoch: f64) -> (bool, Value) {
         let stale_after = (self.loop_interval_seconds.saturating_mul(4))
             .max(self.max_host_timeout_seconds.saturating_mul(2))
@@ -560,6 +622,24 @@ impl TelemetryState {
                     "status": "ok",
                     "version": self.version,
                     "demo_mode": true,
+                    "ha_role": self.ha_role,
+                    "ha_active": self.ha_active,
+                    "uptime_seconds": uptime_seconds,
+                    "stale_threshold_seconds": stale_after,
+                }),
+            );
+        }
+
+        if self.ha_role == "standby" && !self.ha_active {
+            return (
+                true,
+                json!({
+                    "status": "standby",
+                    "version": self.version,
+                    "ha_role": self.ha_role,
+                    "ha_active": false,
+                    "primary_healthy": self.ha_primary_healthy,
+                    "failover_count": self.ha_failover_count,
                     "uptime_seconds": uptime_seconds,
                     "stale_threshold_seconds": stale_after,
                 }),
@@ -573,6 +653,8 @@ impl TelemetryState {
                 json!({
                     "status": if healthy { "starting" } else { "stale" },
                     "version": self.version,
+                    "ha_role": self.ha_role,
+                    "ha_active": self.ha_active,
                     "uptime_seconds": uptime_seconds,
                     "last_activity_age_seconds": null,
                     "stale_threshold_seconds": stale_after,
@@ -587,6 +669,8 @@ impl TelemetryState {
             json!({
                 "status": if healthy { "ok" } else { "stale" },
                 "version": self.version,
+                "ha_role": self.ha_role,
+                "ha_active": self.ha_active,
                 "uptime_seconds": uptime_seconds,
                 "last_activity_age_seconds": age_seconds,
                 "stale_threshold_seconds": stale_after,
@@ -613,6 +697,37 @@ impl TelemetryState {
         out.push_str(&format!(
             "dmfc_debug_log_writable {}\n",
             i32::from(self.debug_log_writable)
+        ));
+
+        out.push_str("# HELP dmfc_ha_active Whether this controller instance is actively managing iDRAC fans (1=active, 0=hot-standby).\n");
+        out.push_str("# TYPE dmfc_ha_active gauge\n");
+        out.push_str(&format!("dmfc_ha_active {}\n", i32::from(self.ha_active)));
+
+        out.push_str(
+            "# HELP dmfc_ha_role Configured HA role for this instance (1 for active role).\n",
+        );
+        out.push_str("# TYPE dmfc_ha_role gauge\n");
+        for role in ["standalone", "primary", "standby"] {
+            out.push_str(&format!(
+                "dmfc_ha_role{{role=\"{role}\"}} {}\n",
+                i32::from(self.ha_role == role)
+            ));
+        }
+
+        if let Some(primary_ok) = self.ha_primary_healthy {
+            out.push_str("# HELP dmfc_ha_primary_healthy Whether the primary peer /healthz probe is healthy (1=ok, 0=unhealthy).\n");
+            out.push_str("# TYPE dmfc_ha_primary_healthy gauge\n");
+            out.push_str(&format!(
+                "dmfc_ha_primary_healthy {}\n",
+                i32::from(primary_ok)
+            ));
+        }
+
+        out.push_str("# HELP dmfc_ha_failovers_total Total standby-to-active failover promotions since startup.\n");
+        out.push_str("# TYPE dmfc_ha_failovers_total counter\n");
+        out.push_str(&format!(
+            "dmfc_ha_failovers_total {}\n",
+            self.ha_failover_count
         ));
 
         out.push_str(
@@ -874,6 +989,24 @@ impl TelemetryState {
         };
 
         let mut fleet_warnings = Vec::new();
+        if self.ha_role == "standby" && self.ha_active {
+            fleet_warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "ha-failover-active".to_string(),
+                message: "HA FAILOVER ACTIVE: Primary controller is unreachable or stale — this standby instance is actively managing fans.".to_string(),
+            });
+        } else if self.ha_role == "standby" && !self.ha_active {
+            let status_note = match self.ha_primary_healthy {
+                Some(true) => "Primary controller is healthy",
+                Some(false) => "Primary probe failed (awaiting failover threshold)",
+                None => "Checking primary controller",
+            };
+            fleet_warnings.push(HostWarning {
+                level: "info".to_string(),
+                code: "ha-hot-standby".to_string(),
+                message: format!("HOT STANDBY: {status_note} — 0 IPMI writes while standing by; automatic failover armed."),
+            });
+        }
         if !self.debug_log_writable {
             fleet_warnings.push(HostWarning {
                 level: "warn".to_string(),
@@ -903,6 +1036,13 @@ impl TelemetryState {
             "loop_interval_seconds": self.loop_interval_seconds,
             "max_runtime_minutes": self.max_runtime_minutes,
             "debug_log_writable": self.debug_log_writable,
+            "ha": {
+                "role": self.ha_role,
+                "active": self.ha_active,
+                "primary_healthy": self.ha_primary_healthy,
+                "failover_active": self.ha_role == "standby" && self.ha_active,
+                "failover_count": self.ha_failover_count,
+            },
             "fleet": {
                 "total_servers": self.servers.len(),
                 "active_servers": active_count,

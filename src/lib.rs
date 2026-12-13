@@ -1,5 +1,6 @@
 pub mod config;
 pub mod controller;
+pub mod ha;
 pub mod ipmi;
 pub mod mqtt;
 pub mod probe;

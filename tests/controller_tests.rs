@@ -1,12 +1,15 @@
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControllerConfig,
-    DebugLogMode, FanBand, MqttConfig, SecretString, ServerConfig,
+    DebugLogMode, FanBand, HaConfig, HaRole, MqttConfig, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety, apply_shutdown_safety_parallel, apply_shutdown_safety_with_states,
     build_hunting_suggestion, control_server, control_server_with_snapshot, effective_damping,
     initial_state, mark_state_for_reinit, maybe_change_band, rotated_log_path, ControlMode,
     DebugLogger, ServerState,
+};
+use dell_multi_fan_controller::ha::{
+    parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
@@ -1073,6 +1076,7 @@ fn make_controller_config() -> ControllerConfig {
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:0".to_string(),
         mqtt: None,
+        ha: HaConfig::default(),
     }
 }
 
@@ -2231,4 +2235,215 @@ fn test_mqtt_live_mock_broker_connect_discovery_state_and_clean_disconnect() {
         assert!(!payload.contains("secret_idrac_pw"));
         assert!(!payload.contains("mqtt_pw"));
     }
+}
+
+#[test]
+fn test_ha_config_parsing_env_override_and_validation() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Standalone default when ha block is omitted
+    let base_path = tmp.path().join("base.json");
+    fs::write(
+        &base_path,
+        json!({
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ctrl_default, _) = load_config_with_env(&base_path, |_| None).unwrap();
+    assert_eq!(ctrl_default.ha.role, HaRole::Standalone);
+    assert_eq!(ctrl_default.ha.failover_after_seconds, 90);
+
+    // 2. Shared servers.json overridden to standby via HA_ROLE + HA_PRIMARY_URL env vars
+    let (ctrl_env, _) = load_config_with_env(&base_path, |k| match k {
+        "HA_ROLE" => Some("standby".to_string()),
+        "HA_PRIMARY_URL" => Some("http://192.0.2.50:8080/healthz".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(ctrl_env.ha.role, HaRole::Standby);
+    assert_eq!(
+        ctrl_env.ha.primary_url.as_deref(),
+        Some("http://192.0.2.50:8080/healthz")
+    );
+
+    // 3. Rejects standby without primary_url
+    let err = load_config_with_env(&base_path, |k| {
+        if k == "HA_ROLE" {
+            Some("standby".to_string())
+        } else {
+            None
+        }
+    })
+    .unwrap_err();
+    assert!(err.contains("primary_url"));
+
+    // 4. Rejects https:// URL or failover_after_seconds < 5
+    let bad_https = tmp.path().join("bad_https.json");
+    fs::write(
+        &bad_https,
+        json!({
+            "ha": {
+                "role": "standby",
+                "primary_url": "https://192.0.2.50:8080/healthz"
+            },
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_https, |_| None).unwrap_err();
+    assert!(err.contains("http://"));
+}
+
+#[test]
+fn test_ha_url_parser_handles_ipv4_ipv6_default_port_and_path() {
+    assert_eq!(
+        parse_http_url("http://192.0.2.50:8080/healthz").unwrap(),
+        ("192.0.2.50".to_string(), 8080, "/healthz".to_string())
+    );
+    assert_eq!(
+        parse_http_url("http://192.0.2.50").unwrap(),
+        ("192.0.2.50".to_string(), 80, "/healthz".to_string())
+    );
+    assert_eq!(
+        parse_http_url("http://[::1]:9090/custom/health").unwrap(),
+        ("::1".to_string(), 9090, "/custom/health".to_string())
+    );
+    assert!(parse_http_url("http://user:pass@192.0.2.50:8080/healthz").is_err());
+}
+
+#[test]
+fn test_ha_coordinator_failover_flap_rejection_and_failback() {
+    let cfg = HaConfig {
+        role: HaRole::Standby,
+        primary_url: Some("http://192.0.2.50:8080/healthz".to_string()),
+        check_interval_seconds: 15,
+        failover_after_seconds: 90,
+        failback_delay_seconds: 60,
+        primary_timeout_seconds: 5,
+    };
+    let mut ha = HaCoordinator::new(&cfg);
+    assert!(!ha.is_active());
+    assert_eq!(ha.failover_count(), 0);
+
+    // Primary healthy -> stays hot standby
+    assert_eq!(ha.observe(100.0, true), HaTransition::None);
+    assert!(!ha.is_active());
+
+    // Brief 45s outage (below 90s threshold) -> does NOT flap
+    assert_eq!(ha.observe(115.0, false), HaTransition::None);
+    assert_eq!(ha.observe(160.0, false), HaTransition::None);
+    assert_eq!(ha.observe(175.0, true), HaTransition::None);
+    assert!(!ha.is_active());
+
+    // Sustained outage >= 90s -> promotes to Active
+    assert_eq!(ha.observe(200.0, false), HaTransition::None);
+    assert_eq!(ha.observe(260.0, false), HaTransition::None);
+    assert_eq!(ha.observe(290.0, false), HaTransition::PromoteToActive);
+    assert!(ha.is_active());
+    assert_eq!(ha.failover_count(), 1);
+
+    // Brief 30s healthy blip -> stays Active (below 60s failback delay)
+    assert_eq!(ha.observe(305.0, true), HaTransition::None);
+    assert_eq!(ha.observe(335.0, true), HaTransition::None);
+    assert_eq!(ha.observe(350.0, false), HaTransition::None);
+    assert!(ha.is_active());
+
+    // Sustained primary recovery >= 60s -> demotes cleanly back to Hot Standby
+    assert_eq!(ha.observe(400.0, true), HaTransition::None);
+    assert_eq!(ha.observe(430.0, true), HaTransition::None);
+    assert_eq!(ha.observe(460.0, true), HaTransition::DemoteToStandby);
+    assert!(!ha.is_active());
+    assert_eq!(ha.failover_count(), 1);
+}
+
+#[test]
+fn test_ha_live_http_probe_against_mock_primary_200_and_503() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = std::thread::spawn(move || {
+        // First request -> 200 OK; second request -> 503 Service Unavailable
+        for status in ["200 OK", "503 Service Unavailable"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf);
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/healthz");
+    assert!(probe_primary_healthz(&url, Duration::from_secs(2)).is_ok());
+    let err = probe_primary_healthz(&url, Duration::from_secs(2)).unwrap_err();
+    assert!(err.contains("503"));
+
+    server_handle.join().unwrap();
+}
+
+#[test]
+fn test_ha_standby_healthz_metrics_and_status_never_leak_primary_url() {
+    let srv = make_server();
+    let mut ctrl = make_controller_config();
+    ctrl.ha = HaConfig {
+        role: HaRole::Standby,
+        primary_url: Some("http://198.51.100.99:8080/healthz".to_string()),
+        check_interval_seconds: 15,
+        failover_after_seconds: 90,
+        failback_delay_seconds: 60,
+        primary_timeout_seconds: 5,
+    };
+
+    let mut telemetry = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1.0, false);
+    telemetry.update_ha_status(false, Some(true), 0, 5000.0);
+
+    // Even long after startup with 0 IPMI ticks, hot-standby /healthz MUST return 200 ("standby")
+    let ctx = WebContext {
+        telemetry: Arc::new(RwLock::new(telemetry)),
+        servers: Arc::new(vec![srv]),
+        default_timeout_seconds: 20,
+        demo_mode: false,
+    };
+    let noop = MockIpmi::from_outputs(&[]);
+
+    let health = route_request("GET", "/healthz", &ctx, &noop);
+    assert_eq!(health.status_code, 200);
+    let health_body = String::from_utf8(health.body).unwrap();
+    assert!(health_body.contains("\"status\":\"standby\""));
+    assert!(!health_body.contains("198.51.100.99"));
+
+    let metrics = route_request("GET", "/metrics", &ctx, &noop);
+    assert_eq!(metrics.status_code, 200);
+    let metrics_body = String::from_utf8(metrics.body).unwrap();
+    assert!(metrics_body.contains("dmfc_ha_active 0\n"));
+    assert!(metrics_body.contains("dmfc_ha_role{role=\"standby\"} 1\n"));
+    assert!(metrics_body.contains("dmfc_ha_primary_healthy 1\n"));
+    assert!(metrics_body.contains("dmfc_ha_failovers_total 0\n"));
+    assert!(!metrics_body.contains("198.51.100.99"));
+
+    let status = route_request("GET", "/api/status", &ctx, &noop);
+    assert_eq!(status.status_code, 200);
+    let status_body = String::from_utf8(status.body).unwrap();
+    assert!(status_body.contains("\"role\":\"standby\""));
+    assert!(status_body.contains("HOT STANDBY"));
+    assert!(!status_body.contains("198.51.100.99"));
 }

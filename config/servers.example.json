@@ -19,6 +19,13 @@
     "client_id": "dell-multi-fan-controller",
     "publish_individual_fans": true
   },
+  "ha": {
+    "role": "standalone",
+    "check_interval_seconds": 15,
+    "failover_after_seconds": 90,
+    "failback_delay_seconds": 60,
+    "primary_timeout_seconds": 5
+  },
   "servers": [
     {
       "name": "compute-1u-01",

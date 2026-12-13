@@ -538,8 +538,10 @@ impl MqttSession {
         Ok(())
     }
 
-    fn graceful_disconnect(mut self, cfg: &MqttConfig) {
-        let _ = self.publish(&availability_topic(cfg), "offline", true);
+    fn graceful_disconnect(mut self, cfg: &MqttConfig, publish_offline: bool) {
+        if publish_offline {
+            let _ = self.publish(&availability_topic(cfg), "offline", true);
+        }
         let _ = self.stream.write_all(&[0xE0, 0x00]); // DISCONNECT
         let _ = self.stream.flush();
     }
@@ -550,6 +552,18 @@ pub fn spawn_mqtt_publisher(
     cfg: MqttConfig,
     servers: Vec<ServerConfig>,
     stop_flag: Arc<AtomicBool>,
+) -> (MqttPublisher, JoinHandle<()>) {
+    spawn_mqtt_publisher_with_offline_flag(cfg, servers, stop_flag, Arc::new(AtomicBool::new(true)))
+}
+
+/// Spawn the background MQTT publisher with explicit control over whether shutdown publishes
+/// a retained `offline` availability status (set to `false` during HA failback so a demoting
+/// standby does not overwrite the recovering primary's `online` availability).
+pub fn spawn_mqtt_publisher_with_offline_flag(
+    cfg: MqttConfig,
+    servers: Vec<ServerConfig>,
+    stop_flag: Arc<AtomicBool>,
+    publish_offline_on_stop: Arc<AtomicBool>,
 ) -> (MqttPublisher, JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel::<MqttUpdate>(MQTT_CHANNEL_CAPACITY);
     let server_names: Vec<String> = servers.into_iter().map(|s| s.name).collect();
@@ -725,7 +739,7 @@ pub fn spawn_mqtt_publisher(
         }
 
         if let Some(sess) = session {
-            sess.graceful_disconnect(&cfg);
+            sess.graceful_disconnect(&cfg, publish_offline_on_stop.load(Ordering::SeqCst));
         }
     });
 
