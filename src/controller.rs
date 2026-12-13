@@ -20,6 +20,7 @@ pub enum ControlMode {
     #[default]
     Static,
     DellDynamic,
+    MonitorOnly,
 }
 
 impl ControlMode {
@@ -27,6 +28,7 @@ impl ControlMode {
         match self {
             ControlMode::Static => "static",
             ControlMode::DellDynamic => "dell-dynamic",
+            ControlMode::MonitorOnly => "monitor-only",
         }
     }
 }
@@ -368,6 +370,7 @@ impl DebugLogger {
                 | "emergency-enter"
                 | "emergency-static-hold"
                 | "emergency-exit"
+                | "monitor-emergency"
                 | "ipmi-error"
         ) || reason.contains("reassert")
     }
@@ -472,10 +475,20 @@ impl DebugLogger {
 }
 
 pub fn initial_state(server: &ServerConfig) -> ServerState {
+    let mode = if server.monitor_only {
+        ControlMode::MonitorOnly
+    } else {
+        ControlMode::Static
+    };
+    let fan_pct = if server.monitor_only {
+        0
+    } else {
+        server.fan_curve.first().map_or(20, |b| b.fan_pct)
+    };
     ServerState {
-        mode: ControlMode::Static,
+        mode,
         band_index: 0,
-        fan_pct: server.fan_curve[0].fan_pct,
+        fan_pct,
         last_change_epoch: 0.0,
         loops_since_reassert: 0,
         initialized: false,
@@ -677,7 +690,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
             band_index: state.band_index,
-            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            band_floor_c: server
+                .fan_curve
+                .get(state.band_index)
+                .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
@@ -707,6 +723,84 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     } else {
         30.0
     };
+
+    if server.monitor_only {
+        let is_emergency = max_cpu >= server.emergency_threshold_c;
+        let reason = if is_emergency {
+            "monitor-emergency"
+        } else {
+            "monitor-only"
+        };
+        if is_emergency {
+            log_line(&format!(
+                "[{}] temp={}C mode=monitor-only reason=monitor-emergency threshold={}C",
+                server.name, max_cpu, server.emergency_threshold_c
+            ));
+        } else {
+            let rpm_desc = max_fan_rpm.map_or_else(|| "?".to_string(), |r| r.to_string());
+            log_line(&format!(
+                "[{}] temp={}C mode=monitor-only rpm={rpm_desc} reason=monitor-only",
+                server.name, max_cpu
+            ));
+        }
+
+        let mut payload = Map::new();
+        payload.insert("server".into(), Value::from(server.name.clone()));
+        payload.insert("mode".into(), Value::from("monitor-only"));
+        payload.insert("temp_c".into(), Value::from(max_cpu));
+        payload.insert("reason".into(), Value::from(reason));
+        if is_emergency {
+            payload.insert(
+                "threshold_c".into(),
+                Value::from(server.emergency_threshold_c),
+            );
+        }
+        payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_cpu_temps(&mut payload, &cpu_temps_c);
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+        debug_logger.write_event(payload);
+
+        let next = ServerState {
+            mode: ControlMode::MonitorOnly,
+            band_index: 0,
+            fan_pct: 0,
+            last_change_epoch: state.last_change_epoch,
+            loops_since_reassert: 0,
+            initialized: true,
+            last_step_direction: 0,
+            recent_reversals: VecDeque::new(),
+            adaptive_damping_level: 0,
+            last_cpu_temp_c: Some(max_cpu),
+            last_sample_epoch: now_epoch,
+            temp_slope_c_per_min: slope_c_per_min,
+            pid_integral: 0.0,
+        };
+        let snap = HostTickSnapshot {
+            mode: "monitor-only".to_string(),
+            reason: reason.to_string(),
+            cpu_temp_c: Some(max_cpu),
+            cpu_temps,
+            cpu_temps_c,
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: 0,
+            band_index: 0,
+            band_floor_c: 0,
+            fans: fan_readings,
+            max_fan_rpm,
+            last_change_epoch: state.last_change_epoch,
+            loops_since_reassert: 0,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: server.hysteresis_down_c,
+            effective_dwell_seconds: server.min_step_hold_seconds,
+            reversals_1h: 0,
+            tuning_suggestion: None,
+            temp_slope_c_per_min: slope_c_per_min,
+            inlet_boost_active: false,
+        };
+        return Ok((next, snap));
+    }
+
     let emergency_release_temp = server.emergency_threshold_c - server.emergency_release_delta_c;
 
     if max_cpu >= server.emergency_threshold_c {
@@ -869,7 +963,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
             band_index: state.band_index,
-            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            band_floor_c: server
+                .fan_curve
+                .get(state.band_index)
+                .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
@@ -989,7 +1086,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
             band_index: state.band_index,
-            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            band_floor_c: server
+                .fan_curve
+                .get(state.band_index)
+                .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
             max_fan_rpm,
             last_change_epoch: state.last_change_epoch,
@@ -1010,6 +1110,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     }
 
     let mut eval_state = state.clone();
+    if eval_state.mode == ControlMode::MonitorOnly {
+        eval_state.mode = ControlMode::Static;
+        eval_state.initialized = false;
+    }
     eval_state.adaptive_damping_level = damping_level;
     // Clamp band_index safely in case a hot-reload shortened `fan_curve`.
     eval_state.band_index = eval_state.band_index.min(server.fan_curve.len() - 1);
@@ -1049,9 +1153,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         base_reason.to_string()
     };
 
-    if !state.initialized || desired_fan != state.fan_pct {
-        let mut next_dir = state.last_step_direction;
-        if state.initialized
+    if !eval_state.initialized || desired_fan != eval_state.fan_pct {
+        let mut next_dir = eval_state.last_step_direction;
+        if eval_state.initialized
             && server.control_strategy == ControlStrategy::Curve
             && desired_idx != eval_state.band_index
         {
@@ -1060,7 +1164,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             } else {
                 -1
             };
-            if state.last_step_direction != 0 && new_dir != state.last_step_direction {
+            if eval_state.last_step_direction != 0 && new_dir != eval_state.last_step_direction {
                 let low = eval_state.band_index.min(desired_idx);
                 let high = eval_state.band_index.max(desired_idx);
                 reversals.push_back((now_epoch, low, high));
@@ -1243,6 +1347,13 @@ fn apply_shutdown_for_one<R: IpmiRunner>(
     live_state: Option<&ServerState>,
     default_timeout_seconds: u64,
 ) {
+    if server.monitor_only {
+        log_line(&format!(
+            "[{}] mode=monitor-only reason=shutdown-skip (read-only host)",
+            server.name
+        ));
+        return;
+    }
     let host_timeout = server.effective_timeout(default_timeout_seconds);
     let result = if server.force_static_mode {
         let floor = server.fan_curve[0].fan_pct;

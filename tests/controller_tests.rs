@@ -18,13 +18,17 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, parse_fan_rpms, parse_temperature_sensors, parse_temperatures, IpmiRunner,
+    build_ipmitool_args, is_raw_fan_control_rejected, parse_fan_rpms, parse_temperature_sensors,
+    parse_temperatures, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
     build_connect_packet, build_fan_discovery_message, build_server_discovery_messages,
     encode_remaining_length, parse_connack, server_state_topic, slugify, spawn_mqtt_publisher,
 };
-use dell_multi_fan_controller::probe::{parse_pcie_response_status, run_probe, scrub_text};
+use dell_multi_fan_controller::probe::{
+    assess_manual_fan_support, parse_pcie_response_status, run_probe, sanitize_command_error,
+    scrub_text,
+};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
@@ -121,6 +125,7 @@ fn make_server() -> ServerConfig {
     ServerConfig {
         name: "test-server".to_string(),
         enabled: true,
+        monitor_only: false,
         idrac_host: "192.0.2.10".to_string(),
         idrac_username: "root".to_string(),
         idrac_password: SecretString::new("secret-password"),
@@ -394,10 +399,14 @@ fn test_example_config_is_valid() {
     .unwrap();
 
     assert_eq!(ctrl.loop_interval_seconds, 30);
-    assert_eq!(servers.len(), 3);
+    assert_eq!(servers.len(), 4);
     assert!(servers[0].enabled);
+    assert!(!servers[0].monitor_only);
     assert!(!servers[1].enabled);
     assert!(!servers[2].enabled);
+    assert!(!servers[3].enabled);
+    assert!(servers[3].monitor_only);
+    assert!(servers[3].fan_curve.is_empty());
 }
 
 #[test]
@@ -1052,7 +1061,7 @@ fn test_config_debug_log_options_and_metadata_only_loader() {
     assert_eq!(ctrl.debug_log_max_mb, 10);
     assert_eq!(ctrl.debug_log_max_files, 3);
     assert_eq!(ctrl.debug_log_mode, DebugLogMode::All);
-    assert_eq!(servers.len(), 3);
+    assert_eq!(servers.len(), 4);
 
     // Invalid debug_log_mode fails clearly
     let tmp = TempDir::new().unwrap();
@@ -1301,10 +1310,15 @@ fn test_config_web_ui_defaults_and_disable_toggle() {
 #[test]
 fn test_demo_fixture_populates_servers_fans_history_and_warnings() {
     let (_ctrl, servers, state) = build_demo_fixture();
-    assert_eq!(servers.len(), 3);
+    assert_eq!(servers.len(), 4);
+    assert!(!servers[0].monitor_only);
+    assert!(servers[2].monitor_only);
     assert_eq!(state.servers[0].fans.len(), 6);
     assert_eq!(state.servers[1].fans.len(), 6);
+    assert_eq!(state.servers[2].fans.len(), 6);
+    assert_eq!(state.servers[2].mode, "monitor-only");
     assert!(state.servers[0].history.len() >= 120);
+    assert!(state.servers[2].history.len() >= 120);
     assert!(!state.servers[1].warnings.is_empty());
 }
 
@@ -3115,4 +3129,315 @@ fn test_summarize_log_per_socket_table_and_thermal_health_hint() {
         "| CPU sockets (p50 / max) | `CPU1: 71C / 71C · CPU2: 59C / 59C (skew p50 12C, max 12C)` |"
     ));
     assert!(md.contains("- **Thermal health hint:** Sustained +12C CPU socket skew detected (CPU1 hotter than CPU2 across 45m)"));
+}
+
+#[test]
+fn test_config_monitor_only_allows_omitted_fan_curve_and_preserves_optional_bands() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("monitor.json");
+    let cfg = json!({
+        "servers": [
+            {
+                "name": "idrac9-observe",
+                "enabled": true,
+                "monitor_only": true,
+                "idrac_host": "192.0.2.20",
+                "idrac_username": "root",
+                "idrac_password_env": "PW_MON",
+                "emergency_threshold_c": 78
+            },
+            {
+                "name": "idrac8-paused-observe",
+                "enabled": true,
+                "monitor_only": true,
+                "idrac_host": "192.0.2.21",
+                "idrac_username": "root",
+                "idrac_password_env": "PW_MON",
+                "fan_curve": [
+                    { "temp_gte_c": 60, "fan_pct": 25 },
+                    { "temp_gte_c": 0, "fan_pct": 12 }
+                ]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let (_ctrl, servers) = load_config_with_env(&cfg_path, |k| {
+        (k == "PW_MON").then(|| "pw-secret".to_string())
+    })
+    .unwrap();
+
+    assert_eq!(servers.len(), 2);
+    assert!(servers[0].monitor_only);
+    assert!(servers[0].fan_curve.is_empty());
+    assert_eq!(servers[0].emergency_threshold_c, 78);
+
+    assert!(servers[1].monitor_only);
+    assert_eq!(servers[1].fan_curve.len(), 2);
+    assert_eq!(servers[1].fan_curve[0].temp_gte_c, 0);
+    assert_eq!(servers[1].fan_curve[1].temp_gte_c, 60);
+
+    // Non-monitor_only hosts must still require a non-empty fan_curve in curve mode
+    let invalid_path = tmp.path().join("missing-curve.json");
+    let bad = json!({
+        "servers": [
+            {
+                "name": "active-no-curve",
+                "enabled": true,
+                "idrac_host": "192.0.2.22",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }
+        ]
+    });
+    fs::write(&invalid_path, serde_json::to_string(&bad).unwrap()).unwrap();
+    let err = load_config_with_env(&invalid_path, |_| None).unwrap_err();
+    assert!(err.contains("fan_curve is empty"));
+}
+
+#[test]
+fn test_monitor_only_performs_zero_ipmi_writes_during_control_emergency_and_shutdown() {
+    let mut mon = make_server();
+    mon.name = "r740-idrac9".to_string();
+    mon.monitor_only = true;
+    mon.fan_curve = Vec::new();
+    mon.emergency_threshold_c = 75;
+    mon.pre_static_raw_commands = vec![vec!["0x30".into(), "0xce".into()]];
+
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("mon.jsonl");
+    let mut logger = DebugLogger::new(Some(log_file.to_string_lossy().to_string()));
+    let state = initial_state(&mon);
+    assert_eq!(state.mode, ControlMode::MonitorOnly);
+
+    let hot_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 24 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 38 degrees C
+Temp             | 0Eh | ok  |  3.1 | 77 degrees C
+Temp             | 0Fh | ok  |  3.2 | 73 degrees C
+";
+    let mock = MockIpmi::from_outputs(&[
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        hot_sdr,
+        SAMPLE_FAN_SDR,
+        POWERED_OFF_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+    ]);
+
+    // 1. Normal tick
+    let (st1, snap1) =
+        control_server_with_snapshot(&mock, &mon, &state, 20, &mut logger, 1000.0).unwrap();
+    assert_eq!(st1.mode, ControlMode::MonitorOnly);
+    assert_eq!(snap1.mode, "monitor-only");
+    assert_eq!(snap1.reason, "monitor-only");
+    assert_eq!(snap1.cpu_temp_c, Some(58));
+    assert_eq!(snap1.max_fan_rpm, Some(3720));
+
+    // 2. Thermal emergency threshold exceeded — still 0 IPMI writes, sets monitor-emergency
+    let (st2, snap2) =
+        control_server_with_snapshot(&mock, &mon, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert_eq!(st2.mode, ControlMode::MonitorOnly);
+    assert_eq!(snap2.mode, "monitor-only");
+    assert_eq!(snap2.reason, "monitor-emergency");
+    assert_eq!(snap2.cpu_temp_c, Some(77));
+
+    // 3. Powered off host — skips cleanly even with empty fan_curve
+    let (_st3, snap3) =
+        control_server_with_snapshot(&mock, &mon, &st2, 20, &mut logger, 1060.0).unwrap();
+    assert_eq!(snap3.mode, "skip");
+    assert_eq!(snap3.band_floor_c, 0);
+
+    // Strictly read-only: only sdr reads, zero `raw` commands
+    let calls = mock.recorded_args();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|c| c[0] == "sdr"));
+
+    // Verify JSONL omits fan_pct/band_index while recording temps and RPM
+    let jsonl = fs::read_to_string(&log_file).unwrap();
+    let rows: Vec<serde_json::Value> = jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["mode"], "monitor-only");
+    assert_eq!(rows[0]["temp_c"], 58);
+    assert!(rows[0].get("fan_pct").is_none());
+    assert!(rows[0].get("band_index").is_none());
+    assert_eq!(rows[1]["reason"], "monitor-emergency");
+    assert_eq!(rows[1]["threshold_c"], 75);
+
+    // 4. Shutdown safety skips monitor_only host completely (0 IPMI writes) while still handling active host
+    let active = make_server();
+    let shutdown_mock = MockIpmi::from_outputs(&["", "", ""]);
+    let mut states = HashMap::new();
+    states.insert(mon.name.clone(), st2);
+    states.insert(active.name.clone(), initial_state(&active));
+    apply_shutdown_safety_parallel(&shutdown_mock, &[mon.clone(), active.clone()], &states, 20);
+    let shutdown_calls = shutdown_mock.calls.lock().unwrap();
+    assert!(
+        shutdown_calls
+            .iter()
+            .all(|(name, _, _)| name == &active.name),
+        "monitor_only host must never receive IPMI shutdown writes: {shutdown_calls:?}"
+    );
+    assert_eq!(shutdown_calls.len(), 2);
+}
+
+#[test]
+fn test_monitor_only_telemetry_prometheus_and_summary() {
+    let mut mon = make_server();
+    mon.name = "r740-monitor".to_string();
+    mon.monitor_only = true;
+    mon.fan_curve = Vec::new();
+    mon.emergency_threshold_c = 75;
+
+    let ctrl = ControllerConfig {
+        loop_interval_seconds: 30,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        debug_log_path: None,
+        debug_log_max_mb: 10,
+        debug_log_max_files: 3,
+        debug_log_mode: DebugLogMode::All,
+        web_ui_enabled: true,
+        web_ui_bind: "127.0.0.1:8080".to_string(),
+        config_watch_seconds: 0,
+        mqtt: None,
+        ha: HaConfig::default(),
+        webhooks: Vec::new(),
+    };
+
+    let mut telemetry = TelemetryState::new(&ctrl, std::slice::from_ref(&mon), 900.0, false);
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR]);
+    let mut logger = DebugLogger::buffered();
+    let state = initial_state(&mon);
+    let (_next, snap) =
+        control_server_with_snapshot(&mock, &mon, &state, 20, &mut logger, 1000.0).unwrap();
+    telemetry.record_tick(&mon.name, snap, 1000.0);
+    telemetry.refresh_curve_advice(&mon);
+
+    let status = telemetry.status_json(1010.0);
+    assert_eq!(status["fleet"]["active_servers"], 1);
+    assert_eq!(status["fleet"]["monitor_only_servers"], 1);
+    assert!(status["fleet"]["avg_fan_pct"].is_null());
+    assert_eq!(status["servers"][0]["monitor_only"], true);
+    assert_eq!(status["servers"][0]["mode"], "monitor-only");
+    assert!(status["servers"][0]["curve_advice"].is_null());
+
+    let metrics = telemetry.prometheus_metrics(1010.0);
+    assert!(metrics.contains("dmfc_server_monitor_only{server=\"r740-monitor\"} 1"));
+    assert!(metrics.contains("dmfc_server_mode{server=\"r740-monitor\",mode=\"monitor-only\"} 1"));
+    assert!(metrics.contains("dmfc_server_cpu_temp_celsius{server=\"r740-monitor\"} 58"));
+    assert!(metrics.contains("dmfc_server_max_fan_rpm{server=\"r740-monitor\"} 3720"));
+    assert!(!metrics.contains("dmfc_server_fan_duty_percent{server=\"r740-monitor\"}"));
+    assert!(!metrics.contains("dmfc_server_band_index{server=\"r740-monitor\"}"));
+
+    // Summary report formats monitor-only cleanly without band-transition noise
+    let summary_md = telemetry.build_scrubbed_summary(std::slice::from_ref(&mon));
+    assert!(summary_md.contains("`1 monitor-only`"));
+    assert!(summary_md.contains("- **Sanitized profile:** `monitor-only`"));
+    assert!(!summary_md.contains("| Band transitions |"));
+    assert!(!summary_md.contains("r740-monitor"));
+}
+
+#[test]
+fn test_raw_0x30_0x30_rejection_produces_actionable_sanitized_hint() {
+    assert!(is_raw_fan_control_rejected(
+        "ipmitool failed rc=1 stderr=Unable to send RAW command (channel=0x0 netfn=0x30 lun=0x0 cmd=0x30 rsp=0xd4): Insufficient privilege level"
+    ));
+    assert!(is_raw_fan_control_rejected(
+        "ipmitool failed rc=1 stderr=Unable to send RAW command (rsp=0xc1): Invalid command"
+    ));
+    assert!(!is_raw_fan_control_rejected(
+        "ipmitool timed out after 20s cmd=ipmitool -I lanplus -H 192.0.2.10"
+    ));
+
+    let srv = make_server();
+    let mock = MockIpmi::from_results(vec![
+        Ok(SAMPLE_TEMP_SDR),
+        Ok(SAMPLE_FAN_SDR),
+        Err("ipmitool failed rc=1 stderr=Unable to send RAW command to 192.0.2.10 (rsp=0xd4): Insufficient privilege level"),
+    ]);
+    let mut logger = DebugLogger::buffered();
+    let err =
+        control_server(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1000.0).unwrap_err();
+    assert!(err.contains("manual fan control (0x30 0x30) rejected"));
+    assert!(err.contains("monitor_only"));
+
+    // Sanitized error for JSONL / Web UI keeps actionable hint without leaking IP or raw stderr
+    let sanitized = sanitize_command_error(&err);
+    assert!(sanitized.contains("manual fan control (0x30 0x30) rejected"));
+    assert!(sanitized.contains("monitor_only: true"));
+    assert!(!sanitized.contains("192.0.2.10"));
+    assert!(!sanitized.contains("Insufficient privilege"));
+}
+
+#[test]
+fn test_probe_assesses_idrac7_idrac8_idrac9_and_idrac10_firmware() {
+    let r730_fru = vec![("Product Name".into(), "PowerEdge R730xd".into())];
+    let r740_fru = vec![("Product Name".into(), "PowerEdge R740".into())];
+    let r770_fru = vec![("Product Name".into(), "PowerEdge R770".into())];
+    let r720_fru = vec![("Product Name".into(), "PowerEdge R720".into())];
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "2.86".into())], &r730_fru)
+            .starts_with("supported (iDRAC7/iDRAC8")
+    );
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "1.66".into())], &r720_fru)
+            .starts_with("supported (iDRAC7/iDRAC8")
+    );
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "3.30".into())], &r740_fru)
+            .starts_with("supported (iDRAC9 firmware 3.30")
+    );
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "3.34".into())], &r740_fru)
+            .starts_with("likely blocked (iDRAC9 firmware 3.34")
+    );
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "7.00".into())], &r740_fru)
+            .starts_with("likely blocked (iDRAC9 firmware 7.00")
+    );
+
+    assert!(
+        assess_manual_fan_support(&[("Firmware Revision".into(), "1.20".into())], &r770_fru)
+            .starts_with("likely blocked (iDRAC10 firmware 1.20")
+    );
+
+    // End-to-end read-only probe against iDRAC9 7.00 emits blocked assessment + actionable note
+    let srv = make_server();
+    let mc_idrac9 = "\
+Device ID                 : 32
+Firmware Revision         : 7.00
+IPMI Version              : 2.0
+Manufacturer Name         : DELL Inc
+Product Name              : Unknown (0x100)
+";
+    let fru_r740 = "\
+ Chassis Type          : Rack Mount Chassis
+ Board Mfg             : DELL
+ Board Product         : PowerEdge R740
+ Product Manufacturer  : DELL
+ Product Name          : PowerEdge R740
+";
+    let mock = MockIpmi::from_results(vec![
+        Ok(mc_idrac9),
+        Ok(fru_r740),
+        Ok(SAMPLE_TEMP_SDR),
+        Ok(SAMPLE_FAN_SDR),
+        Err("ipmitool failed rc=1 stderr=Unable to send RAW command (rsp=0xc1)"),
+    ]);
+    let report = run_probe(&mock, &srv, 20);
+    assert!(report.manual_fan_support.starts_with("likely blocked"));
+    let md = report.to_markdown("Host #1");
+    assert!(md.contains("Manual IPMI fan control (`0x30 0x30`)"));
+    assert!(md.contains("likely blocked (iDRAC9 firmware 7.00"));
+    assert!(md.contains("\"monitor_only\": true"));
+    assert!(md.contains("COMPATIBILITY.md"));
 }

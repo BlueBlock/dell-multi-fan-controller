@@ -4,6 +4,19 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-13
+
+### Added
+- **Per-Server Read-Only Monitor Mode (`monitor_only: true`):**
+  - Added optional per-server `"monitor_only": true` configuration (making `fan_curve` optional) so newer PowerEdge servers running locked iDRAC9 (`>= 3.34.34.34`) or iDRAC10 firmware — or observation-only hosts — can join the same mixed-generation fleet with **0 IPMI fan writes** (including on graceful shutdown).
+  - Streams full read-only telemetry (max & per-socket CPU temperatures, socket skew, inlet/exhaust temps, individual fan RPMs, and thermal-threshold `monitor-emergency` alerts/webhooks) into the Web UI, JSONL logs, `--summarize-log`, Home Assistant MQTT Auto-Discovery, and Prometheus `/metrics` (`dmfc_server_monitor_only`, `dmfc_server_mode{mode="monitor-only"}`).
+  - Web UI renders a dedicated `MONITOR-ONLY` badge, `iDRAC Auto / Read-only` status boxes, and a full-width CPU / Inlet / Max-RPM dual-axis history chart (showcased in the updated 4-host `--demo-ui` fixture and `v1.9.0` screenshots).
+- **Smarter iDRAC9/iDRAC10 Firmware Detection & `0x30 0x30` Rejection Hints:**
+  - `--probe` / `--probe-host` now includes a read-only **Manual IPMI fan control (`0x30 0x30`)** compatibility assessment based on `mc info` `Firmware Revision` and FRU model identity, flagging iDRAC9 `>= 3.34` and 17G/iDRAC10 hosts upfront with actionable `monitor_only: true` + `racadm`/Redfish guidance.
+  - Runtime raw `0x30 0x30` rejections (`rsp=0xc1`, `rsp=0xd4`, `rsp=0xc9`, invalid command, insufficient privilege) are now detected and surfaced with clear, privacy-sanitized hints across stdout, JSONL telemetry, `--summarize-log`, and Web UI warnings.
+- **Expanded iDRAC9 / iDRAC10 Alternatives Documentation (`COMPATIBILITY.md`, `README.md`):**
+  - Documented `"monitor_only": true`, one-time `racadm` & Redfish thermal settings (`FanSpeedOffset`, `ThermalProfile`, `AirExhaustTemp`, per-slot `PCIeSlotLFM`), the iDRAC9 Datacenter license caveat, the `7.00.x`+ bootloader anti-rollback lock, and third-party DIY hardware options (`dell-fan-proxy`, `fanpico`, ESP32/ESPHome, external rack cooling).
+
 ## [1.8.0] - 2026-12-13
 
 ### Added

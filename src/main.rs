@@ -161,6 +161,7 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
     let server = ServerConfig {
         name: "probe".to_string(),
         enabled: true,
+        monitor_only: false,
         idrac_host: host,
         idrac_username: user,
         idrac_password: password,
@@ -472,9 +473,11 @@ fn main() -> ExitCode {
             Some(m) => format!("{}:{}", m.host, m.port),
             None => "disabled".to_string(),
         };
+        let monitor_count = enabled_servers.iter().filter(|s| s.monitor_only).count();
         log_line(&format!(
-            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={} mqtt={mqtt_desc} ha_role={}",
+            "Configuration OK. enabled_servers={} monitor_only={} loop_interval={}s timeout={}s web_ui={} mqtt={mqtt_desc} ha_role={}",
             enabled_servers.len(),
+            monitor_count,
             controller_config.loop_interval_seconds,
             controller_config.command_timeout_seconds,
             if web_ui_enabled {
@@ -494,9 +497,11 @@ fn main() -> ExitCode {
             .collect::<HashMap<String, ServerState>>(),
     ));
 
+    let monitor_count = enabled_servers.iter().filter(|s| s.monitor_only).count();
     log_line(&format!(
-        "Controller starting (concurrent per-host workers). servers={} loop_interval={}s timeout={}s ha_role={}",
+        "Controller starting (concurrent per-host workers). servers={} monitor_only={} loop_interval={}s timeout={}s ha_role={}",
         enabled_servers.len(),
+        monitor_count,
         controller_config.loop_interval_seconds,
         controller_config.command_timeout_seconds,
         controller_config.ha.role.as_str()
@@ -1025,16 +1030,24 @@ fn spawn_active_workers(
                         } else if !now_emerg && in_emergency {
                             in_emergency = false;
                             if let Some(ref wh) = webhooks {
+                                let clear_msg = if snapshot.mode == "monitor-only" {
+                                    format!(
+                                        "CPU cooled to {}C (monitor-only).",
+                                        snapshot.cpu_temp_c.unwrap_or(0)
+                                    )
+                                } else {
+                                    format!(
+                                        "CPU cooled to {}C; returned to static {}%.",
+                                        snapshot.cpu_temp_c.unwrap_or(0),
+                                        snapshot.fan_pct
+                                    )
+                                };
                                 wh.send(AlertEvent {
                                     event_key: "thermal-emergency".to_string(),
                                     level: "info".to_string(),
                                     server: server_name.clone(),
                                     title: format!("[{server_name}] Thermal Emergency Cleared"),
-                                    message: format!(
-                                        "CPU cooled to {}C; returned to static {}%.",
-                                        snapshot.cpu_temp_c.unwrap_or(0),
-                                        snapshot.fan_pct
-                                    ),
+                                    message: clear_msg,
                                     bypass_cooldown: true,
                                 });
                             }

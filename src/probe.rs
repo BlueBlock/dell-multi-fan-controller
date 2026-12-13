@@ -36,6 +36,7 @@ pub struct ProbeReport {
     pub fan_rpm_min: Option<u32>,
     pub fan_rpm_max: Option<u32>,
     pub pcie_response_status: String,
+    pub manual_fan_support: String,
     pub notes: Vec<String>,
     pub succeeded_commands: usize,
 }
@@ -122,8 +123,12 @@ impl ProbeReport {
             }
         }
         out.push_str(&format!(
-            "- **Dell 3rd-party PCIe fan response (read-only query):** `{}`\n\n",
+            "- **Dell 3rd-party PCIe fan response (read-only query):** `{}`\n",
             escape_md_cell(&self.pcie_response_status)
+        ));
+        out.push_str(&format!(
+            "- **Manual IPMI fan control (`0x30 0x30`):** `{}`\n\n",
+            escape_md_cell(&self.manual_fan_support)
         ));
 
         out.push_str("#### Temperature SDR (`ipmitool sdr type temperature`)\n\n```text\n");
@@ -165,7 +170,9 @@ fn escape_md_cell(value: &str) -> String {
 
 /// Sanitize raw command errors so target hostnames, IPs, usernames, or stderr banners never leak.
 pub fn sanitize_command_error(err: &str) -> String {
-    if err.contains("timed out") {
+    if err.contains("manual fan control (0x30 0x30) rejected") {
+        "manual fan control (0x30 0x30) rejected by iDRAC firmware - set monitor_only: true for read-only telemetry (see COMPATIBILITY.md)".to_string()
+    } else if err.contains("timed out") {
         "timed out".to_string()
     } else if let Some(rest) = err.split("rc=").nth(1) {
         let rc: String = rest
@@ -181,6 +188,91 @@ pub fn sanitize_command_error(err: &str) -> String {
         "ipmitool not found or failed to spawn".to_string()
     } else {
         "command failed".to_string()
+    }
+}
+
+fn parse_fw_major_minor(fw: &str) -> Option<(u32, u32)> {
+    let mut parts = fw.trim().split('.');
+    let major: u32 = parts.next()?.trim().parse().ok()?;
+    let minor_raw = parts.next()?.trim();
+    let minor_digits: String = minor_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn looks_like_17g_poweredge(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    const MODELS_17G: &[&str] = &[
+        "r470", "r570", "r670", "r770", "r6715", "r6725", "r7715", "r7725", "t570", "xe7740",
+        "xe7745",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            MODELS_17G.iter().any(|m| {
+                tok == *m
+                    || tok.strip_suffix("xd") == Some(*m)
+                    || tok.strip_suffix("csp") == Some(*m)
+            })
+        })
+}
+
+/// Assess whether this iDRAC firmware likely supports Dell raw manual fan control (`0x30 0x30`)
+/// using strictly read-only `mc info` and `fru print 0` identity fields.
+pub fn assess_manual_fan_support(
+    mc_info: &[(String, String)],
+    fru_info: &[(String, String)],
+) -> String {
+    let fw_raw = mc_info
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("firmware revision"))
+        .map(|(_, v)| v.trim());
+
+    let model = fru_info
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("product name"))
+        .or_else(|| {
+            fru_info
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("board product"))
+        })
+        .map(|(_, v)| v.as_str())
+        .unwrap_or_default();
+
+    let Some(fw) = fw_raw else {
+        return "unknown (Firmware Revision not reported by mc info)".to_string();
+    };
+
+    let Some((major, minor)) = parse_fw_major_minor(fw) else {
+        return format!("unknown (unrecognized Firmware Revision '{fw}')");
+    };
+
+    if major >= 4 || (major == 3 && minor >= 34) {
+        format!(
+            "likely blocked (iDRAC9 firmware {fw} >= 3.34; raw 0x30 0x30 fan control removed - use monitor_only: true for read-only telemetry)"
+        )
+    } else if major == 3 && minor <= 30 {
+        format!(
+            "supported (iDRAC9 firmware {fw} <= 3.30; avoid upgrading past 3.30.30.30 if you rely on manual fan control)"
+        )
+    } else if major == 3 {
+        format!(
+            "verify (iDRAC9 firmware {fw} is near the 3.34 cutoff where raw 0x30 0x30 fan control was removed)"
+        )
+    } else if major == 1 && looks_like_17g_poweredge(model) {
+        format!(
+            "likely blocked (iDRAC10 firmware {fw}; raw 0x30 0x30 fan control not supported - use monitor_only: true for read-only telemetry)"
+        )
+    } else if major <= 2 {
+        format!("supported (iDRAC7/iDRAC8 firmware {fw})")
+    } else {
+        format!("unknown (firmware {fw})")
     }
 }
 
@@ -558,6 +650,14 @@ pub fn run_probe<R: IpmiRunner>(
         ),
     };
 
+    let manual_fan_support = assess_manual_fan_support(&mc_info, &fru_info);
+    if manual_fan_support.starts_with("likely blocked") {
+        notes.push(
+            "iDRAC firmware appears to block raw 0x30 0x30 manual fan writes. Add `\"monitor_only\": true` in `servers.json` for read-only Web UI, Prometheus, MQTT, and thermal-alert support (0 IPMI writes), and tune Dell's built-in thermal profile via `racadm`/Redfish (see `COMPATIBILITY.md`)."
+                .to_string(),
+        );
+    }
+
     ProbeReport {
         controller_version: env!("CARGO_PKG_VERSION").to_string(),
         mc_info,
@@ -571,6 +671,7 @@ pub fn run_probe<R: IpmiRunner>(
         fan_rpm_min,
         fan_rpm_max,
         pcie_response_status,
+        manual_fan_support,
         notes,
         succeeded_commands: succeeded,
     }

@@ -134,36 +134,44 @@ fn extract_probe_hints(report: &ProbeReport) -> (Option<String>, Option<String>)
 }
 
 fn demo_probe_report(server_index: usize) -> ProbeReport {
-    let (model, fw, temp_sdr, fan_sdr, pcie) = match server_index {
-        0 => (
-            "PowerEdge R630",
-            "2.86",
-            "Inlet Temp       | 04h | ok  |  7.1 | 23 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 32 degrees C\nTemp             | 0Eh | ok  |  3.1 | 55 degrees C\nTemp             | 0Fh | ok  |  3.2 | 58 degrees C\n",
-            "Fan1A            | 30h | ok  |  7.1 | 3960 RPM\nFan1B            | 31h | ok  |  7.1 | 4080 RPM\nFan2A            | 32h | ok  |  7.1 | 3840 RPM\nFan2B            | 33h | ok  |  7.1 | 3960 RPM\nFan3A            | 34h | ok  |  7.1 | 4080 RPM\nFan3B            | 35h | ok  |  7.1 | 3960 RPM\n",
-            " 16 05 00 00 00 05 00 01 00 00\n",
-        ),
-        1 => (
-            "PowerEdge R730xd",
-            "2.86",
-            "Inlet Temp       | 04h | ok  |  7.1 | 24 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 36 degrees C\nTemp             | 0Eh | ok  |  3.1 | 62 degrees C\nTemp             | 0Fh | ok  |  3.2 | 64 degrees C\n",
-            "Fan1             | 30h | ok  |  7.1 | 5520 RPM\nFan2             | 31h | ok  |  7.1 | 5640 RPM\nFan3             | 32h | ok  |  7.1 | 5400 RPM\nFan4             | 33h | ok  |  7.1 | 5520 RPM\nFan5             | 34h | ok  |  7.1 | 5640 RPM\nFan6             | 35h | ok  |  7.1 | 5400 RPM\n",
-            " 16 05 00 00 00 05 00 00 00 00\n",
-        ),
-        _ => (
-            "PowerEdge R720",
-            "2.65",
-            "Inlet Temp       | 04h | ok  |  7.1 | 21 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 23 degrees C\nTemp             | 0Eh | ns  |  3.1 | No Reading\nTemp             | 0Fh | ns  |  3.2 | No Reading\n",
-            "Fan1             | 30h | ok  |  7.1 | 1920 RPM\nFan2             | 31h | ok  |  7.1 | 1920 RPM\n",
-            " 16 05 00 00 00 05 00 01 00 00\n",
-        ),
-    };
+    let (model, fw, temp_sdr, fan_sdr, pcie): (&str, &str, &str, &str, Result<&str, &str>) =
+        match server_index {
+            0 => (
+                "PowerEdge R630",
+                "2.86",
+                "Inlet Temp       | 04h | ok  |  7.1 | 23 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 32 degrees C\nTemp             | 0Eh | ok  |  3.1 | 55 degrees C\nTemp             | 0Fh | ok  |  3.2 | 58 degrees C\n",
+                "Fan1A            | 30h | ok  |  7.1 | 3960 RPM\nFan1B            | 31h | ok  |  7.1 | 4080 RPM\nFan2A            | 32h | ok  |  7.1 | 3840 RPM\nFan2B            | 33h | ok  |  7.1 | 3960 RPM\nFan3A            | 34h | ok  |  7.1 | 4080 RPM\nFan3B            | 35h | ok  |  7.1 | 3960 RPM\n",
+                Ok(" 16 05 00 00 00 05 00 01 00 00\n"),
+            ),
+            1 => (
+                "PowerEdge R730xd",
+                "2.86",
+                "Inlet Temp       | 04h | ok  |  7.1 | 24 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 36 degrees C\nTemp             | 0Eh | ok  |  3.1 | 62 degrees C\nTemp             | 0Fh | ok  |  3.2 | 64 degrees C\n",
+                "Fan1             | 30h | ok  |  7.1 | 5520 RPM\nFan2             | 31h | ok  |  7.1 | 5640 RPM\nFan3             | 32h | ok  |  7.1 | 5400 RPM\nFan4             | 33h | ok  |  7.1 | 5520 RPM\nFan5             | 34h | ok  |  7.1 | 5640 RPM\nFan6             | 35h | ok  |  7.1 | 5400 RPM\n",
+                Ok(" 16 05 00 00 00 05 00 00 00 00\n"),
+            ),
+            2 => (
+                "PowerEdge R740",
+                "7.00",
+                "Inlet Temp       | 04h | ok  |  7.1 | 22 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 34 degrees C\nTemp             | 0Eh | ok  |  3.1 | 51 degrees C\nTemp             | 0Fh | ok  |  3.2 | 49 degrees C\n",
+                "Fan1             | 30h | ok  |  7.1 | 6240 RPM\nFan2             | 31h | ok  |  7.1 | 6360 RPM\nFan3             | 32h | ok  |  7.1 | 6120 RPM\nFan4             | 33h | ok  |  7.1 | 6240 RPM\nFan5             | 34h | ok  |  7.1 | 6360 RPM\nFan6             | 35h | ok  |  7.1 | 6120 RPM\n",
+                Err("ipmitool failed rc=1 stderr=Unable to send RAW command (rsp=0xc1)"),
+            ),
+            _ => (
+                "PowerEdge R720",
+                "2.65",
+                "Inlet Temp       | 04h | ok  |  7.1 | 21 degrees C\nExhaust Temp     | 01h | ok  |  7.1 | 23 degrees C\nTemp             | 0Eh | ns  |  3.1 | No Reading\nTemp             | 0Fh | ns  |  3.2 | No Reading\n",
+                "Fan1             | 30h | ok  |  7.1 | 1920 RPM\nFan2             | 31h | ok  |  7.1 | 1920 RPM\n",
+                Ok(" 16 05 00 00 00 05 00 01 00 00\n"),
+            ),
+        };
 
     struct DemoRunner {
         mc: String,
         fru: String,
         temp: String,
         fan: String,
-        pcie: String,
+        pcie: Result<String, String>,
     }
     impl IpmiRunner for DemoRunner {
         fn run(
@@ -177,7 +185,7 @@ fn demo_probe_report(server_index: usize) -> ProbeReport {
                 ["fru", "print", "0"] => Ok(self.fru.clone()),
                 ["sdr", "type", "temperature"] => Ok(self.temp.clone()),
                 ["sdr", "type", "fan"] => Ok(self.fan.clone()),
-                ["raw", ..] => Ok(self.pcie.clone()),
+                ["raw", ..] => self.pcie.clone(),
                 _ => Ok(String::new()),
             }
         }
@@ -192,12 +200,13 @@ fn demo_probe_report(server_index: usize) -> ProbeReport {
         ),
         temp: temp_sdr.to_string(),
         fan: fan_sdr.to_string(),
-        pcie: pcie.to_string(),
+        pcie: pcie.map(str::to_string).map_err(str::to_string),
     };
 
     let dummy = ServerConfig {
         name: "demo".to_string(),
         enabled: true,
+        monitor_only: server_index == 2,
         idrac_host: "192.0.2.10".to_string(),
         idrac_username: "root".to_string(),
         idrac_password: SecretString::new("demo"),
@@ -441,6 +450,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         ServerConfig {
             name: "compute-1u-01".to_string(),
             enabled: true,
+            monitor_only: false,
             idrac_host: "192.0.2.10".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
@@ -488,6 +498,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         ServerConfig {
             name: "storage-2u-nvme".to_string(),
             enabled: true,
+            monitor_only: false,
             idrac_host: "192.0.2.11".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
@@ -542,8 +553,36 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             ],
         },
         ServerConfig {
+            name: "compute-14g-idrac9".to_string(),
+            enabled: true,
+            monitor_only: true,
+            idrac_host: "192.0.2.12".to_string(),
+            idrac_username: "root".to_string(),
+            idrac_password: SecretString::new("demo-only"),
+            hysteresis_down_c: 2,
+            min_step_hold_seconds: 180,
+            emergency_threshold_c: 76,
+            emergency_release_delta_c: 4,
+            reassert_static_every_loops: 10,
+            pre_static_raw_commands: Vec::new(),
+            pre_static_raw_required: false,
+            force_static_mode: false,
+            shutdown_fan_pct: None,
+            max_fan_rpm_guard: None,
+            command_timeout_seconds: None,
+            max_step_down_bands: None,
+            auto_damp_hunting: true,
+            predictive_lead_seconds: 0,
+            inlet_temp_boost_threshold_c: None,
+            inlet_fan_offset_pct: 5,
+            control_strategy: ControlStrategy::Curve,
+            pid: None,
+            fan_curve: Vec::new(),
+        },
+        ServerConfig {
             name: "remote-standby-01".to_string(),
             enabled: true,
+            monitor_only: false,
             idrac_host: "198.51.100.20".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
@@ -646,8 +685,27 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             max_fan_rpm: Some(3200 + u32::from(c2_pct) * 95),
         });
 
-        // remote-standby-01
+        // compute-14g-idrac9 (iDRAC9 >= 3.34 read-only monitor mode)
+        let c4_temp = (50.0 + (phase * 0.65 + 2.1).sin() * 4.0).round() as i32;
         state.servers[2].push_history(HistoryPoint {
+            ts: ts.clone(),
+            epoch: ep,
+            mode: "monitor-only".into(),
+            reason: "monitor-only".into(),
+            cpu_temp_c: Some(c4_temp),
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c4_temp),
+                ("CPU2".to_string(), c4_temp - 2),
+            ]),
+            inlet_temp_c: Some(22),
+            exhaust_temp_c: Some(33 + (c4_temp - 46).max(0) / 3),
+            fan_pct: None,
+            band_index: None,
+            max_fan_rpm: Some(5800 + ((c4_temp - 45).max(0) as u32) * 140),
+        });
+
+        // remote-standby-01
+        state.servers[3].push_history(HistoryPoint {
             ts,
             epoch: ep,
             mode: "skip".into(),
@@ -823,7 +881,67 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         now,
     );
 
-    // Server 2: remote-standby-01 (powered off / standby)
+    // Server 2: compute-14g-idrac9 (14G PowerEdge R740 on iDRAC9 7.00 in monitor-only mode)
+    let c4_temp = (51.0 + (phase * 0.7 + 1.5).sin() * 3.0).round() as i32;
+    let c4_base_rpm = 5900 + ((c4_temp - 46).max(0) as u32) * 120;
+    let c4_fans = vec![
+        FanReading {
+            name: "Fan1".into(),
+            rpm: c4_base_rpm,
+        },
+        FanReading {
+            name: "Fan2".into(),
+            rpm: c4_base_rpm + 120,
+        },
+        FanReading {
+            name: "Fan3".into(),
+            rpm: c4_base_rpm - 60,
+        },
+        FanReading {
+            name: "Fan4".into(),
+            rpm: c4_base_rpm,
+        },
+        FanReading {
+            name: "Fan5".into(),
+            rpm: c4_base_rpm + 60,
+        },
+        FanReading {
+            name: "Fan6".into(),
+            rpm: c4_base_rpm - 60,
+        },
+    ];
+    state.record_tick(
+        "compute-14g-idrac9",
+        HostTickSnapshot {
+            mode: "monitor-only".into(),
+            reason: "monitor-only".into(),
+            cpu_temp_c: Some(c4_temp),
+            cpu_temps: vec![c4_temp, c4_temp - 2],
+            cpu_temps_c: BTreeMap::from([
+                ("CPU1".to_string(), c4_temp),
+                ("CPU2".to_string(), c4_temp - 2),
+            ]),
+            inlet_temp_c: Some(22),
+            exhaust_temp_c: Some(34),
+            fan_pct: 0,
+            band_index: 0,
+            band_floor_c: 0,
+            max_fan_rpm: c4_fans.iter().map(|f| f.rpm).max(),
+            fans: c4_fans,
+            last_change_epoch: 0.0,
+            loops_since_reassert: 0,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: 2,
+            effective_dwell_seconds: 180,
+            reversals_1h: 0,
+            tuning_suggestion: None,
+            temp_slope_c_per_min: 0.2,
+            inlet_boost_active: false,
+        },
+        now,
+    );
+
+    // Server 3: remote-standby-01 (powered off / standby)
     let c3_fans = vec![
         FanReading {
             name: "Fan1".into(),

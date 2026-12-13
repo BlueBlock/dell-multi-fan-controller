@@ -16,6 +16,7 @@ struct HostStats {
     last_ts_epoch: Option<i64>,
     total_events: usize,
     active_ticks: usize,
+    monitor_ticks: usize,
     skip_ticks: usize,
     error_ticks: usize,
     error_categories: BTreeMap<String, usize>,
@@ -240,6 +241,9 @@ impl LogSummary {
                 "static" | "dell-dynamic" => {
                     stats.active_ticks += 1;
                 }
+                "monitor-only" => {
+                    stats.monitor_ticks += 1;
+                }
                 _ => {}
             }
 
@@ -354,7 +358,10 @@ impl LogSummary {
             if reason.contains("rpm-guard-reassert") {
                 stats.rpm_guard_count += 1;
             }
-            if reason == "emergency-enter" || reason == "emergency-static-hold" {
+            if reason == "emergency-enter"
+                || reason == "emergency-static-hold"
+                || reason == "monitor-emergency"
+            {
                 stats.emergency_count += 1;
             }
         }
@@ -405,10 +412,17 @@ impl LogSummary {
             };
 
             out.push_str("| Metric | Value |\n| --- | --- |\n");
-            out.push_str(&format!(
-                "| Observation span | `{duration_str}` (`{} active`, `{} skipped`, `{} errors`) |\n",
-                stats.active_ticks, stats.skip_ticks, stats.error_ticks
-            ));
+            if stats.monitor_ticks > 0 {
+                out.push_str(&format!(
+                    "| Observation span | `{duration_str}` (`{} active`, `{} monitor-only`, `{} skipped`, `{} errors`) |\n",
+                    stats.active_ticks, stats.monitor_ticks, stats.skip_ticks, stats.error_ticks
+                ));
+            } else {
+                out.push_str(&format!(
+                    "| Observation span | `{duration_str}` (`{} active`, `{} skipped`, `{} errors`) |\n",
+                    stats.active_ticks, stats.skip_ticks, stats.error_ticks
+                ));
+            }
 
             if !stats.cpu_temps.is_empty() {
                 let mut sorted = stats.cpu_temps.clone();
@@ -509,10 +523,17 @@ impl LogSummary {
                 String::new()
             };
 
-            out.push_str(&format!(
-                "| Band transitions | `{} up`, `{} down`, `{} hold-down saves`{rate_note} |\n",
-                stats.band_up_count, stats.band_down_count, stats.hold_down_count
-            ));
+            if stats.active_ticks > 0
+                || stats.monitor_ticks == 0
+                || stats.band_up_count > 0
+                || stats.band_down_count > 0
+                || stats.hold_down_count > 0
+            {
+                out.push_str(&format!(
+                    "| Band transitions | `{} up`, `{} down`, `{} hold-down saves`{rate_note} |\n",
+                    stats.band_up_count, stats.band_down_count, stats.hold_down_count
+                ));
+            }
             out.push_str(&format!(
                 "| Safety events | `{} emergency`, `{} RPM-guard reasserts` |\n",
                 stats.emergency_count, stats.rpm_guard_count
@@ -556,50 +577,57 @@ impl LogSummary {
             }
 
             if let Some(cfg) = server_map.get(real_name.as_str()) {
-                let curve: Vec<String> = cfg
-                    .fan_curve
-                    .iter()
-                    .map(|b| format!("{}C->{}%", b.temp_gte_c, b.fan_pct))
-                    .collect();
-                let shutdown_desc = if cfg.force_static_mode {
-                    match cfg.shutdown_fan_pct {
-                        Some(explicit) => format!("{explicit}% static"),
-                        None => "preserve-active static".to_string(),
-                    }
-                } else {
-                    "dell-dynamic".to_string()
-                };
-                let rpm_guard_desc = cfg
-                    .max_fan_rpm_guard
-                    .map_or_else(|| "none".to_string(), |rpm| format!("{rpm} RPM"));
-                let step_down_desc = cfg
-                    .max_step_down_bands
-                    .map_or_else(|| "unlimited".to_string(), |n| format!("{n} band(s)"));
-                out.push_str(&format!(
-                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `max_step_down={}` · `auto_damp={}` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
-                    curve.join(", "),
-                    cfg.hysteresis_down_c,
-                    cfg.min_step_hold_seconds,
-                    step_down_desc,
-                    cfg.auto_damp_hunting,
-                    cfg.reassert_static_every_loops,
-                    cfg.emergency_threshold_c,
-                    cfg.emergency_release_delta_c,
-                    cfg.force_static_mode,
-                    shutdown_desc,
-                    rpm_guard_desc,
-                    cfg.pre_static_raw_commands.len(),
-                ));
-                if hunting_detected {
-                    if let Some(suggestion) = build_hunting_suggestion(cfg, &peak_window) {
-                        out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
-                    }
-                }
-                if let Some(advice) = compute_curve_advice(cfg, &stats.thermal_samples) {
+                if cfg.monitor_only {
                     out.push_str(&format!(
-                        "- **Learned curve advisor:** {} Suggested `fan_curve`: `{}`\n",
-                        advice.summary, advice.suggested_json
+                        "- **Sanitized profile:** `monitor-only` (read-only telemetry, 0 IPMI fan writes · `emergency_alert={}C`)\n",
+                        cfg.emergency_threshold_c
                     ));
+                } else {
+                    let curve: Vec<String> = cfg
+                        .fan_curve
+                        .iter()
+                        .map(|b| format!("{}C->{}%", b.temp_gte_c, b.fan_pct))
+                        .collect();
+                    let shutdown_desc = if cfg.force_static_mode {
+                        match cfg.shutdown_fan_pct {
+                            Some(explicit) => format!("{explicit}% static"),
+                            None => "preserve-active static".to_string(),
+                        }
+                    } else {
+                        "dell-dynamic".to_string()
+                    };
+                    let rpm_guard_desc = cfg
+                        .max_fan_rpm_guard
+                        .map_or_else(|| "none".to_string(), |rpm| format!("{rpm} RPM"));
+                    let step_down_desc = cfg
+                        .max_step_down_bands
+                        .map_or_else(|| "unlimited".to_string(), |n| format!("{n} band(s)"));
+                    out.push_str(&format!(
+                        "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `max_step_down={}` · `auto_damp={}` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
+                        curve.join(", "),
+                        cfg.hysteresis_down_c,
+                        cfg.min_step_hold_seconds,
+                        step_down_desc,
+                        cfg.auto_damp_hunting,
+                        cfg.reassert_static_every_loops,
+                        cfg.emergency_threshold_c,
+                        cfg.emergency_release_delta_c,
+                        cfg.force_static_mode,
+                        shutdown_desc,
+                        rpm_guard_desc,
+                        cfg.pre_static_raw_commands.len(),
+                    ));
+                    if hunting_detected {
+                        if let Some(suggestion) = build_hunting_suggestion(cfg, &peak_window) {
+                            out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
+                        }
+                    }
+                    if let Some(advice) = compute_curve_advice(cfg, &stats.thermal_samples) {
+                        out.push_str(&format!(
+                            "- **Learned curve advisor:** {} Suggested `fan_curve`: `{}`\n",
+                            advice.summary, advice.suggested_json
+                        ));
+                    }
                 }
             }
         }
