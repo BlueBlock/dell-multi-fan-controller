@@ -1,6 +1,6 @@
 use crate::advisor::{
-    compute_curve_advice, compute_thermal_health_hints, CurveAdvice, ThermalHealthHint,
-    ThermalHealthSample, ThermalSample,
+    compute_curve_advice, compute_thermal_health_hints_with_threshold, CurveAdvice,
+    ThermalHealthHint, ThermalHealthSample, ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
 use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
@@ -171,6 +171,10 @@ pub struct LiveHostSnapshot {
     pub pid_max_fan_pct: Option<u8>,
     pub curve_advice: Option<CurveAdvice>,
     pub thermal_health_hints: Vec<ThermalHealthHint>,
+    #[serde(skip_serializing)]
+    pub thermal_hints_enabled: bool,
+    #[serde(skip_serializing)]
+    pub thermal_hint_skew_threshold_c: Option<i32>,
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
     pub monitor_only: bool,
@@ -270,6 +274,8 @@ impl LiveHostSnapshot {
             pid_max_fan_pct: pid_max,
             curve_advice: None,
             thermal_health_hints: Vec::new(),
+            thermal_hints_enabled: server.thermal_hints_enabled,
+            thermal_hint_skew_threshold_c: server.thermal_hint_skew_threshold_c,
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
             monitor_only: server.monitor_only,
@@ -425,6 +431,10 @@ impl LiveHostSnapshot {
     }
 
     pub fn recompute_thermal_health_hints(&mut self) {
+        if !self.thermal_hints_enabled {
+            self.thermal_health_hints.clear();
+            return;
+        }
         let newest_epoch = self.history.iter().map(|p| p.epoch).fold(0.0_f64, f64::max);
         let cutoff = if newest_epoch > LIVE_HEALTH_HINT_WINDOW_SECONDS {
             newest_epoch - LIVE_HEALTH_HINT_WINDOW_SECONDS
@@ -445,7 +455,11 @@ impl LiveHostSnapshot {
                 })
             })
             .collect();
-        self.thermal_health_hints = compute_thermal_health_hints(&samples);
+        let skew_thresh = self
+            .thermal_hint_skew_threshold_c
+            .unwrap_or(SOCKET_SKEW_HINT_THRESHOLD_C);
+        self.thermal_health_hints =
+            compute_thermal_health_hints_with_threshold(&samples, skew_thresh);
     }
 }
 
@@ -821,6 +835,9 @@ impl TelemetryState {
                 host.emergency_threshold_c = srv.emergency_threshold_c;
                 host.emergency_release_delta_c = srv.emergency_release_delta_c;
                 host.monitor_only = srv.monitor_only;
+                host.thermal_hints_enabled = srv.thermal_hints_enabled;
+                host.thermal_hint_skew_threshold_c = srv.thermal_hint_skew_threshold_c;
+                host.recompute_thermal_health_hints();
                 if srv.monitor_only || srv.control_strategy == ControlStrategy::Pid {
                     host.curve_advice = None;
                 }

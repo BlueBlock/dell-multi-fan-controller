@@ -1,5 +1,6 @@
 use crate::advisor::{
-    compute_curve_advice, compute_thermal_health_hints, ThermalHealthSample, ThermalSample,
+    compute_curve_advice, compute_thermal_health_hints_with_threshold, ThermalHealthSample,
+    ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
 use crate::config::{ControlStrategy, ServerConfig};
 use crate::controller::{build_hunting_suggestion, rotated_log_path};
@@ -566,7 +567,16 @@ impl LogSummary {
                 ));
             }
 
-            let health_hints = compute_thermal_health_hints(&stats.health_samples);
+            let cfg_opt = server_map.get(real_name.as_str()).copied();
+            let hints_enabled = cfg_opt.is_none_or(|c| c.thermal_hints_enabled);
+            let skew_threshold = cfg_opt
+                .and_then(|c| c.thermal_hint_skew_threshold_c)
+                .unwrap_or(SOCKET_SKEW_HINT_THRESHOLD_C);
+            let health_hints = if hints_enabled {
+                compute_thermal_health_hints_with_threshold(&stats.health_samples, skew_threshold)
+            } else {
+                Vec::new()
+            };
             let has_footer_bullets = !stats.band_counts.is_empty()
                 || !health_hints.is_empty()
                 || server_map.contains_key(real_name.as_str());

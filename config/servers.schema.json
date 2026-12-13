@@ -130,6 +130,8 @@
         "pid_profile": { "type": ["string", "null"], "enum": ["gentle", "balanced", "responsive", null] },
         "schedules": { "type": "array", "items": { "$ref": "#/$defs/scheduleRule" } },
         "poll_power_watts": { "type": "boolean", "default": false },
+        "thermal_hints_enabled": { "type": "boolean", "default": true },
+        "thermal_hint_skew_threshold_c": { "type": ["integer", "null"], "minimum": 4, "maximum": 40 },
         "fan_curve": { "type": "array", "items": { "$ref": "#/$defs/fanBand" } }
       }
     },

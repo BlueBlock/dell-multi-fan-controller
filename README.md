@@ -502,6 +502,7 @@ Ready-to-use deployment templates live in `deploy/`:
 | `fan_zones` | array | `[]` | Optional per-fan-index static duty offsets (`fan_id` hex/int, `offset_pct`, `min_pct`, `max_pct`) sent after `0xff` base duty |
 | `detect_failed_fans` / `failed_fan_boost_pct` / `min_fan_rpm_guard` | bool / int | `true` / `20` / `null` | Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans; boosts remaining fans (`+failed_fan_boost_pct`) or triggers Dell dynamic fallback |
 | `poll_power_watts` | boolean | `false` | Optional instantaneous chassis wattage polling (`dcmi power reading` / SDR `Pwr Consumption`) surfaced in Web UI, Prometheus, MQTT & summary |
+| `thermal_hints_enabled` / `thermal_hint_skew_threshold_c` | bool / int | `true` / `10` | Controls informational thermal maintenance hints (socket skew / high CPU-to-inlet delta); set `false` or raise `thermal_hint_skew_threshold_c` (`4..40`°C) for 1U chassis with permanent front-to-back CPU airflow gradients. Unacknowledged hints can also be acknowledged/snoozed for 30d in the Web UI (auto-resurfacing if the metric worsens by `>= 3°C`) |
 | `reassert_static_every_loops` | integer | `10` | Loops between periodic static refreshes (`1` = every loop) |
 | `emergency_threshold_c` | integer | `72` | CPU temperature (C) triggering emergency handling |
 | `emergency_release_delta_c` | integer | `4` | Cooldown margin (C) below `emergency_threshold_c` to exit Dell dynamic mode |

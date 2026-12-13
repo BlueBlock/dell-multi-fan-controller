@@ -1077,9 +1077,71 @@ body {
   let currentPollMs = 5000;
   let renderedServerKey = "";
   let openAdvisorDetails = new Set();
+  let expandedAckedHosts = new Set();
   let sandboxHostIdx = 0;
   let sandboxBands = [];
   let overrideTargetServer = "";
+
+  // Thermal Health Hint Acknowledge / Snooze (30d localStorage persistence, auto-resurfaces if >= +3C worse)
+  const HINT_ACK_STORAGE_KEY = "dmfc-acked-hints";
+  const HINT_ACK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const HINT_RESURFACE_DELTA_C = 3;
+
+  function loadAckedHints() {
+    try {
+      const raw = localStorage.getItem(HINT_ACK_STORAGE_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === "object") ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveAckedHints(map) {
+    try { localStorage.setItem(HINT_ACK_STORAGE_KEY, JSON.stringify(map)); } catch (_) {}
+  }
+
+  function hintKey(serverName, code) {
+    return `${serverName}::${code}`;
+  }
+
+  function hintMetricValue(hint) {
+    if (hint && hint.median_skew_c != null) return Number(hint.median_skew_c);
+    if (hint && hint.median_delta_c != null) return Number(hint.median_delta_c);
+    return null;
+  }
+
+  function isHintAcked(serverName, hint) {
+    const map = loadAckedHints();
+    const rec = map[hintKey(serverName, hint.code)];
+    if (!rec) return false;
+    if (rec.expiresAtMs && Date.now() > rec.expiresAtMs) return false;
+    const cur = hintMetricValue(hint);
+    if (cur != null && rec.metric != null && cur >= rec.metric + HINT_RESURFACE_DELTA_C) {
+      return false;
+    }
+    return true;
+  }
+
+  function acknowledgeHint(serverName, hint) {
+    const map = loadAckedHints();
+    const now = Date.now();
+    map[hintKey(serverName, hint.code)] = {
+      ackedAtMs: now,
+      expiresAtMs: now + HINT_ACK_TTL_MS,
+      metric: hintMetricValue(hint),
+    };
+    saveAckedHints(map);
+    if (latestStatus) renderDashboard(latestStatus);
+  }
+
+  function unacknowledgeHint(serverName, code) {
+    const map = loadAckedHints();
+    delete map[hintKey(serverName, code)];
+    saveAckedHints(map);
+    if (latestStatus) renderDashboard(latestStatus);
+  }
 
   const urlParams = new URLSearchParams(window.location.search);
 
@@ -1628,9 +1690,33 @@ body {
       if (server.tuning_suggestion) {
         warnItems.push(`<div class="host-warn-pill info"><strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span></div>`);
       }
-      (server.thermal_health_hints || []).forEach(h => {
-        warnItems.push(`<div class="host-warn-pill hint" title="Informational thermal maintenance hint (not an alarm)"><strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span></div>`);
+      const allHints = server.thermal_health_hints || [];
+      const activeHints = allHints.filter(h => !isHintAcked(server.name, h));
+      const ackedHints = allHints.filter(h => isHintAcked(server.name, h));
+      activeHints.forEach(h => {
+        warnItems.push(`
+          <div class="host-warn-pill hint" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px" title="Informational thermal maintenance hint (not an alarm; auto-resurfaces if worse by +3°C)">
+            <div><strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span></div>
+            <button type="button" class="btn btn-sm" style="flex-shrink:0" data-ack-server="${esc(server.name)}" data-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+          </div>`);
       });
+      if (ackedHints.length) {
+        const showAcked = expandedAckedHosts.has(server.name);
+        warnItems.push(`
+          <div style="font-size:0.75rem;color:var(--text-dim);display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span>${ackedHints.length} acknowledged thermal hint${ackedHints.length === 1 ? "" : "s"}</span>
+            <button type="button" class="btn btn-sm" data-toggle-acked="${esc(server.name)}">${showAcked ? "Hide" : "Show"}</button>
+          </div>`);
+        if (showAcked) {
+          ackedHints.forEach(h => {
+            warnItems.push(`
+              <div class="host-warn-pill hint" style="opacity:0.75;display:flex;align-items:flex-start;justify-content:space-between;gap:10px">
+                <div><strong>ACKED HINT:</strong> <span>${esc(h.message)}</span></div>
+                <button type="button" class="btn btn-sm" style="flex-shrink:0" data-unack-server="${esc(server.name)}" data-unack-code="${esc(h.code)}">Restore</button>
+              </div>`);
+          });
+        }
+      }
       if (server.curve_advice) {
         const isOpen = openAdvisorDetails.has(server.index) ? "open" : "";
         warnItems.push(`
@@ -1666,6 +1752,30 @@ body {
                 setTimeout(() => { btn.textContent = orig; }, 1600);
               }).catch(() => {});
             }
+          });
+        });
+        warnContainer.querySelectorAll("[data-ack-server]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sName = btn.getAttribute("data-ack-server");
+            const code = btn.getAttribute("data-ack-code");
+            const h = (server.thermal_health_hints || []).find(x => x.code === code);
+            if (sName && h) acknowledgeHint(sName, h);
+          });
+        });
+        warnContainer.querySelectorAll("[data-unack-server]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sName = btn.getAttribute("data-unack-server");
+            const code = btn.getAttribute("data-unack-code");
+            if (sName && code) unacknowledgeHint(sName, code);
+          });
+        });
+        warnContainer.querySelectorAll("[data-toggle-acked]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sName = btn.getAttribute("data-toggle-acked");
+            if (!sName) return;
+            if (expandedAckedHosts.has(sName)) expandedAckedHosts.delete(sName);
+            else expandedAckedHosts.add(sName);
+            if (latestStatus) renderDashboard(latestStatus);
           });
         });
       }
@@ -1807,8 +1917,12 @@ body {
     if (!tbody) return;
     tbody.innerHTML = (data.servers || []).map(s => {
       const isMon = Boolean(s.monitor_only || s.mode === "monitor-only");
+      const unacked = (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h));
+      const hintBadge = unacked.length
+        ? ` <span class="badge badge-accent" title="${esc(unacked.map(h => h.title).join(" · "))}">HINT</span>`
+        : "";
       return `<tr>
-        <td><strong>${esc(s.name)}</strong></td>
+        <td><strong>${esc(s.name)}</strong>${hintBadge}</td>
         <td>${statusBadge(s)}</td>
         <td style="color:${tempColor(s.cpu_temp_c, s.emergency_threshold_c)}">${fmtTemp(s.cpu_temp_c)}</td>
         <td>${fmtTemp(s.inlet_temp_c)} / ${fmtTemp(s.exhaust_temp_c)}</td>
@@ -1918,9 +2032,27 @@ body {
           <span>${esc(w.message)}</span>
         </div>`);
     });
+    (data.servers || []).forEach(s => {
+      (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h)).forEach(h => {
+        bannerRows.push(`
+          <div class="alert-row info" style="justify-content:space-between;align-items:center">
+            <div><strong>MAINTENANCE HINT [${esc(s.name)}]:</strong> <span>${esc(h.message)}</span></div>
+            <button type="button" class="btn btn-sm" style="flex-shrink:0" data-banner-ack-server="${esc(s.name)}" data-banner-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+          </div>`);
+      });
+    });
     if (bannerRows.length) {
       banner.classList.add("visible");
       banner.innerHTML = bannerRows.join("");
+      banner.querySelectorAll("[data-banner-ack-server]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const sName = btn.getAttribute("data-banner-ack-server");
+          const code = btn.getAttribute("data-banner-ack-code");
+          const srv = (data.servers || []).find(x => x.name === sName);
+          const h = srv ? (srv.thermal_health_hints || []).find(x => x.code === code) : null;
+          if (sName && h) acknowledgeHint(sName, h);
+        });
+      });
     } else {
       banner.classList.remove("visible");
       banner.innerHTML = "";

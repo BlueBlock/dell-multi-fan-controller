@@ -333,6 +333,8 @@ pub struct ServerConfig {
     pub schedules: Vec<ScheduleRule>,
     pub fan_zones: Vec<FanZoneConfig>,
     pub poll_power_watts: bool,
+    pub thermal_hints_enabled: bool,
+    pub thermal_hint_skew_threshold_c: Option<i32>,
     pub fan_curve: Vec<FanBand>,
 }
 
@@ -384,6 +386,8 @@ impl Default for ServerConfig {
             schedules: Vec::new(),
             fan_zones: Vec::new(),
             poll_power_watts: false,
+            thermal_hints_enabled: true,
+            thermal_hint_skew_threshold_c: None,
             fan_curve: Vec::new(),
         }
     }
@@ -767,6 +771,10 @@ struct RawServerDefaults {
     #[serde(default)]
     poll_power_watts: Option<bool>,
     #[serde(default)]
+    thermal_hints_enabled: Option<bool>,
+    #[serde(default)]
+    thermal_hint_skew_threshold_c: Option<i32>,
+    #[serde(default)]
     fan_curve: Option<Vec<RawFanBand>>,
 }
 
@@ -909,6 +917,10 @@ struct RawServer {
     fan_zones: Vec<RawFanZone>,
     #[serde(default)]
     poll_power_watts: Option<bool>,
+    #[serde(default)]
+    thermal_hints_enabled: Option<bool>,
+    #[serde(default)]
+    thermal_hint_skew_threshold_c: Option<i32>,
     #[serde(default)]
     fan_curve: Option<Vec<RawFanBand>>,
 }
@@ -2271,6 +2283,20 @@ where
             .poll_power_watts
             .or(defs.poll_power_watts)
             .unwrap_or(false);
+        let thermal_hints_enabled = item
+            .thermal_hints_enabled
+            .or(defs.thermal_hints_enabled)
+            .unwrap_or(true);
+        let thermal_hint_skew_threshold_c = item
+            .thermal_hint_skew_threshold_c
+            .or(defs.thermal_hint_skew_threshold_c);
+        if let Some(th) = thermal_hint_skew_threshold_c {
+            if !(4..=40).contains(&th) {
+                return Err(format!(
+                    "{name}: thermal_hint_skew_threshold_c must be 4..40, got {th}"
+                ));
+            }
+        }
 
         servers.push(ServerConfig {
             name,
@@ -2318,6 +2344,8 @@ where
             schedules,
             fan_zones,
             poll_power_watts,
+            thermal_hints_enabled,
+            thermal_hint_skew_threshold_c,
             fan_curve,
         });
     }
