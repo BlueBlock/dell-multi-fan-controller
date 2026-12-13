@@ -28,7 +28,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
 - **Optional Hot-Standby High Availability (`ha`):** Run a zero-dependency active-standby pair across two hosts using built-in HTTP `/healthz` peer monitoring (`0` IPMI writes while standing by, automatic failover after `90s`, clean failback without stomping Primary, and shared `servers.json` via `HA_ROLE` / `HA_PRIMARY_URL`).
-- **Real-world fleet resilience:** Skips powered-off hosts without error spam, immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
+- **Real-world fleet resilience & mixed-generation monitoring:** Skips powered-off hosts without error spam, supports per-server read-only `"monitor_only": true` mode for newer iDRAC9 (`>= 3.34`) / iDRAC10 hosts (0 IPMI writes, full Web UI / Prometheus / MQTT / alert telemetry), immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
 ---
@@ -67,7 +67,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.8.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.9.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -80,7 +80,7 @@ When the built-in HTTP server is enabled (default `:8080`), it exposes strictly 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, max & per-socket CPU temps `dmfc_server_cpu_sensor_temp_celsius`, `dmfc_server_cpu_socket_skew_celsius`, inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
+| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, max & per-socket CPU temps `dmfc_server_cpu_sensor_temp_celsius`, `dmfc_server_cpu_socket_skew_celsius`, inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, `dmfc_server_monitor_only`, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
 | `GET /healthz` | Loop-liveness JSON probe (`200 OK` when active/starting; `503 Service Unavailable` if stale past `max(loop_interval * 4, max_host_timeout * 2, 120)`s) |
 | `GET /api/status` | Sanitized live JSON fleet & per-server snapshot (no iDRAC IPs, usernames, or passwords) |
 
@@ -195,7 +195,7 @@ To protect against a controller host rebooting or crashing without ever running 
 | **12th-gen PowerEdge** (iDRAC7, e.g. R620/R720/T620) | Supported | Requires **IPMI Over LAN** enabled in iDRAC network settings. |
 | **13th-gen PowerEdge** (iDRAC8, e.g. R630/R730/R730xd) | Supported | Requires **IPMI Over LAN** enabled. Tested with mixed OEM & third-party PCIe/NVMe hardware. |
 | **14th-gen PowerEdge** (iDRAC9, older firmware `<= 3.30.30.30`) | Supported | Dell removed raw manual fan control (`0x30 0x30`) in newer iDRAC9 firmware releases (`>= 3.34.34.34`). |
-| **14th-gen+ PowerEdge** (iDRAC9 newer firmware / iDRAC10) | Not supported | Newer firmware rejects raw manual fan writes; consider iDRAC thermal offset / `racadm` profiles instead. |
+| **14th-gen+ PowerEdge** (iDRAC9 newer firmware / iDRAC10) | Not supported *(monitor-only supported)* | Newer firmware rejects raw manual fan writes; use `"monitor_only": true` for read-only Web UI / Prometheus / MQTT telemetry, and see [Alternatives for Newer iDRAC9 and iDRAC10 Servers](COMPATIBILITY.md#alternatives-for-newer-idrac9-and-idrac10-servers) for `racadm`/Redfish and third-party hardware options. |
 
 - **CPU-zone visibility only:** This controller reads iDRAC CPU-zone temperature sensors (`entity 3.x` or `CPU` sensor names). If a chassis holds NVMe drives, HBAs, NICs, or GPUs whose temperatures iDRAC cannot read, validate a conservative static floor (`fan_curve[0]`) against OS-level telemetry (`smartctl`, `nvme smart-log`, `nvidia-smi`). See [COMPATIBILITY.md](COMPATIBILITY.md) for the community-tested PowerEdge matrix and third-party hardware thermal notes.
 
@@ -211,7 +211,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.8.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.9.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -275,7 +275,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.8.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.9.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -312,8 +312,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.8.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.8`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.9.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.9`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -452,12 +452,13 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 |---|---|---|---|
 | `name` | string | *required* | Host label for logs and JSONL telemetry |
 | `enabled` | boolean | `true` | Set `false` to skip this host (disabled hosts may omit live credentials) |
+| `monitor_only` | boolean | `false` | Read-only IPMI telemetry mode (0 fan writes, including on shutdown) for newer iDRAC9 `>= 3.34` / iDRAC10 or observation-only hosts; `fan_curve` is optional when `true` |
 | `idrac_host` | string | *required* | iDRAC IP address or hostname |
 | `idrac_username` | string | *required* | iDRAC IPMI username |
 | `idrac_password_env` | string | *optional* | Env var name holding the iDRAC password (**recommended**, highest precedence) |
 | `idrac_password_file` | string | *optional* | Path to a file containing the iDRAC password (e.g. Docker secret) |
 | `idrac_password` | string | *optional* | Plaintext password fallback (backward-compatible; one of the three password keys is required when enabled) |
-| `fan_curve` | array | *required* | Non-empty list of `{ "temp_gte_c": int, "fan_pct": int (1..100) }` (auto-sorted ascending) |
+| `fan_curve` | array | *required*\* | Non-empty list of `{ "temp_gte_c": int, "fan_pct": int (1..100) }` (auto-sorted ascending); \*optional when `monitor_only: true` or `control_strategy: "pid"` |
 | `hysteresis_down_c` | integer | `2` | Degrees C below current band floor required before stepping down |
 | `min_step_hold_seconds` | integer | `180` | Minimum dwell seconds in the current band before stepping down |
 | `max_step_down_bands` | integer / null | `null` | Optional maximum bands to step down per dwell period (`>= 1`, e.g. `1` for gradual cooldown; `null` = unlimited). Step-up is always immediate |

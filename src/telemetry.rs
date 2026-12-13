@@ -136,6 +136,7 @@ pub struct LiveHostSnapshot {
     pub thermal_health_hints: Vec<ThermalHealthHint>,
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
+    pub monitor_only: bool,
     pub force_static_mode: bool,
     pub shutdown_fan_pct: Option<u8>,
     pub max_fan_rpm_guard: Option<u32>,
@@ -156,7 +157,11 @@ pub struct LiveHostSnapshot {
 impl LiveHostSnapshot {
     pub fn from_config(index: usize, server: &ServerConfig) -> Self {
         let floor = server.fan_curve.first().map_or(0, |b| b.temp_gte_c);
-        let fan_pct = server.fan_curve.first().map_or(20, |b| b.fan_pct);
+        let fan_pct = if server.monitor_only {
+            0
+        } else {
+            server.fan_curve.first().map_or(20, |b| b.fan_pct)
+        };
         Self {
             index,
             name: server.name.clone(),
@@ -192,6 +197,7 @@ impl LiveHostSnapshot {
             thermal_health_hints: Vec::new(),
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
+            monitor_only: server.monitor_only,
             force_static_mode: server.force_static_mode,
             shutdown_fan_pct: server.shutdown_fan_pct,
             max_fan_rpm_guard: server.max_fan_rpm_guard,
@@ -234,21 +240,30 @@ impl LiveHostSnapshot {
                 .cpu_temp_c
                 .is_some_and(|t| t >= self.emergency_threshold_c)
         {
+            let msg = if self.monitor_only {
+                format!(
+                    "CPU temperature reached alert threshold ({}C) in monitor-only mode",
+                    self.emergency_threshold_c
+                )
+            } else {
+                format!(
+                    "Thermal emergency active (threshold {}C)",
+                    self.emergency_threshold_c
+                )
+            };
             warnings.push(HostWarning {
                 level: "crit".to_string(),
                 code: "emergency-thermal".to_string(),
-                message: format!(
-                    "Thermal emergency active (threshold {}C)",
-                    self.emergency_threshold_c
-                ),
+                message: msg,
             });
         }
 
-        if self.reason.contains("rpm-guard-reassert")
-            || self
-                .max_fan_rpm_guard
-                .zip(self.max_fan_rpm)
-                .is_some_and(|(guard, rpm)| rpm > guard)
+        if !self.monitor_only
+            && (self.reason.contains("rpm-guard-reassert")
+                || self
+                    .max_fan_rpm_guard
+                    .zip(self.max_fan_rpm)
+                    .is_some_and(|(guard, rpm)| rpm > guard))
         {
             warnings.push(HostWarning {
                 level: "warn".to_string(),
@@ -534,12 +549,12 @@ impl TelemetryState {
                 cpu_temps_c: tick.cpu_temps_c,
                 inlet_temp_c: tick.inlet_temp_c,
                 exhaust_temp_c: tick.exhaust_temp_c,
-                fan_pct: if tick.mode == "skip" {
+                fan_pct: if tick.mode == "skip" || tick.mode == "monitor-only" {
                     None
                 } else {
                     Some(tick.fan_pct)
                 },
-                band_index: if tick.mode == "skip" {
+                band_index: if tick.mode == "skip" || tick.mode == "monitor-only" {
                     None
                 } else {
                     Some(tick.band_index)
@@ -560,6 +575,14 @@ impl TelemetryState {
             };
             let detail = if tick.mode == "skip" {
                 "No CPU sensors active (standby)".to_string()
+            } else if tick.mode == "monitor-only" {
+                format!(
+                    "CPU {}C · monitor-only (max {} RPM, 0 IPMI writes)",
+                    tick.cpu_temp_c
+                        .map_or_else(|| "?".to_string(), |t| t.to_string()),
+                    tick.max_fan_rpm
+                        .map_or_else(|| "?".to_string(), |r| r.to_string())
+                )
             } else {
                 format!(
                     "CPU {}C -> {}% (band {}, max {} RPM)",
@@ -644,6 +667,10 @@ impl TelemetryState {
             return;
         };
         let host = &mut self.servers[idx];
+        if server.monitor_only {
+            host.curve_advice = None;
+            return;
+        }
         let samples: Vec<ThermalSample> = host
             .history
             .iter()
@@ -670,6 +697,10 @@ impl TelemetryState {
                 host.max_step_down_bands = srv.max_step_down_bands;
                 host.emergency_threshold_c = srv.emergency_threshold_c;
                 host.emergency_release_delta_c = srv.emergency_release_delta_c;
+                host.monitor_only = srv.monitor_only;
+                if srv.monitor_only {
+                    host.curve_advice = None;
+                }
                 host.force_static_mode = srv.force_static_mode;
                 host.shutdown_fan_pct = srv.shutdown_fan_pct;
                 host.max_fan_rpm_guard = srv.max_fan_rpm_guard;
@@ -1036,12 +1067,31 @@ impl TelemetryState {
         }
 
         out.push_str(
+            "# HELP dmfc_server_monitor_only Whether this server is configured in read-only monitor_only mode (1=yes, 0=no).\n",
+        );
+        out.push_str("# TYPE dmfc_server_monitor_only gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_monitor_only{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(host.monitor_only)
+            ));
+        }
+
+        out.push_str(
             "# HELP dmfc_server_mode Active controller mode per host (1 for current mode).\n",
         );
         out.push_str("# TYPE dmfc_server_mode gauge\n");
         for host in &self.servers {
             let srv_label = prom_escape(&host.name);
-            for m in ["initializing", "static", "dell-dynamic", "skip", "error"] {
+            for m in [
+                "initializing",
+                "static",
+                "dell-dynamic",
+                "monitor-only",
+                "skip",
+                "error",
+            ] {
                 out.push_str(&format!(
                     "dmfc_server_mode{{server=\"{srv_label}\",mode=\"{m}\"}} {}\n",
                     i32::from(host.mode == m)
@@ -1135,7 +1185,12 @@ impl TelemetryState {
         let active_count = self
             .servers
             .iter()
-            .filter(|s| s.mode == "static" || s.mode == "dell-dynamic")
+            .filter(|s| s.mode == "static" || s.mode == "dell-dynamic" || s.mode == "monitor-only")
+            .count();
+        let monitor_only_count = self
+            .servers
+            .iter()
+            .filter(|s| s.mode == "monitor-only")
             .count();
         let standby_count = self.servers.iter().filter(|s| s.mode == "skip").count();
         let error_count = self.servers.iter().filter(|s| s.mode == "error").count();
@@ -1232,6 +1287,7 @@ impl TelemetryState {
             "fleet": {
                 "total_servers": self.servers.len(),
                 "active_servers": active_count,
+                "monitor_only_servers": monitor_only_count,
                 "standby_servers": standby_count,
                 "error_servers": error_count,
                 "emergency_servers": emergency_count,
@@ -1284,6 +1340,7 @@ fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
                 | "emergency-enter"
                 | "emergency-static-hold"
                 | "emergency-exit"
+                | "monitor-emergency"
         )
         || reason.contains("rpm-guard-reassert")
 }

@@ -14,7 +14,7 @@ This page tracks community-tested Dell PowerEdge servers, iDRAC firmware revisio
 | **12th-gen PowerEdge** (e.g. R420, R620, R720, R720xd, T620) | iDRAC7 | Supported | Enable **IPMI Over LAN** in iDRAC network settings. |
 | **13th-gen PowerEdge** (e.g. R430, R630, R730, R730xd, T430, T630) | iDRAC8 | Supported | Enable **IPMI Over LAN**. Common sweet spot for mixed OEM and third-party PCIe/NVMe hardware. |
 | **14th-gen PowerEdge** (e.g. R640, R740, R740xd, T640) | iDRAC9 `<= 3.30.30.30` | Supported | Works on older iDRAC9 firmware prior to Dell removing raw manual fan overrides. |
-| **14th-gen+ PowerEdge** | iDRAC9 `>= 3.34.34.34` / iDRAC10 | Not supported | Firmware rejects raw `0x30 0x30` manual fan control; use iDRAC thermal profiles / `racadm` instead. |
+| **14th-gen+ PowerEdge** | iDRAC9 `>= 3.34.34.34` / iDRAC10 | Not supported *(read-only telemetry via `monitor_only: true`)* | Firmware rejects raw `0x30 0x30` manual fan control; set `"monitor_only": true` for read-only Web UI / Prometheus / MQTT telemetry and see [Alternatives for Newer iDRAC9 and iDRAC10 Servers](#alternatives-for-newer-idrac9-and-idrac10-servers) below. |
 
 ---
 
@@ -52,13 +52,76 @@ Because `dell-multi-fan-controller` reads **CPU-zone temperature sensors** from 
 
 ---
 
+## Alternatives for Newer iDRAC9 and iDRAC10 Servers
+
+Newer iDRAC9 firmware (`>= 3.34.34.34`) and iDRAC10 reject raw IPMI `0x30 0x30` manual fan commands, so `dell-multi-fan-controller` cannot directly override fan speeds on those platforms.
+
+### Read-Only Fleet Monitoring in `dell-multi-fan-controller` (`monitor_only: true`)
+
+If you run a mixed fleet (e.g. 12G/13G hosts with active fan curves alongside 14G/15G+ hosts on newer iDRAC9/iDRAC10), add `"monitor_only": true` to those newer servers in `servers.json` (no `fan_curve` required):
+
+```json
+{
+  "name": "compute-14g-idrac9",
+  "enabled": true,
+  "monitor_only": true,
+  "idrac_host": "192.0.2.12",
+  "idrac_username": "root",
+  "idrac_password_env": "IDRAC_PW_14G_01",
+  "emergency_threshold_c": 76
+}
+```
+
+This makes **0 IPMI fan writes** (including on shutdown) while still giving you live Web UI per-socket CPU/inlet/exhaust telemetry, animated chassis fan RPMs, full-width temperature/RPM history charts, Prometheus `/metrics`, Home Assistant MQTT Auto-Discovery, thermal health hints, and thermal-threshold alert webhooks.
+
+### Software & iDRAC-Native Options (Start Here)
+
+The approaches below are **independent workarounds outside the scope of this project** (not affiliated with or supported by `dell-multi-fan-controller`), ordered from least invasive to hardware-level modifications.
+
+- **One-time iDRAC thermal profile & per-slot PCIe airflow tuning (`racadm` / Redfish):** These tweak Dell's built-in thermal algorithm rather than overriding it — they cannot drop fans to 5–15% like older IPMI control, and `FanSpeedOffset` is strictly additive (anything other than `Off` makes fans *louder*):
+  ```bash
+  # SSH to iDRAC (one-time configuration — do not run in a polling loop)
+  racadm set System.ThermalSettings.FanSpeedOffset 255          # Off
+  racadm set System.ThermalSettings.ThermalProfile "Minimum Power"  # or "Sound Cap" where supported
+  racadm set System.ThermalSettings.AirExhaustTemp 70
+
+  # Per-slot PCIe third-party cooling response (replaces legacy global ThirdPartyPCIFanResponse):
+  racadm get system.pcieslotlfm
+  racadm set System.PCIeSlotLFM.<slot>.LFMMode Disabled         # or Custom + CustomLFM floor
+  ```
+  - **License caveat:** Granular per-slot `PCIeSlotLFM` overrides (and some advanced cooling controls on newer iDRAC9 builds) commonly require an **iDRAC9 Datacenter license** — lower tiers may return an error or ignore the setting.
+  - **Redfish equivalent:** The same thermal attributes are also configurable via a one-time Redfish `PATCH` to `https://<idrac-host>/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellAttributes/System.Embedded.1` (`ThermalSettings.1.ThermalProfile`, `ThermalSettings.1.FanSpeedOffset`, `ThermalSettings.1.ThirdPartyPCIFanResponse`).
+  - **Keep inlet air cool:** On locked iDRAC9/10 curves, ambient inlet temperature strongly shifts the automatic fan floor — lowering room or rack intake temperature often produces the largest acoustic reduction.
+- **14th-gen iDRAC9 firmware downgrade (`<= 3.30.30.30`):** Some 14th-gen homelab operators remain on or downgrade to iDRAC9 `<= 3.30.30.30` to retain `0x30 0x30` IPMI support.
+  - **Anti-rollback block (`7.00.x`+):** Starting around June 2024 (`7.00.x` series and later), Dell introduced a bootloader anti-rollback lock on iDRAC9 that permanently prevents downgrading back to `3.30.30.30`.
+  - **Security note:** Older iDRAC firmware lacks security fixes — only consider running `<= 3.30.30.30` on a strictly isolated management VLAN with no untrusted access.
+
+### Third-Party / DIY Hardware Approaches
+
+Where software control is unavailable, homelab operators sometimes move PWM fan control outside the BMC:
+
+| Approach | What It Is | Notes & Caveats | Best For |
+|---|---|---|---|
+| **Arduino PWM fan proxy** (e.g., [haydonryan/dell-fan-proxy](https://github.com/haydonryan/dell-fan-proxy)) | Microcontroller wired inline between motherboard fan headers and fans; overrides PWM while passing/spoofing tach feedback so iDRAC does not flag missing fans | Tested on **R7515** (R540/R7415 similar); **only fits chassis with discrete cabled fan headers** — does *not* fit hot-swap backplane fan cages (e.g., R640/R740/R740xd/R750) | Least invasive hardware override on compatible cabled-fan 14th/15th-gen PowerEdge models |
+| **Raspberry Pi Pico / Fanpico** (e.g., [tjko/fanpico](https://github.com/tjko/fanpico)) | Open-source standalone PWM fan controller supporting multiple fans, temp probes, and motherboard PWM/tach mapping | OS-independent; Pico W variants also support MQTT/web monitoring | Clean standalone multi-fan control |
+| **ESP32 / ESPHome PWM controller** | Small microcontroller driving 4-pin PWM fans with temperature sensors and Home Assistant integration | Flexible custom curves; requires custom harness/re-pinning for proprietary server fan connectors | Rack exhaust fans or custom internal fan replacements |
+| **External rack cooling fans** | Quiet 120 mm / 140 mm PWM rack intake/exhaust fans driven by an ESP32 or Fanpico | Leaves server internals and warranty untouched; lowers ambient inlet temp so iDRAC's own curve stays quieter | Reducing noise without modifying internal server fans |
+
+> [!WARNING]
+> **Hardware modification safety:**
+> - **Proprietary pinouts & high current:** Server fans often use proprietary connectors and draw substantial 12 V current — verify pinouts and power delivery carefully rather than powering server fans through logic rails.
+> - **Fail-safe cooling:** Any DIY controller should monitor temperatures independently and fail **high (100% fan speed)** if the controller loses power, crashes, or temperatures spike. Overheating a server is far worse than fan noise.
+> - **Warranty & support:** Splicing fan cables or bypassing BMC thermal control can void warranties and is entirely at your own risk.
+
+---
+
 ## How to Add Your Server
 
 Run the built-in **read-only, scrubbed** probe (never changes fan speeds or iDRAC settings, and strips Service Tags, serials, asset tags, IPs, MACs, and credentials):
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.2.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.9.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 

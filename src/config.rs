@@ -117,6 +117,7 @@ pub struct WebhookConfig {
 pub struct ServerConfig {
     pub name: String,
     pub enabled: bool,
+    pub monitor_only: bool,
     pub idrac_host: String,
     pub idrac_username: String,
     pub idrac_password: SecretString,
@@ -382,6 +383,8 @@ struct RawServer {
     name: String,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default)]
+    monitor_only: bool,
     idrac_host: String,
     idrac_username: String,
     #[serde(default)]
@@ -1065,7 +1068,7 @@ where
             None => None,
         };
 
-        if control_strategy == ControlStrategy::Pid && pid.is_none() {
+        if control_strategy == ControlStrategy::Pid && !item.monitor_only && pid.is_none() {
             return Err(format!(
                 "{name}: 'pid' configuration block is required when control_strategy is 'pid'"
             ));
@@ -1082,7 +1085,7 @@ where
             });
         }
         // In PID mode, fan_curve is optional — synthesize a safe 2-band fallback for UI/emergency/shutdown floor.
-        if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid {
+        if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid && !item.monitor_only {
             if let Some(ref p) = pid {
                 raw_bands.push(FanBand {
                     temp_gte_c: 0,
@@ -1094,7 +1097,12 @@ where
                 });
             }
         }
-        let fan_curve = sort_and_validate_bands(raw_bands, &name)?;
+        // In monitor_only mode, fan_curve is optional (0 IPMI writes will ever be sent).
+        let fan_curve = if item.monitor_only && raw_bands.is_empty() {
+            Vec::new()
+        } else {
+            sort_and_validate_bands(raw_bands, &name)?
+        };
 
         if item.predictive_lead_seconds < 0 || item.predictive_lead_seconds > 180 {
             return Err(format!(
@@ -1157,6 +1165,7 @@ where
         servers.push(ServerConfig {
             name,
             enabled: item.enabled,
+            monitor_only: item.monitor_only,
             idrac_host: item.idrac_host,
             idrac_username: item.idrac_username,
             idrac_password,

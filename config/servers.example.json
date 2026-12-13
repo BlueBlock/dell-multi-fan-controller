@@ -124,6 +124,15 @@
         { "temp_gte_c": 58, "fan_pct": 14 },
         { "temp_gte_c": 62, "fan_pct": 17 }
       ]
+    },
+    {
+      "name": "compute-14g-idrac9",
+      "enabled": false,
+      "monitor_only": true,
+      "idrac_host": "192.0.2.12",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_14G_01",
+      "emergency_threshold_c": 76
     }
   ]
 }

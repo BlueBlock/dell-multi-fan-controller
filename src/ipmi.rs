@@ -314,6 +314,30 @@ pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {
     fans
 }
 
+/// Detect IPMI completion codes / messages returned by newer iDRAC9 (`>= 3.34.34.34`) and iDRAC10
+/// firmware when raw manual fan control (`0x30 0x30`) is blocked.
+pub fn is_raw_fan_control_rejected(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("rsp=0xc1")
+        || lower.contains("rsp=0xd4")
+        || lower.contains("rsp=0xc9")
+        || lower.contains("invalid command")
+        || lower.contains("insufficient privilege")
+        || lower.contains("command disabled")
+        || lower.contains("command not supported")
+        || lower.contains("parameter out of range")
+}
+
+fn annotate_manual_fan_write_error(err: String) -> String {
+    if is_raw_fan_control_rejected(&err) {
+        format!(
+            "manual fan control (0x30 0x30) rejected by iDRAC firmware ({err}) - iDRAC9 >= 3.34.34.34 and iDRAC10 block raw manual fan writes; set \"monitor_only\": true for read-only telemetry or see COMPATIBILITY.md"
+        )
+    } else {
+        err
+    }
+}
+
 pub fn apply_dell_dynamic<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -326,6 +350,7 @@ pub fn apply_dell_dynamic<R: IpmiRunner>(
             timeout_seconds,
         )
         .map(|_| ())
+        .map_err(annotate_manual_fan_write_error)
 }
 
 pub fn apply_user_static<R: IpmiRunner>(
@@ -357,15 +382,19 @@ pub fn apply_user_static<R: IpmiRunner>(
         }
     }
 
-    runner.run(
-        server,
-        &["raw", "0x30", "0x30", "0x01", "0x00"],
-        timeout_seconds,
-    )?;
-    runner.run(
-        server,
-        &["raw", "0x30", "0x30", "0x02", "0xff", &fan_hex],
-        timeout_seconds,
-    )?;
+    runner
+        .run(
+            server,
+            &["raw", "0x30", "0x30", "0x01", "0x00"],
+            timeout_seconds,
+        )
+        .map_err(annotate_manual_fan_write_error)?;
+    runner
+        .run(
+            server,
+            &["raw", "0x30", "0x30", "0x02", "0xff", &fan_hex],
+            timeout_seconds,
+        )
+        .map_err(annotate_manual_fan_write_error)?;
     Ok(())
 }
