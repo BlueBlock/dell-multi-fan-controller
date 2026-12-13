@@ -1,0 +1,23 @@
+name: Feature Request
+description: Propose a new feature, safety guard, or configuration option.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe your hardware setup and what got in your way (keep IPs/hostnames sanitized).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should the feature behave, and how should it interact with existing `servers.json` configs?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional workarounds or other approaches you considered.

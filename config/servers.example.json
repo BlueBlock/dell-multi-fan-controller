@@ -1,0 +1,85 @@
+{
+  "loop_interval_seconds": 30,
+  "command_timeout_seconds": 20,
+  "max_runtime_minutes": 180,
+  "debug_log_path": "/logs/dell-multi-fan-controller.jsonl",
+  "servers": [
+    {
+      "name": "compute-1u-01",
+      "enabled": true,
+      "idrac_host": "192.0.2.10",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_COMPUTE_01",
+      "hysteresis_down_c": 2,
+      "min_step_hold_seconds": 180,
+      "reassert_static_every_loops": 10,
+      "emergency_threshold_c": 74,
+      "emergency_release_delta_c": 4,
+      "pre_static_raw_commands": [],
+      "pre_static_raw_required": false,
+      "force_static_mode": true,
+      "shutdown_fan_pct": 25,
+      "max_fan_rpm_guard": 9000,
+      "fan_curve": [
+        { "temp_gte_c": 0,  "fan_pct": 10 },
+        { "temp_gte_c": 56, "fan_pct": 12 },
+        { "temp_gte_c": 60, "fan_pct": 14 },
+        { "temp_gte_c": 64, "fan_pct": 20 },
+        { "temp_gte_c": 68, "fan_pct": 22 },
+        { "temp_gte_c": 71, "fan_pct": 24 },
+        { "temp_gte_c": 73, "fan_pct": 28 },
+        { "temp_gte_c": 74, "fan_pct": 35 }
+      ]
+    },
+    {
+      "name": "storage-2u-nvme",
+      "enabled": false,
+      "idrac_host": "192.0.2.11",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_STORAGE_01",
+      "hysteresis_down_c": 2,
+      "min_step_hold_seconds": 180,
+      "reassert_static_every_loops": 1,
+      "emergency_threshold_c": 72,
+      "emergency_release_delta_c": 4,
+      "pre_static_raw_commands": [],
+      "pre_static_raw_required": false,
+      "force_static_mode": true,
+      "shutdown_fan_pct": 30,
+      "max_fan_rpm_guard": 13000,
+      "fan_curve": [
+        { "temp_gte_c": 0,  "fan_pct": 25 },
+        { "temp_gte_c": 50, "fan_pct": 30 },
+        { "temp_gte_c": 56, "fan_pct": 36 },
+        { "temp_gte_c": 62, "fan_pct": 46 },
+        { "temp_gte_c": 68, "fan_pct": 60 }
+      ]
+    },
+    {
+      "name": "remote-site-01",
+      "enabled": false,
+      "idrac_host": "198.51.100.20",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_REMOTE_01",
+      "hysteresis_down_c": 2,
+      "min_step_hold_seconds": 180,
+      "reassert_static_every_loops": 10,
+      "command_timeout_seconds": 45,
+      "emergency_threshold_c": 72,
+      "emergency_release_delta_c": 4,
+      "pre_static_raw_commands": [
+        ["0x30", "0xce", "0x00", "0x16", "0x05", "0x00", "0x00", "0x00"]
+      ],
+      "pre_static_raw_required": false,
+      "force_static_mode": false,
+      "max_fan_rpm_guard": 9000,
+      "fan_curve": [
+        { "temp_gte_c": 0,  "fan_pct": 10 },
+        { "temp_gte_c": 50, "fan_pct": 11 },
+        { "temp_gte_c": 54, "fan_pct": 12 },
+        { "temp_gte_c": 58, "fan_pct": 14 },
+        { "temp_gte_c": 62, "fan_pct": 17 }
+      ]
+    }
+  ]
+}

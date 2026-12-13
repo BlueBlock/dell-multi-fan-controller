@@ -1,0 +1,622 @@
+use dell_multi_fan_controller::config::{
+    load_config_with_env, parse_raw_sequences, FanBand, SecretString, ServerConfig,
+};
+use dell_multi_fan_controller::controller::{
+    apply_shutdown_safety, control_server, initial_state, maybe_change_band, ControlMode,
+    DebugLogger, ServerState,
+};
+use dell_multi_fan_controller::ipmi::{
+    build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
+};
+use serde_json::json;
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use tempfile::TempDir;
+
+const SAMPLE_TEMP_SDR: &str = "\
+Inlet Temp       | 04h | ok  |  7.1 | 23 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 31 degrees C
+Temp             | 0Eh | ok  |  3.1 | 54 degrees C
+Temp             | 0Fh | ok  |  3.2 | 58 degrees C
+";
+
+const POWERED_OFF_TEMP_SDR: &str = "\
+Inlet Temp       | 04h | ok  |  7.1 | 22 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 24 degrees C
+Temp             | 0Eh | ns  |  3.1 | No Reading
+Temp             | 0Fh | ns  |  3.2 | No Reading
+";
+
+const SAMPLE_FAN_SDR: &str = "\
+Fan1             | 30h | ok  |  7.1 | 3600 RPM
+Fan2             | 31h | ok  |  7.1 | 3720 RPM
+Fan3             | 32h | ok  |  7.1 | 3480 RPM
+";
+
+struct MockIpmi {
+    responses: Mutex<VecDeque<Result<String, String>>>,
+    calls: Mutex<Vec<(String, Vec<String>, u64)>>,
+}
+
+impl MockIpmi {
+    fn from_outputs(outputs: &[&str]) -> Self {
+        Self {
+            responses: Mutex::new(outputs.iter().map(|s| Ok((*s).to_string())).collect()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn from_results(results: Vec<Result<&str, &str>>) -> Self {
+        Self {
+            responses: Mutex::new(
+                results
+                    .into_iter()
+                    .map(|r| r.map(str::to_string).map_err(str::to_string))
+                    .collect(),
+            ),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn recorded_args(&self) -> Vec<Vec<String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, args, _)| args.clone())
+            .collect()
+    }
+}
+
+impl IpmiRunner for MockIpmi {
+    fn run(
+        &self,
+        server: &ServerConfig,
+        args: &[&str],
+        timeout_seconds: u64,
+    ) -> Result<String, String> {
+        self.calls.lock().unwrap().push((
+            server.name.clone(),
+            args.iter().map(|s| (*s).to_string()).collect(),
+            timeout_seconds,
+        ));
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Ok(String::new()))
+    }
+}
+
+fn make_server() -> ServerConfig {
+    ServerConfig {
+        name: "test-server".to_string(),
+        enabled: true,
+        idrac_host: "192.0.2.10".to_string(),
+        idrac_username: "root".to_string(),
+        idrac_password: SecretString::new("secret-password"),
+        hysteresis_down_c: 2,
+        min_step_hold_seconds: 180,
+        emergency_threshold_c: 72,
+        emergency_release_delta_c: 4,
+        reassert_static_every_loops: 3,
+        pre_static_raw_commands: Vec::new(),
+        pre_static_raw_required: false,
+        force_static_mode: true,
+        shutdown_fan_pct: Some(25),
+        max_fan_rpm_guard: Some(9000),
+        command_timeout_seconds: None,
+        fan_curve: vec![
+            FanBand {
+                temp_gte_c: 0,
+                fan_pct: 10,
+            },
+            FanBand {
+                temp_gte_c: 55,
+                fan_pct: 15,
+            },
+            FanBand {
+                temp_gte_c: 65,
+                fan_pct: 25,
+            },
+        ],
+    }
+}
+
+#[test]
+fn test_parse_temperatures_cpu_entity() {
+    let (cpu_temps, all_temps) = parse_temperatures(SAMPLE_TEMP_SDR);
+    assert_eq!(cpu_temps, vec![54, 58]);
+    assert_eq!(all_temps.len(), 4);
+}
+
+#[test]
+fn test_parse_temperatures_powered_off_returns_empty_cpu() {
+    let (cpu_temps, all_temps) = parse_temperatures(POWERED_OFF_TEMP_SDR);
+    assert!(cpu_temps.is_empty());
+    assert_eq!(all_temps.len(), 2);
+}
+
+#[test]
+fn test_parse_temperatures_fallback_and_negative() {
+    let sdr = "\
+Inlet Temp | 04h | ok | 7.1 | -2 degrees C
+Board Temp | 0Ah | ok | 7.1 | 41 degrees C
+Exhaust    | 01h | ok | 7.1 | 28 degrees C
+";
+    let (cpu_temps, all_temps) = parse_temperatures(sdr);
+    assert_eq!(cpu_temps, vec![41]);
+    assert_eq!(all_temps.len(), 3);
+    assert_eq!(all_temps[0], ("Inlet Temp".to_string(), -2));
+}
+
+#[test]
+fn test_parse_fan_rpms() {
+    let fans = parse_fan_rpms(SAMPLE_FAN_SDR);
+    assert_eq!(
+        fans,
+        vec![
+            ("Fan1".to_string(), 3600),
+            ("Fan2".to_string(), 3720),
+            ("Fan3".to_string(), 3480),
+        ]
+    );
+}
+
+#[test]
+fn test_parse_raw_sequences_valid_and_invalid() {
+    let valid = vec![vec![
+        "0x30".to_string(),
+        "0xCE".to_string(),
+        "0x00".to_string(),
+    ]];
+    let parsed = parse_raw_sequences(Some(&valid), "srv").unwrap();
+    assert_eq!(parsed, vec![vec!["0x30", "0xce", "0x00"]]);
+
+    let invalid = vec![vec!["0x30".to_string(), "nothex".to_string()]];
+    assert!(parse_raw_sequences(Some(&invalid), "srv").is_err());
+}
+
+#[test]
+fn test_startup_init_returns_matching_band() {
+    let srv = make_server();
+    let state = initial_state(&srv);
+    let (idx, reason) = maybe_change_band(&srv, &state, 40, 1000.0);
+    assert_eq!(idx, 0);
+    assert_eq!(reason, "startup-init");
+}
+
+#[test]
+fn test_step_up_is_immediate() {
+    let srv = make_server();
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 0,
+        fan_pct: 10,
+        last_change_epoch: 1000.0,
+        loops_since_reassert: 0,
+        initialized: true,
+    };
+    let (idx, reason) = maybe_change_band(&srv, &state, 66, 1005.0);
+    assert_eq!(idx, 2);
+    assert_eq!(reason, "band up");
+}
+
+#[test]
+fn test_step_down_requires_hysteresis_and_dwell() {
+    let mut srv = make_server();
+    srv.hysteresis_down_c = 2;
+    srv.min_step_hold_seconds = 180;
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 2,
+        fan_pct: 25,
+        last_change_epoch: 1000.0,
+        loops_since_reassert: 0,
+        initialized: true,
+    };
+
+    // Within hysteresis window (65 - 2 = 63; 64 is too warm)
+    assert_eq!(
+        maybe_change_band(&srv, &state, 64, 1500.0),
+        (2, "hold down")
+    );
+
+    // Cool enough (63C), but dwell timer not elapsed (only 60s)
+    assert_eq!(
+        maybe_change_band(&srv, &state, 63, 1060.0),
+        (2, "hold down")
+    );
+
+    // Both hysteresis (<=63C) and dwell (>=180s) satisfied
+    assert_eq!(
+        maybe_change_band(&srv, &state, 63, 1180.0),
+        (1, "band down")
+    );
+}
+
+#[test]
+fn test_load_config_env_and_file_passwords() {
+    let tmp = TempDir::new().unwrap();
+    let pw_file = tmp.path().join("pw.txt");
+    fs::write(&pw_file, "file-secret\n").unwrap();
+
+    let cfg_path = tmp.path().join("servers.json");
+    let cfg_data = json!({
+        "loop_interval_seconds": 30,
+        "command_timeout_seconds": 20,
+        "max_runtime_minutes": 0,
+        "servers": [
+            {
+                "name": "env-host",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password_env": "TEST_IDRAC_PW",
+                "force_static_mode": true,
+                "shutdown_fan_pct": 25,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            },
+            {
+                "name": "file-host",
+                "idrac_host": "192.0.2.11",
+                "idrac_username": "root",
+                "idrac_password_file": pw_file.to_str().unwrap(),
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 15}]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_data).unwrap()).unwrap();
+
+    let mut env_map = HashMap::new();
+    env_map.insert("TEST_IDRAC_PW".to_string(), "env-secret".to_string());
+    let (ctrl, servers) = load_config_with_env(&cfg_path, |k| env_map.get(k).cloned()).unwrap();
+
+    assert_eq!(ctrl.loop_interval_seconds, 30);
+    assert_eq!(servers[0].idrac_password.expose(), "env-secret");
+    assert!(servers[0].force_static_mode);
+    assert_eq!(servers[0].shutdown_fan_pct, Some(25));
+    assert_eq!(servers[1].idrac_password.expose(), "file-secret");
+    assert!(!servers[1].force_static_mode);
+}
+
+#[test]
+fn test_load_config_backward_compat_inline_password_and_force_static() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let cfg_data = json!({
+        "loop_interval_seconds": 30,
+        "command_timeout_seconds": 20,
+        "max_runtime_minutes": 0,
+        "_notes": "extra fields are ignored cleanly",
+        "servers": [
+            {
+                "name": "legacy-host",
+                "enabled": true,
+                "idrac_host": "192.0.2.20",
+                "idrac_username": "root",
+                "idrac_password": "inline-secret-password",
+                "force_static_mode": true,
+                "fan_curve": [
+                    {"temp_gte_c": 60, "fan_pct": 20},
+                    {"temp_gte_c": 0, "fan_pct": 10}
+                ]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_data).unwrap()).unwrap();
+
+    let (_ctrl, servers) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].idrac_password.expose(), "inline-secret-password");
+    assert!(servers[0].force_static_mode);
+    assert_eq!(servers[0].shutdown_fan_pct, None);
+    // Bands are automatically sorted ascending by temp_gte_c
+    assert_eq!(servers[0].fan_curve[0].temp_gte_c, 0);
+    assert_eq!(servers[0].fan_curve[1].temp_gte_c, 60);
+    // SecretString redacts passwords in Debug output
+    let dbg = format!("{:?}", servers[0]);
+    assert!(!dbg.contains("inline-secret-password"));
+    assert!(dbg.contains("[REDACTED]"));
+}
+
+#[test]
+fn test_invalid_shutdown_fan_pct_raises() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let cfg_data = json!({
+        "servers": [
+            {
+                "name": "bad-host",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "shutdown_fan_pct": 150,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_data).unwrap()).unwrap();
+
+    let err = load_config_with_env(&cfg_path, |_| None).unwrap_err();
+    assert!(err.contains("shutdown_fan_pct"));
+}
+
+#[test]
+fn test_example_config_is_valid() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("servers.example.json");
+    let (ctrl, servers) = load_config_with_env(&example_path, |k| {
+        if k == "IDRAC_PW_COMPUTE_01" {
+            Some("example-secret".to_string())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+
+    assert_eq!(ctrl.loop_interval_seconds, 30);
+    assert_eq!(servers.len(), 3);
+    assert!(servers[0].enabled);
+    assert!(!servers[1].enabled);
+    assert!(!servers[2].enabled);
+}
+
+#[test]
+fn test_ipmitool_args_use_env_not_argv_password() {
+    let mut srv = make_server();
+    srv.idrac_password = SecretString::new("super-secret-value");
+
+    let cmd = build_ipmitool_args(&srv, &["sdr", "type", "temperature"]);
+    assert!(cmd.iter().any(|a| a == "-E"));
+    assert!(!cmd.iter().any(|a| a == "-P"));
+    assert!(!cmd.iter().any(|a| a.contains("super-secret-value")));
+}
+
+#[test]
+fn test_startup_writes_static_immediately_even_in_band_zero() {
+    let srv = make_server();
+    let state = initial_state(&srv);
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+
+    let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+
+    assert!(new_state.initialized);
+    assert_eq!(new_state.band_index, 0);
+    assert_eq!(new_state.fan_pct, 10);
+
+    let calls = mock.recorded_args();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[2], vec!["raw", "0x30", "0x30", "0x01", "0x00"]);
+    assert_eq!(
+        calls[3],
+        vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x0a"]
+    );
+}
+
+#[test]
+fn test_powered_off_host_skips_writes() {
+    let srv = make_server();
+    let state = initial_state(&srv);
+    let mock = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, ""]);
+    let mut logger = DebugLogger::new(None);
+
+    let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+
+    assert_eq!(new_state, state);
+    assert_eq!(mock.recorded_args().len(), 2);
+}
+
+#[test]
+fn test_emergency_force_static_uses_top_band() {
+    let mut srv = make_server();
+    srv.force_static_mode = true;
+    srv.emergency_threshold_c = 72;
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 0,
+        fan_pct: 10,
+        last_change_epoch: 100.0,
+        loops_since_reassert: 0,
+        initialized: true,
+    };
+    let hot_sdr = "Temp | 0Eh | ok | 3.1 | 75 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[hot_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+
+    let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 200.0).unwrap();
+
+    assert_eq!(new_state.mode, ControlMode::Static);
+    assert_eq!(new_state.fan_pct, 25);
+    assert_eq!(
+        mock.recorded_args()[3],
+        vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x19"]
+    );
+}
+
+#[test]
+fn test_emergency_dynamic_mode_and_recovery() {
+    let mut srv = make_server();
+    srv.force_static_mode = false;
+    srv.emergency_threshold_c = 72;
+    srv.emergency_release_delta_c = 4;
+
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 1,
+        fan_pct: 15,
+        last_change_epoch: 100.0,
+        loops_since_reassert: 0,
+        initialized: true,
+    };
+    let hot_sdr = "Temp | 0Eh | ok | 3.1 | 73 degrees C\n";
+    let warm_sdr = "Temp | 0Eh | ok | 3.1 | 70 degrees C\n";
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 68 degrees C\n";
+    let mut logger = DebugLogger::new(None);
+
+    let mock_enter = MockIpmi::from_outputs(&[hot_sdr, SAMPLE_FAN_SDR, ""]);
+    let state = control_server(&mock_enter, &srv, &state, 20, &mut logger, 200.0).unwrap();
+    assert_eq!(state.mode, ControlMode::DellDynamic);
+    assert_eq!(
+        mock_enter.recorded_args()[2],
+        vec!["raw", "0x30", "0x30", "0x01", "0x01"]
+    );
+
+    // Still above release temp (68C) -> stays dell-dynamic
+    let mock_wait = MockIpmi::from_outputs(&[warm_sdr, SAMPLE_FAN_SDR]);
+    let state = control_server(&mock_wait, &srv, &state, 20, &mut logger, 230.0).unwrap();
+    assert_eq!(state.mode, ControlMode::DellDynamic);
+
+    // At release temp (68C) -> exits back to static
+    let mock_exit = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let state = control_server(&mock_exit, &srv, &state, 20, &mut logger, 260.0).unwrap();
+    assert_eq!(state.mode, ControlMode::Static);
+    assert_eq!(state.fan_pct, 25);
+}
+
+#[test]
+fn test_rpm_guard_triggers_immediate_reassert() {
+    let mut srv = make_server();
+    srv.max_fan_rpm_guard = Some(8000);
+    srv.reassert_static_every_loops = 10;
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 0,
+        fan_pct: 10,
+        last_change_epoch: 100.0,
+        loops_since_reassert: 0,
+        initialized: true,
+    };
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let runaway_fan_sdr = "Fan1 | 30h | ok | 7.1 | 11500 RPM\n";
+    let mock = MockIpmi::from_outputs(&[cool_sdr, runaway_fan_sdr, "", ""]);
+    let mut logger = DebugLogger::new(None);
+
+    let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 200.0).unwrap();
+
+    assert_eq!(new_state.loops_since_reassert, 0);
+    assert_eq!(mock.recorded_args().len(), 4);
+}
+
+#[test]
+fn test_periodic_reassert_triggers_after_configured_loops() {
+    let mut srv = make_server();
+    srv.reassert_static_every_loops = 2;
+    let state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 0,
+        fan_pct: 10,
+        last_change_epoch: 100.0,
+        loops_since_reassert: 1,
+        initialized: true,
+    };
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+
+    let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 200.0).unwrap();
+    assert_eq!(new_state.loops_since_reassert, 0);
+    assert_eq!(mock.recorded_args().len(), 4);
+}
+
+#[test]
+fn test_pre_static_raw_commands_optional_vs_required() {
+    let mut srv = make_server();
+    srv.pre_static_raw_commands = vec![vec!["0x30".into(), "0xce".into(), "0x00".into()]];
+    srv.pre_static_raw_required = false;
+
+    let state = initial_state(&srv);
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let mut logger = DebugLogger::new(None);
+
+    // Optional pre-static failure logs and still applies manual static writes
+    let mock_opt = MockIpmi::from_results(vec![
+        Ok(cool_sdr),
+        Ok(SAMPLE_FAN_SDR),
+        Err("unsupported OEM command"),
+        Ok(""),
+        Ok(""),
+    ]);
+    let next = control_server(&mock_opt, &srv, &state, 20, &mut logger, 100.0).unwrap();
+    assert!(next.initialized);
+    assert_eq!(mock_opt.recorded_args().len(), 5);
+
+    // Required pre-static failure aborts the cycle before manual static writes
+    srv.pre_static_raw_required = true;
+    let mock_req = MockIpmi::from_results(vec![
+        Ok(cool_sdr),
+        Ok(SAMPLE_FAN_SDR),
+        Err("unsupported OEM command"),
+    ]);
+    let err = control_server(&mock_req, &srv, &state, 20, &mut logger, 100.0).unwrap_err();
+    assert!(err.contains("pre-static-raw-failed"));
+    assert_eq!(mock_req.recorded_args().len(), 3);
+}
+
+#[test]
+fn test_shutdown_safety_profiles() {
+    let mut srv_static_custom = make_server();
+    srv_static_custom.name = "s1".to_string();
+    srv_static_custom.force_static_mode = true;
+    srv_static_custom.shutdown_fan_pct = Some(30);
+
+    let mut srv_static_floor = make_server();
+    srv_static_floor.name = "s2".to_string();
+    srv_static_floor.force_static_mode = true;
+    srv_static_floor.shutdown_fan_pct = None;
+
+    let mut srv_dynamic = make_server();
+    srv_dynamic.name = "s3".to_string();
+    srv_dynamic.force_static_mode = false;
+
+    let mock = MockIpmi::from_outputs(&["", "", "", "", ""]);
+    apply_shutdown_safety(
+        &mock,
+        &[srv_static_custom, srv_static_floor, srv_dynamic],
+        20,
+    );
+
+    assert_eq!(
+        mock.recorded_args(),
+        vec![
+            vec!["raw", "0x30", "0x30", "0x01", "0x00"],
+            vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x1e"], // 30%
+            vec!["raw", "0x30", "0x30", "0x01", "0x00"],
+            vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x0a"], // 10% floor
+            vec!["raw", "0x30", "0x30", "0x01", "0x01"],         // Dell dynamic
+        ]
+    );
+}
+
+#[test]
+fn test_debug_logger_writes_jsonl_and_handles_errors_gracefully() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("nested").join("events.jsonl");
+
+    let srv = make_server();
+    let state = initial_state(&srv);
+    let cool_sdr = "Temp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(Some(log_file.to_string_lossy().to_string()));
+
+    control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+
+    let content = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parsed["server"], "test-server");
+    assert_eq!(parsed["mode"], "static");
+    assert_eq!(parsed["reason"], "startup-init");
+    assert_eq!(parsed["fan_pct"], 10);
+
+    // Pointing debug log path at an existing directory must fail gracefully without crashing
+    let mut bad_logger = DebugLogger::new(Some(tmp.path().to_string_lossy().to_string()));
+    let mock2 = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let res = control_server(&mock2, &srv, &state, 20, &mut bad_logger, 1000.0);
+    assert!(res.is_ok());
+}

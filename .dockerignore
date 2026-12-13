@@ -1,0 +1,8 @@
+target/
+.git/
+.github/
+config/servers.json
+.env
+*.env
+logs/
+*.jsonl

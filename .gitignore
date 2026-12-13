@@ -1,0 +1,17 @@
+# Live configuration with credentials
+config/servers.json
+.env
+*.env
+
+# Runtime logs
+logs/
+*.jsonl
+
+# Rust build artifacts
+/target/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

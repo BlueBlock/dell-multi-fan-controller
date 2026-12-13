@@ -1,0 +1,20 @@
+services:
+  dell-multi-fan-controller:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: dell-multi-fan-controller:latest
+    container_name: dell-multi-fan-controller
+    restart: unless-stopped
+    # Uncomment host networking if your Docker bridge cannot route UDP 623 to your iDRAC subnet.
+    # network_mode: host
+    environment:
+      CONFIG_PATH: /app/config/servers.json
+      # Recommended: pass iDRAC credentials via environment variables (referenced by idrac_password_env)
+      # IDRAC_PW_COMPUTE_01: "replace-with-secret"
+      # IDRAC_PW_STORAGE_01: "replace-with-secret"
+      # IDRAC_PW_REMOTE_01: "replace-with-secret"
+    volumes:
+      # Mount the config directory (not a single file) so editor atomic renames do not break the bind.
+      - ../config:/app/config:ro
+      - ../logs:/logs

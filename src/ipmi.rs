@@ -1,0 +1,309 @@
+use crate::config::ServerConfig;
+use crate::controller::log_line;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub trait IpmiRunner {
+    fn run(
+        &self,
+        server: &ServerConfig,
+        args: &[&str],
+        timeout_seconds: u64,
+    ) -> Result<String, String>;
+}
+
+/// Build the `ipmitool` argv list. Password is never placed on argv; `-E` reads `IPMI_PASSWORD`.
+pub fn build_ipmitool_args(server: &ServerConfig, args: &[&str]) -> Vec<String> {
+    let mut cmd_args = Vec::with_capacity(7 + args.len());
+    cmd_args.push("-I".to_string());
+    cmd_args.push("lanplus".to_string());
+    cmd_args.push("-H".to_string());
+    cmd_args.push(server.idrac_host.clone());
+    cmd_args.push("-U".to_string());
+    cmd_args.push(server.idrac_username.clone());
+    cmd_args.push("-E".to_string());
+    for arg in args {
+        cmd_args.push((*arg).to_string());
+    }
+    cmd_args
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IpmitoolRunner;
+
+impl IpmiRunner for IpmitoolRunner {
+    fn run(
+        &self,
+        server: &ServerConfig,
+        args: &[&str],
+        timeout_seconds: u64,
+    ) -> Result<String, String> {
+        let cmd_args = build_ipmitool_args(server, args);
+
+        let mut child = Command::new("ipmitool")
+            .args(&cmd_args)
+            .env("IPMI_PASSWORD", server.idrac_password.expose())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn ipmitool: {e}"))?;
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_handle = thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = String::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_string(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(timeout_seconds.max(1));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(format!(
+                            "ipmitool timed out after {timeout_seconds}s cmd=ipmitool {}",
+                            cmd_args.join(" ")
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("failed waiting on ipmitool: {e}"));
+                }
+            }
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+
+        if !status.success() {
+            let rc = status.code().unwrap_or(-1);
+            return Err(format!("ipmitool failed rc={rc} stderr={}", stderr.trim()));
+        }
+
+        Ok(stdout)
+    }
+}
+
+fn parse_sdr_columns(line: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = line.splitn(5, '|');
+    let name = parts.next()?.trim();
+    let sensor_id = parts.next()?.trim();
+    let status = parts.next()?.trim();
+    let entity = parts.next()?.trim();
+    let reading = parts.next()?.trim();
+
+    if name.is_empty() || status.is_empty() || entity.is_empty() || reading.is_empty() {
+        return None;
+    }
+
+    // Sensor ID must match `[0-9A-Fa-f]+h` (case-insensitive)
+    let hex_part = sensor_id
+        .strip_suffix('h')
+        .or_else(|| sensor_id.strip_suffix('H'))?;
+    if hex_part.is_empty() || !hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    // Status word must match `\w+`
+    if !status
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+
+    // Entity must match `[0-9.]+`
+    if !entity.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+
+    Some((name, entity, reading))
+}
+
+fn parse_reading_temp(reading: &str) -> Option<i32> {
+    let bytes = reading.as_bytes();
+    let mut idx = 0;
+    if bytes.get(idx) == Some(&b'-') {
+        idx += 1;
+    }
+    let digits_start = idx;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == digits_start {
+        return None;
+    }
+
+    let num_str = &reading[..idx];
+    let rest = &reading[idx..];
+
+    // Must have at least one whitespace before "degrees C"
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let unit = rest.trim_start();
+    if unit.len() < "degrees c".len() {
+        return None;
+    }
+    if !unit[.."degrees c".len()].eq_ignore_ascii_case("degrees c") {
+        return None;
+    }
+
+    num_str.parse::<i32>().ok()
+}
+
+fn parse_reading_rpm(reading: &str) -> Option<u32> {
+    let bytes = reading.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+
+    let num_str = &reading[..idx];
+    let rest = &reading[idx..];
+
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let unit = rest.trim_start();
+    if unit.len() < 3 || !unit[..3].eq_ignore_ascii_case("rpm") {
+        return None;
+    }
+
+    num_str.parse::<u32>().ok()
+}
+
+pub fn parse_temperatures(sdr_output: &str) -> (Vec<i32>, Vec<(String, i32)>) {
+    let mut cpu_zone = Vec::new();
+    let mut all_temps = Vec::new();
+
+    for line in sdr_output.lines() {
+        let Some((name, entity, reading)) = parse_sdr_columns(line) else {
+            continue;
+        };
+        let Some(temp) = parse_reading_temp(reading) else {
+            continue;
+        };
+
+        let lower_name = name.to_ascii_lowercase();
+        all_temps.push((name.to_string(), temp));
+
+        // Prefer CPU-like sensors. On Dell, entity 3.x commonly maps to CPU zone.
+        if lower_name.contains("cpu") || entity.starts_with("3.") {
+            cpu_zone.push(temp);
+        }
+    }
+
+    if !cpu_zone.is_empty() {
+        return (cpu_zone, all_temps);
+    }
+
+    let fallback = all_temps
+        .iter()
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            !lower.contains("inlet") && !lower.contains("exhaust") && !lower.contains("ambient")
+        })
+        .map(|(_, temp)| *temp)
+        .collect();
+
+    (fallback, all_temps)
+}
+
+pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {
+    let mut fans = Vec::new();
+    for line in sdr_output.lines() {
+        let Some((name, _entity, reading)) = parse_sdr_columns(line) else {
+            continue;
+        };
+        let Some(rpm) = parse_reading_rpm(reading) else {
+            continue;
+        };
+        fans.push((name.to_string(), rpm));
+    }
+    fans
+}
+
+pub fn apply_dell_dynamic<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    runner
+        .run(
+            server,
+            &["raw", "0x30", "0x30", "0x01", "0x01"],
+            timeout_seconds,
+        )
+        .map(|_| ())
+}
+
+pub fn apply_user_static<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    let fan_hex = format!("0x{fan_pct:02x}");
+
+    // Some systems with third-party PCIe/NVMe cards need an OEM pre-command
+    // before manual fan writes, otherwise iDRAC can force aggressive auto cooling.
+    for raw_seq in &server.pre_static_raw_commands {
+        let mut args: Vec<&str> = Vec::with_capacity(1 + raw_seq.len());
+        args.push("raw");
+        for byte in raw_seq {
+            args.push(byte.as_str());
+        }
+        if let Err(err) = runner.run(server, &args, timeout_seconds) {
+            let msg = format!(
+                "[{}] pre-static-raw-failed seq={} err={err}",
+                server.name,
+                raw_seq.join(" ")
+            );
+            if server.pre_static_raw_required {
+                return Err(msg);
+            }
+            log_line(&msg);
+        }
+    }
+
+    runner.run(
+        server,
+        &["raw", "0x30", "0x30", "0x01", "0x00"],
+        timeout_seconds,
+    )?;
+    runner.run(
+        server,
+        &["raw", "0x30", "0x30", "0x02", "0xff", &fan_hex],
+        timeout_seconds,
+    )?;
+    Ok(())
+}

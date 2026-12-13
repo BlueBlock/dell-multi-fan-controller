@@ -1,0 +1,41 @@
+name: Hardware Compatibility Report
+description: Share tested Dell PowerEdge & iDRAC firmware compatibility results with the community.
+labels: ["hardware-compat"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sharing tested PowerEdge models and iDRAC firmware versions helps other operators know what works out of the box!
+        **Please redact any private IPs, serial numbers, or credentials.**
+  - type: input
+    id: model
+    attributes:
+      label: Dell PowerEdge model
+      placeholder: e.g. PowerEdge R730xd / R620 / T430
+    validations:
+      required: true
+  - type: input
+    id: idrac
+    attributes:
+      label: iDRAC generation & firmware version
+      placeholder: e.g. iDRAC8 2.86.86.86
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Result
+      options:
+        - Works out of the box
+        - Works with force_static_mode / pre_static_raw_commands
+        - Partial / quirks (describe below)
+        - Not supported (raw fan control blocked by firmware)
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Hardware notes & sanitized config tips
+      description: Mention third-party PCIe/NVMe/GPU cards, whether `pre_static_raw_commands` was needed, and any sensor naming quirks.
+    validations:
+      required: true

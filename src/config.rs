@@ -1,0 +1,403 @@
+use serde::Deserialize;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+/// Wrapper for sensitive credential strings so passwords are never leaked via `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FanBand {
+    pub temp_gte_c: i32,
+    pub fan_pct: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub idrac_host: String,
+    pub idrac_username: String,
+    pub idrac_password: SecretString,
+    pub hysteresis_down_c: i32,
+    pub min_step_hold_seconds: u64,
+    pub emergency_threshold_c: i32,
+    pub emergency_release_delta_c: i32,
+    pub reassert_static_every_loops: u32,
+    pub pre_static_raw_commands: Vec<Vec<String>>,
+    pub pre_static_raw_required: bool,
+    pub force_static_mode: bool,
+    pub shutdown_fan_pct: Option<u8>,
+    pub max_fan_rpm_guard: Option<u32>,
+    pub command_timeout_seconds: Option<u64>,
+    pub fan_curve: Vec<FanBand>,
+}
+
+impl ServerConfig {
+    pub fn effective_timeout(&self, default_timeout_seconds: u64) -> u64 {
+        match self.command_timeout_seconds {
+            Some(t) if t > 0 => t,
+            _ => default_timeout_seconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerConfig {
+    pub loop_interval_seconds: u64,
+    pub command_timeout_seconds: u64,
+    pub max_runtime_minutes: u64,
+    pub debug_log_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawConfig {
+    #[serde(default = "default_loop_interval")]
+    loop_interval_seconds: i64,
+    #[serde(default = "default_command_timeout")]
+    command_timeout_seconds: i64,
+    #[serde(default)]
+    max_runtime_minutes: i64,
+    #[serde(default)]
+    debug_log_path: Option<String>,
+    #[serde(default)]
+    servers: Vec<RawServer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFanBand {
+    temp_gte_c: i32,
+    fan_pct: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawServer {
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    idrac_host: String,
+    idrac_username: String,
+    #[serde(default)]
+    idrac_password_env: Option<String>,
+    #[serde(default)]
+    idrac_password_file: Option<String>,
+    #[serde(default)]
+    idrac_password: Option<String>,
+    #[serde(default = "default_hysteresis_down_c")]
+    hysteresis_down_c: i32,
+    #[serde(default = "default_min_step_hold_seconds")]
+    min_step_hold_seconds: i64,
+    #[serde(default = "default_emergency_threshold_c")]
+    emergency_threshold_c: i32,
+    #[serde(default = "default_emergency_release_delta_c")]
+    emergency_release_delta_c: i32,
+    #[serde(default = "default_reassert_every_loops")]
+    reassert_static_every_loops: i64,
+    #[serde(default)]
+    pre_static_raw_commands: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    pre_static_raw_required: bool,
+    #[serde(default)]
+    force_static_mode: bool,
+    #[serde(default)]
+    shutdown_fan_pct: Option<i64>,
+    #[serde(default)]
+    max_fan_rpm_guard: Option<i64>,
+    #[serde(default)]
+    command_timeout_seconds: Option<i64>,
+    #[serde(default)]
+    fan_curve: Vec<RawFanBand>,
+}
+
+fn default_loop_interval() -> i64 {
+    30
+}
+
+fn default_command_timeout() -> i64 {
+    20
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hysteresis_down_c() -> i32 {
+    2
+}
+
+fn default_min_step_hold_seconds() -> i64 {
+    180
+}
+
+fn default_emergency_threshold_c() -> i32 {
+    72
+}
+
+fn default_emergency_release_delta_c() -> i32 {
+    4
+}
+
+fn default_reassert_every_loops() -> i64 {
+    10
+}
+
+pub fn sort_and_validate_bands(
+    mut bands: Vec<FanBand>,
+    server_name: &str,
+) -> Result<Vec<FanBand>, String> {
+    if bands.is_empty() {
+        return Err(format!("{server_name}: fan_curve is empty"));
+    }
+
+    bands.sort_by_key(|b| b.temp_gte_c);
+    for band in &bands {
+        if band.fan_pct < 1 || band.fan_pct > 100 {
+            return Err(format!(
+                "{server_name}: fan_pct must be 1..100, got {}",
+                band.fan_pct
+            ));
+        }
+    }
+    Ok(bands)
+}
+
+pub fn parse_raw_sequences(
+    raw_sequences: Option<&[Vec<String>]>,
+    server_name: &str,
+) -> Result<Vec<Vec<String>>, String> {
+    let Some(sequences) = raw_sequences else {
+        return Ok(Vec::new());
+    };
+
+    let mut parsed = Vec::with_capacity(sequences.len());
+    for (idx, seq) in sequences.iter().enumerate() {
+        if seq.is_empty() {
+            return Err(format!(
+                "{server_name}: pre_static_raw_commands[{idx}] must be a non-empty list"
+            ));
+        }
+
+        let mut normalized = Vec::with_capacity(seq.len());
+        for token in seq {
+            let trimmed = token.trim().to_ascii_lowercase();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "{server_name}: pre_static_raw_commands[{idx}] contains invalid token"
+                ));
+            }
+            let valid_hex = trimmed.strip_prefix("0x").is_some_and(|hex| {
+                (1..=2).contains(&hex.len()) && hex.chars().all(|c| c.is_ascii_hexdigit())
+            });
+            if !valid_hex {
+                return Err(format!(
+                    "{server_name}: pre_static_raw_commands[{idx}] token '{trimmed}' must be hex byte like 0x30"
+                ));
+            }
+            normalized.push(trimmed);
+        }
+        parsed.push(normalized);
+    }
+
+    Ok(parsed)
+}
+
+fn resolve_password<F>(
+    raw: &RawServer,
+    server_name: &str,
+    enabled: bool,
+    env_lookup: &F,
+) -> Result<SecretString, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(env_var) = &raw.idrac_password_env {
+        let env_name = env_var.trim();
+        if env_name.is_empty() {
+            return Err(format!("{server_name}: idrac_password_env cannot be empty"));
+        }
+        let value = env_lookup(env_name).unwrap_or_default();
+        if value.is_empty() && enabled {
+            return Err(format!(
+                "{server_name}: environment variable '{env_name}' is not set or empty"
+            ));
+        }
+        return Ok(SecretString::new(value));
+    }
+
+    if let Some(pw_file) = &raw.idrac_password_file {
+        let file_path = pw_file.trim();
+        if file_path.is_empty() {
+            return Err(format!(
+                "{server_name}: idrac_password_file cannot be empty"
+            ));
+        }
+        if !enabled && !Path::new(file_path).exists() {
+            return Ok(SecretString::new(String::new()));
+        }
+        let content = fs::read_to_string(file_path).map_err(|e| {
+            format!("{server_name}: unable to read password file '{file_path}': {e}")
+        })?;
+        let value = content.trim().to_string();
+        if value.is_empty() && enabled {
+            return Err(format!(
+                "{server_name}: password file '{file_path}' is empty"
+            ));
+        }
+        return Ok(SecretString::new(value));
+    }
+
+    if let Some(direct) = &raw.idrac_password {
+        if direct.is_empty() && enabled {
+            return Err(format!("{server_name}: idrac_password cannot be empty"));
+        }
+        return Ok(SecretString::new(direct.clone()));
+    }
+
+    if enabled {
+        return Err(format!(
+            "{server_name}: must set idrac_password_env, idrac_password_file, or idrac_password"
+        ));
+    }
+
+    Ok(SecretString::new(String::new()))
+}
+
+pub fn load_config(config_path: &Path) -> Result<(ControllerConfig, Vec<ServerConfig>), String> {
+    load_config_with_env(config_path, |key| std::env::var(key).ok())
+}
+
+pub fn load_config_with_env<F>(
+    config_path: &Path,
+    env_lookup: F,
+) -> Result<(ControllerConfig, Vec<ServerConfig>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_text = fs::read_to_string(config_path)
+        .map_err(|e| format!("Failed to read config '{}': {e}", config_path.display()))?;
+    let raw: RawConfig = serde_json::from_str(&raw_text)
+        .map_err(|e| format!("Invalid JSON in '{}': {e}", config_path.display()))?;
+
+    if raw.loop_interval_seconds < 1 {
+        return Err("loop_interval_seconds must be >= 1".to_string());
+    }
+    if raw.command_timeout_seconds < 1 {
+        return Err("command_timeout_seconds must be >= 1".to_string());
+    }
+    if raw.max_runtime_minutes < 0 {
+        return Err("max_runtime_minutes must be >= 0".to_string());
+    }
+
+    let debug_log_path = raw
+        .debug_log_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let controller_config = ControllerConfig {
+        loop_interval_seconds: raw.loop_interval_seconds as u64,
+        command_timeout_seconds: raw.command_timeout_seconds as u64,
+        max_runtime_minutes: raw.max_runtime_minutes as u64,
+        debug_log_path,
+    };
+
+    if raw.servers.is_empty() {
+        return Err("No servers found in configuration".to_string());
+    }
+
+    let mut servers = Vec::with_capacity(raw.servers.len());
+    for item in raw.servers {
+        let name = item.name.clone();
+        let pre_static_raw_commands =
+            parse_raw_sequences(item.pre_static_raw_commands.as_deref(), &name)?;
+
+        let mut raw_bands = Vec::with_capacity(item.fan_curve.len());
+        for b in &item.fan_curve {
+            if !(1..=100).contains(&b.fan_pct) {
+                return Err(format!("{name}: fan_pct must be 1..100, got {}", b.fan_pct));
+            }
+            raw_bands.push(FanBand {
+                temp_gte_c: b.temp_gte_c,
+                fan_pct: b.fan_pct as u8,
+            });
+        }
+        let fan_curve = sort_and_validate_bands(raw_bands, &name)?;
+
+        let shutdown_fan_pct = match item.shutdown_fan_pct {
+            Some(val) if (1..=100).contains(&val) => Some(val as u8),
+            Some(val) => {
+                return Err(format!(
+                    "{name}: shutdown_fan_pct must be 1..100, got {val}"
+                ))
+            }
+            None => None,
+        };
+
+        let min_step_hold_seconds = if item.min_step_hold_seconds < 0 {
+            return Err(format!("{name}: min_step_hold_seconds must be >= 0"));
+        } else {
+            item.min_step_hold_seconds as u64
+        };
+
+        let reassert_static_every_loops = if item.reassert_static_every_loops < 1 {
+            1
+        } else {
+            item.reassert_static_every_loops as u32
+        };
+
+        let max_fan_rpm_guard = match item.max_fan_rpm_guard {
+            Some(v) if v >= 0 => Some(v as u32),
+            Some(v) => return Err(format!("{name}: max_fan_rpm_guard must be >= 0, got {v}")),
+            None => None,
+        };
+
+        let command_timeout_seconds = match item.command_timeout_seconds {
+            Some(v) if v > 0 => Some(v as u64),
+            _ => None,
+        };
+
+        let idrac_password = resolve_password(&item, &name, item.enabled, &env_lookup)?;
+
+        servers.push(ServerConfig {
+            name,
+            enabled: item.enabled,
+            idrac_host: item.idrac_host,
+            idrac_username: item.idrac_username,
+            idrac_password,
+            hysteresis_down_c: item.hysteresis_down_c,
+            min_step_hold_seconds,
+            emergency_threshold_c: item.emergency_threshold_c,
+            emergency_release_delta_c: item.emergency_release_delta_c,
+            reassert_static_every_loops,
+            pre_static_raw_commands,
+            pre_static_raw_required: item.pre_static_raw_required,
+            force_static_mode: item.force_static_mode,
+            shutdown_fan_pct,
+            max_fan_rpm_guard,
+            command_timeout_seconds,
+            fan_curve,
+        });
+    }
+
+    Ok((controller_config, servers))
+}

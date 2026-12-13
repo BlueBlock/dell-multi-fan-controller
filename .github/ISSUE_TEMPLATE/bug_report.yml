@@ -1,0 +1,53 @@
+name: Bug Report
+description: Report a bug, unexpected fan behavior, or crash in dell-multi-fan-controller.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Never attach real iDRAC passwords, private IPs, or personal hostnames.**
+        Replace host addresses with RFC 5737 documentation IPs (`192.0.2.10`, `198.51.100.20`).
+  - type: input
+    id: version
+    attributes:
+      label: Version or image tag
+      placeholder: e.g. v1.0.0 (`dell-multi-fan-controller --version`)
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Server model & iDRAC firmware
+      placeholder: e.g. PowerEdge R730xd, iDRAC8 2.86.86.86 (third-party NVMe PCIe card)
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment method
+      options:
+        - Docker / Docker Compose (GHCR image)
+        - Docker (local build)
+        - Bare-metal Linux binary
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe expected vs. actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Sanitized servers.json snippet
+      description: Redact all passwords and replace IPs with 192.0.2.x.
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or sanitized ipmitool SDR output
+      description: Include stdout logs, JSONL lines, or `ipmitool sdr type temperature` / `fan` output if relevant.
+      render: text

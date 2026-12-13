@@ -1,0 +1,37 @@
+# AGENTS.md
+
+Guidance for AI coding agents working in `dell-multi-fan-controller`.
+
+## Privacy Boundary (Hard Rule)
+
+This is a **public open-source repository**. Never commit or add:
+- Private/LAN IP addresses (`10.x`, `172.16-31.x`, `192.168.x`), internal hostnames, or personal domains.
+- Real credentials, tokens, passwords, or private deployment paths.
+- References to private homelab infrastructure.
+
+Use [RFC 5737](https://datatracker.ietf.org/doc/html/rfc5737) documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) in all examples, docs, and tests.
+
+## Build, Lint & Test Commands
+
+Run all three before committing:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+Verify Docker packaging when touching `deploy/` or `Cargo.*`:
+
+```bash
+docker build -f deploy/Dockerfile -t dell-multi-fan-controller:local .
+docker run --rm dell-multi-fan-controller:local --version
+```
+
+## Engineering Invariants
+
+- **100% safe Rust:** `Cargo.toml` enforces `unsafe_code = "forbid"`. Do not add `unsafe`.
+- **Credential safety:** Always pass iDRAC passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`). Keep `SecretString` redaction in `Debug` output.
+- **Schema backward compatibility (`v1.x`):** Keep existing `servers.json` configs working — including inline `idrac_password`, optional `shutdown_fan_pct`, explicit `force_static_mode`, and unknown/comment JSON fields.
+- **Thermal safety & test coverage:** Every change to SDR parsing, band hysteresis/dwell logic, emergency fallback, RPM guard, or shutdown safety must include unit/integration tests in `tests/controller_tests.rs` using `MockIpmi`.
+- **Keep dependencies minimal:** Prefer pure-Rust crates and stdlib so musl/Alpine builds stay small (~25 MB) and fast.

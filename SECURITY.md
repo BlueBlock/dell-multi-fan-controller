@@ -1,0 +1,42 @@
+# Security Policy
+
+## Supported Versions
+
+Security fixes are applied to the `main` branch and released in the latest `v1.x` tag.
+
+| Version | Supported |
+| --- | --- |
+| Latest `1.x` / `main` | Yes |
+| Older tags | No |
+
+## Reporting a Vulnerability
+
+**Please do not report security vulnerabilities through public GitHub issues.**
+
+Report vulnerabilities privately via GitHub Security Advisories:
+
+- [Report a vulnerability](https://github.com/BlueBlock/dell-multi-fan-controller/security/advisories/new)
+
+Please include as much of the following as you can:
+
+- The affected version or commit (`dell-multi-fan-controller --version`).
+- A clear description of the vulnerability and its potential impact.
+- Minimal reproduction steps (using sanitized configs and RFC 5737 IPs — never real credentials).
+
+You can expect an initial acknowledgement within 5 business days and updates as the issue is investigated and resolved.
+
+## Scope
+
+Security reports are especially welcome for:
+
+- **Credential exposure:** iDRAC passwords leaking into process arguments (`argv`), stdout/stderr, JSONL debug logs, error messages, or `Debug` formatting.
+- **Subprocess / argument injection:** Unsafe construction of `ipmitool` invocations or `pre_static_raw_commands` validation bypasses.
+- **Thermal safety bypasses:** Bugs that silently leave servers without emergency cooling, skip shutdown safety profiles on `SIGTERM`/`SIGINT`, or allow malformed configs to panic the control loop.
+- **Container & supply-chain security:** Privilege escalation, non-root runtime issues, or vulnerable base image / Cargo dependencies.
+
+## Security Architecture Highlights
+
+- **No `unsafe` Rust:** Enforced at compile time via `unsafe_code = "forbid"`.
+- **No passwords on `argv`:** Credentials are passed exclusively via the `IPMI_PASSWORD` environment variable (`ipmitool -E`) and wrapped in a redacted `SecretString`.
+- **Least-privilege container:** Runs on minimal Alpine Linux as non-root `appuser` (UID 1000) with read-only config mounts (`:ro`).
+- **No external telemetry or network listeners:** The controller only initiates outbound IPMI-over-LAN (`UDP 623`) calls to configured iDRAC endpoints.
