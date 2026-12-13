@@ -627,6 +627,8 @@ impl TelemetryState {
         };
         let ts = timestamp_now();
         let prev_mode = self.servers[idx].mode.clone();
+        let prev_damping = self.servers[idx].adaptive_damping_level;
+        let has_stale_ext = tick.external_sensors.iter().any(|s| s.stale);
         self.last_activity_epoch = self.last_activity_epoch.max(now_epoch);
 
         {
@@ -700,13 +702,19 @@ impl TelemetryState {
             host.recompute_thermal_health_hints();
         }
 
+        let new_damping = tick.adaptive_damping_level;
+        let damping_reversals = tick.reversals_1h;
+        let damping_hyst = tick.effective_hysteresis_c;
+        let damping_dwell = tick.effective_dwell_seconds;
+        let tick_mode_for_damp = tick.mode.clone();
+
         if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
             let level = if tick.reason.contains("emergency")
                 || tick.reason.contains("failed-fan")
                 || tick.mode == "dell-dynamic"
             {
                 "crit"
-            } else if tick.reason.contains("rpm-guard") || is_step_up_reason(&tick.reason) {
+            } else if tick.reason.contains("rpm-guard") || has_stale_ext {
                 "warn"
             } else {
                 "info"
@@ -733,13 +741,43 @@ impl TelemetryState {
                 )
             };
             self.push_event(TimelineEvent {
-                ts,
+                ts: ts.clone(),
                 epoch: now_epoch,
                 server_index: idx,
                 server: server_name.to_string(),
                 level: level.to_string(),
                 mode: tick.mode,
                 reason: tick.reason,
+                detail,
+            });
+        }
+
+        if new_damping != prev_damping {
+            let (level, reason, detail) = if new_damping > prev_damping {
+                (
+                    "warn",
+                    "adaptive-damping-up",
+                    format!(
+                        "Adaptive anti-hunting L{prev_damping} -> L{new_damping} ({damping_reversals} reversals/1h; eff {damping_hyst}C hyst, {damping_dwell}s dwell)"
+                    ),
+                )
+            } else {
+                (
+                    "info",
+                    "adaptive-damping-decay",
+                    format!(
+                        "Adaptive anti-hunting decayed L{prev_damping} -> L{new_damping} ({damping_reversals} reversals/1h; eff {damping_hyst}C hyst, {damping_dwell}s dwell)"
+                    ),
+                )
+            };
+            self.push_event(TimelineEvent {
+                ts,
+                epoch: now_epoch,
+                server_index: idx,
+                server: server_name.to_string(),
+                level: level.to_string(),
+                mode: tick_mode_for_damp,
+                reason: reason.to_string(),
                 detail,
             });
         }

@@ -841,6 +841,16 @@ pub fn control_server_full<R: IpmiRunner>(
         now_epoch,
     );
     let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
+    if damping_level != state.adaptive_damping_level {
+        log_line(&format!(
+            "[{}] adaptive-anti-hunting=L{damping_level} (from L{}) reversals_1h={} eff_hyst={}C eff_dwell={}s",
+            server.name,
+            state.adaptive_damping_level,
+            reversals.len(),
+            eff_hyst,
+            eff_dwell
+        ));
+    }
 
     if cpu_temps.is_empty() {
         let names = if all_temps.is_empty() {

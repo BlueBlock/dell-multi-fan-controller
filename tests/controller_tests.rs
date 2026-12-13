@@ -4779,3 +4779,106 @@ fn test_thermal_hints_config_overrides_hot_reload_and_web_ui_acknowledge_flow() 
     assert!(html.contains("data-banner-ack-server"));
     assert!(html.contains(">HINT<"));
 }
+
+#[test]
+fn test_band_up_events_are_info_and_adaptive_damping_transitions_emit_timeline_events() {
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+
+    // 1) Routine band up must emit level = "info" (not "warn")
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "band up".to_string(),
+            cpu_temp_c: Some(58),
+            fan_pct: 15,
+            band_index: 1,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: 2,
+            effective_dwell_seconds: 180,
+            ..Default::default()
+        },
+        1030.0,
+    );
+    let band_up_ev = tel
+        .events
+        .iter()
+        .find(|e| e.reason == "band up")
+        .expect("expected band up event");
+    assert_eq!(band_up_ev.level, "info");
+
+    // 2) Adaptive damping escalation (L0 -> L1) emits a "warn" timeline event
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(57),
+            fan_pct: 15,
+            band_index: 1,
+            adaptive_damping_level: 1,
+            effective_hysteresis_c: 3,
+            effective_dwell_seconds: 360,
+            reversals_1h: 4,
+            ..Default::default()
+        },
+        1060.0,
+    );
+    let damp_up = tel
+        .events
+        .iter()
+        .find(|e| e.reason == "adaptive-damping-up")
+        .expect("expected adaptive-damping-up event");
+    assert_eq!(damp_up.level, "warn");
+    assert!(damp_up.detail.contains("L0 -> L1"));
+    assert!(damp_up.detail.contains("3C hyst"));
+    assert!(damp_up.detail.contains("360s dwell"));
+
+    // 3) Adaptive damping decay (L1 -> L0) emits an "info" timeline event
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(54),
+            fan_pct: 10,
+            band_index: 0,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: 2,
+            effective_dwell_seconds: 180,
+            reversals_1h: 0,
+            ..Default::default()
+        },
+        5000.0,
+    );
+    let damp_decay = tel
+        .events
+        .iter()
+        .find(|e| e.reason == "adaptive-damping-decay")
+        .expect("expected adaptive-damping-decay event");
+    assert_eq!(damp_decay.level, "info");
+    assert!(damp_decay.detail.contains("L1 -> L0"));
+
+    // 4) RPM-guard reassert still emits "warn"
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band-rpm-guard-reassert".to_string(),
+            cpu_temp_c: Some(54),
+            fan_pct: 10,
+            band_index: 0,
+            max_fan_rpm: Some(10200),
+            ..Default::default()
+        },
+        5030.0,
+    );
+    let rpm_ev = tel
+        .events
+        .iter()
+        .find(|e| e.reason.contains("rpm-guard"))
+        .expect("expected rpm-guard event");
+    assert_eq!(rpm_ev.level, "warn");
+}
