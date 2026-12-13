@@ -1,7 +1,7 @@
 use crate::config::ServerConfig;
 use crate::controller::rotated_log_path;
 use crate::probe::sanitize_command_error;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -42,15 +42,12 @@ pub struct LogSummary {
 /// Parse RFC 3339 (timezone-aware) or legacy naive `YYYY-MM-DD HH:MM:SS` into Unix epoch seconds.
 fn parse_ts_epoch(raw: &str) -> Option<i64> {
     let trimmed = raw.trim();
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Some(dt.timestamp());
+    if let Ok(ts) = trimmed.parse::<Timestamp>() {
+        return Some(ts.as_second());
     }
-    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").ok()?;
-    let dt = Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive).latest())?;
-    Some(dt.timestamp())
+    let dt = CivilDateTime::strptime("%Y-%m-%d %H:%M:%S", trimmed).ok()?;
+    let ts = TimeZone::system().to_timestamp(dt).ok()?;
+    Some(ts.as_second())
 }
 
 fn format_duration_secs(secs: i64) -> String {

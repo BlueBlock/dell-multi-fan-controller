@@ -3,7 +3,7 @@ use crate::controller::log_line;
 use crate::ipmi::{IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
 use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
-use chrono::Local;
+use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -526,9 +526,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
     for step in (1..=120).rev() {
         let ep = now - (step as f64) * 180.0;
         let phase = (120 - step) as f64 * 0.14;
-        let ts = Local::now()
-            .checked_sub_signed(chrono::Duration::seconds(step * 180))
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+        let ts = ZonedDateTime::now()
+            .checked_sub(SignedDuration::from_secs(step * 180))
+            .map(|dt| dt.strftime("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_default();
 
         // compute-1u-01
