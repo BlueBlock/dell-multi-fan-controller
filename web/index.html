@@ -118,16 +118,11 @@ body {
   place-items: center;
   color: var(--accent);
   cursor: pointer;
-  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
 .brand-icon:hover {
   border-color: var(--accent);
-  transform: scale(1.04);
-}
-
-.brand-icon:active {
-  transform: scale(0.97);
 }
 
 .brand-icon:focus-visible {
@@ -145,12 +140,14 @@ body {
 [data-animations="off"] .brand-icon svg,
 [data-animations="off"] .fan-rotor,
 [data-animations="off"] .live-dot {
-  animation: none !important;
+  animation-play-state: paused !important;
 }
 
 .brand-icon svg {
   width: 24px;
   height: 24px;
+  transform-origin: center;
+  will-change: transform;
   animation: spin 4.5s linear infinite;
 }
 
@@ -965,13 +962,12 @@ body {
     applyTheme(cur === "dark" ? "light" : "dark");
   });
 
-  // Fan animation toggle (persisted across reloads & app restarts; honors prefers-reduced-motion)
+  // Fan animation toggle (spinning ON by default; persisted across reloads & container restarts)
   const urlAnim = urlParams.get("anim");
-  const prefersReduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const savedAnim = (urlAnim === "on" || urlAnim === "off")
     ? urlAnim
-    : (localStorage.getItem("dmfc-animations") || (prefersReduced ? "off" : "on"));
-  applyAnimations(savedAnim, urlAnim !== "on" && urlAnim !== "off");
+    : (localStorage.getItem("dmfc-animations") || "on");
+  applyAnimations(savedAnim, false);
 
   function applyAnimations(state, persist = true) {
     const paused = state === "off";

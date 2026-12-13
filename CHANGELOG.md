@@ -21,6 +21,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Optional top-level `"webhooks"` list supporting `generic` JSON, `ntfy`, and `gotify` over LAN HTTP `POST` (`std::net::TcpStream`), non-blocking background delivery, per-event cooldown deduplication, secret token resolution (`token_env` / `token_file` / `token`), and alerts/recoveries on thermal emergencies, RPM-guard reasserts, prolonged IPMI outages, and HA failover/failback.
 - **Tests:** Expanded test suite to 67 unit & integration tests.
 
+### Fixed
+- **Smooth fan-animation toggle & spinning-by-default (`web/index.html`):** Switched pause/resume from `animation: none` + button scale transitions (which caused a jerky restart on click) to smooth `animation-play-state: paused`, and defaulted animations to **spinning (`on`)** rather than auto-pausing on Windows/RDP `prefers-reduced-motion`.
+
 ## [1.6.1] - 2026-12-13
 
 ### Fixed
