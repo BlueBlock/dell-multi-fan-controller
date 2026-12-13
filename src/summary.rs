@@ -1,3 +1,4 @@
+use crate::advisor::{compute_curve_advice, ThermalSample};
 use crate::config::ServerConfig;
 use crate::controller::{build_hunting_suggestion, rotated_log_path};
 use crate::probe::sanitize_command_error;
@@ -21,6 +22,7 @@ struct HostStats {
     exhaust_temps: Vec<i32>,
     fan_pcts: Vec<u8>,
     fan_rpms: Vec<u32>,
+    thermal_samples: Vec<ThermalSample>,
     band_counts: BTreeMap<(usize, u8), usize>,
     band_up_count: usize,
     band_down_count: usize,
@@ -236,11 +238,16 @@ impl LogSummary {
                 _ => {}
             }
 
-            if let Some(t) = obj.get("temp_c").and_then(Value::as_i64) {
-                stats.cpu_temps.push(t as i32);
+            let temp_opt = obj.get("temp_c").and_then(Value::as_i64).map(|t| t as i32);
+            let inlet_opt = obj
+                .get("inlet_temp_c")
+                .and_then(Value::as_i64)
+                .map(|t| t as i32);
+            if let Some(t) = temp_opt {
+                stats.cpu_temps.push(t);
             }
-            if let Some(t) = obj.get("inlet_temp_c").and_then(Value::as_i64) {
-                stats.inlet_temps.push(t as i32);
+            if let Some(t) = inlet_opt {
+                stats.inlet_temps.push(t);
             }
             if let Some(t) = obj.get("exhaust_temp_c").and_then(Value::as_i64) {
                 stats.exhaust_temps.push(t as i32);
@@ -249,6 +256,13 @@ impl LogSummary {
                 if pct <= 100 {
                     let pct_u8 = pct as u8;
                     stats.fan_pcts.push(pct_u8);
+                    if let Some(cpu_c) = temp_opt {
+                        stats.thermal_samples.push(ThermalSample {
+                            cpu_temp_c: cpu_c,
+                            inlet_temp_c: inlet_opt,
+                            fan_pct: pct_u8,
+                        });
+                    }
                     if let Some(band_idx) = obj.get("band_index").and_then(Value::as_u64) {
                         *stats
                             .band_counts
@@ -510,6 +524,12 @@ impl LogSummary {
                     if let Some(suggestion) = build_hunting_suggestion(cfg, &peak_window) {
                         out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
                     }
+                }
+                if let Some(advice) = compute_curve_advice(cfg, &stats.thermal_samples) {
+                    out.push_str(&format!(
+                        "- **Learned curve advisor:** {} Suggested `fan_curve`: `{}`\n",
+                        advice.summary, advice.suggested_json
+                    ));
                 }
             }
         }

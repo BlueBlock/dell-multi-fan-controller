@@ -4,6 +4,26 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-13
+
+### Added
+- **Predictive Thermal Velocity (`predictive_lead_seconds`) + Ambient Inlet Protection (`inlet_temp_boost_threshold_c`, `inlet_fan_offset_pct`):**
+  - Tracks exponentially smoothed CPU temperature velocity (`°C/min`) and optionally projects rising temperatures ahead for **step-up only** (`predictive band up`, capped at `+12C`) to catch sudden load spikes early while staying silent during flat workloads.
+  - Optional ambient intake boost automatically raises fan duty by `+inlet_fan_offset_pct` whenever iDRAC `Inlet Temp` reaches `inlet_temp_boost_threshold_c` (protecting drives/NVMe/VRMs during warm-room/AC events).
+  - Exposed in Web UI (`INLET BOOST` badge + `°C/m` velocity) and Prometheus (`dmfc_server_cpu_temp_slope_c_per_min`, `dmfc_server_inlet_boost_active`).
+- **Optional Bounded Target-Temp (Smooth PI+D) Control Mode (`control_strategy: "pid"`):**
+  - Configure `"control_strategy": "pid"` + `"pid": { "target_temp_c": 58, "min_fan_pct": 12, "max_fan_pct": 55, ... }` for hands-free smooth 1–2% fan gliding with deadband hold, anti-windup integral clamping, and asymmetric up/down step limits — still protected by `emergency_threshold_c`, `force_static_mode`, `max_fan_rpm_guard`, and shutdown preservation.
+- **Self-Learning Optimal Curve Advisor (`src/advisor.rs`):**
+  - Estimates per-server thermal percentiles and cooling gain (`°C` per `+1%` fan duty) from observed telemetry and emits a conservative, copy-pasteable 5-band `fan_curve` JSON (preserving your configured idle floor) in both the Web UI (collapsible **Learned Curve Advisor** with 1-click Copy JSON) and `--summarize-log --config`.
+- **Zero-Downtime Config Hot-Reload (`config_watch_seconds`, default `15`):**
+  - Automatically detects edits to `servers.json`, validates the full config before applying (safely rejecting syntax/schema errors without interrupting fan control), and atomically updates per-server curves, PID parameters, hysteresis, dwell, and guards in-place without container restarts, shutdown-safety blips, or lost Web UI chart history.
+- **Pure-Rust Alert Webhooks (`src/webhooks.rs`, zero extra crates):**
+  - Optional top-level `"webhooks"` list supporting `generic` JSON, `ntfy`, and `gotify` over LAN HTTP `POST` (`std::net::TcpStream`), non-blocking background delivery, per-event cooldown deduplication, secret token resolution (`token_env` / `token_file` / `token`), and alerts/recoveries on thermal emergencies, RPM-guard reasserts, prolonged IPMI outages, and HA failover/failback.
+- **Tests:** Expanded test suite to 67 unit & integration tests.
+
+### Fixed
+- **Smooth fan-animation toggle & spinning-by-default (`web/index.html`):** Switched pause/resume from `animation: none` + button scale transitions (which caused a jerky restart on click) to smooth `animation-play-state: paused`, and defaulted animations to **spinning (`on`)** rather than auto-pausing on Windows/RDP `prefers-reduced-motion`.
+
 ## [1.6.1] - 2026-12-13
 
 ### Fixed

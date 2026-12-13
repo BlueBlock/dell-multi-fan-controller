@@ -1,5 +1,5 @@
 use crate::config::{
-    ControllerConfig, DebugLogMode, FanBand, HaConfig, SecretString, ServerConfig,
+    ControlStrategy, ControllerConfig, DebugLogMode, FanBand, HaConfig, SecretString, ServerConfig,
 };
 use crate::controller::log_line;
 use crate::ipmi::{IpmiRunner, IpmitoolRunner};
@@ -213,6 +213,11 @@ fn demo_probe_report(server_index: usize) -> ProbeReport {
         command_timeout_seconds: None,
         max_step_down_bands: None,
         auto_damp_hunting: true,
+        predictive_lead_seconds: 0,
+        inlet_temp_boost_threshold_c: None,
+        inlet_fan_offset_pct: 5,
+        control_strategy: ControlStrategy::Curve,
+        pid: None,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 10,
@@ -425,8 +430,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         debug_log_mode: DebugLogMode::All,
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
+        config_watch_seconds: 0,
         mqtt: None,
         ha: HaConfig::default(),
+        webhooks: Vec::new(),
     };
 
     let servers = vec![
@@ -449,6 +456,11 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             command_timeout_seconds: None,
             max_step_down_bands: Some(1),
             auto_damp_hunting: true,
+            predictive_lead_seconds: 30,
+            inlet_temp_boost_threshold_c: Some(30),
+            inlet_fan_offset_pct: 5,
+            control_strategy: ControlStrategy::Curve,
+            pid: None,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -500,6 +512,11 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             command_timeout_seconds: None,
             max_step_down_bands: Some(1),
             auto_damp_hunting: true,
+            predictive_lead_seconds: 30,
+            inlet_temp_boost_threshold_c: Some(30),
+            inlet_fan_offset_pct: 5,
+            control_strategy: ControlStrategy::Curve,
+            pid: None,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -542,6 +559,11 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             command_timeout_seconds: Some(45),
             max_step_down_bands: None,
             auto_damp_hunting: true,
+            predictive_lead_seconds: 0,
+            inlet_temp_boost_threshold_c: None,
+            inlet_fan_offset_pct: 5,
+            control_strategy: ControlStrategy::Curve,
+            pid: None,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -631,6 +653,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
     }
 
     tick_demo_state(&mut state, 0);
+    for srv in &servers {
+        state.refresh_curve_advice(srv);
+    }
     (ctrl, servers, state)
 }
 
@@ -702,6 +727,8 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             effective_dwell_seconds: 180,
             reversals_1h: 0,
             tuning_suggestion: None,
+            temp_slope_c_per_min: 0.4,
+            inlet_boost_active: false,
         },
         now,
     );
@@ -772,6 +799,8 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             tuning_suggestion: Some(
                 "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
             ),
+            temp_slope_c_per_min: 1.2,
+            inlet_boost_active: false,
         },
         now,
     );
@@ -808,6 +837,8 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             effective_dwell_seconds: 180,
             reversals_1h: 0,
             tuning_suggestion: None,
+            temp_slope_c_per_min: 0.0,
+            inlet_boost_active: false,
         },
         now,
     );

@@ -1,6 +1,6 @@
 use dell_multi_fan_controller::config::{
-    load_config, load_config_metadata_only, ControllerConfig, FanBand, HaRole, MqttConfig,
-    SecretString, ServerConfig,
+    load_config, load_config_metadata_only, ControlStrategy, ControllerConfig, FanBand, HaRole,
+    MqttConfig, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, log_line,
@@ -14,6 +14,9 @@ use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
     build_demo_fixture, spawn_web_server, tick_demo_state, WebContext,
+};
+use dell_multi_fan_controller::webhooks::{
+    spawn_webhook_dispatcher, AlertEvent, WebhookDispatcher,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -174,6 +177,11 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
         command_timeout_seconds: Some(timeout_seconds),
         max_step_down_bands: None,
         auto_damp_hunting: false,
+        predictive_lead_seconds: 0,
+        inlet_temp_boost_threshold_c: None,
+        inlet_fan_offset_pct: 5,
+        control_strategy: ControlStrategy::Curve,
+        pid: None,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 20,
@@ -548,6 +556,42 @@ fn main() -> ExitCode {
         (None, None)
     };
 
+    let live_configs: Arc<RwLock<HashMap<String, ServerConfig>>> = Arc::new(RwLock::new(
+        enabled_servers
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect(),
+    ));
+    let mut last_config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let mut last_config_check = Instant::now();
+    let config_watch_interval = if controller_config.config_watch_seconds > 0 {
+        log_line(&format!(
+            "Config hot-reload enabled (checking every {}s).",
+            controller_config.config_watch_seconds
+        ));
+        Some(Duration::from_secs(controller_config.config_watch_seconds))
+    } else {
+        None
+    };
+
+    let (webhook_dispatcher, webhook_handle) = match spawn_webhook_dispatcher(
+        controller_config.webhooks.clone(),
+        Arc::clone(&stop_requested),
+    ) {
+        Some((dispatcher, handle)) => {
+            let enabled_hooks = controller_config
+                .webhooks
+                .iter()
+                .filter(|w| w.enabled)
+                .count();
+            log_line(&format!(
+                "Alert webhooks enabled ({enabled_hooks} target(s))."
+            ));
+            (Some(dispatcher), Some(handle))
+        }
+        None => (None, None),
+    };
+
     let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
         controller_config.debug_log_max_bytes(),
@@ -576,10 +620,12 @@ fn main() -> ExitCode {
         Some(spawn_active_workers(
             &controller_config,
             &enabled_servers,
+            &live_configs,
             &states,
             &debug_logger,
             &telemetry_store,
             &active_mqtt_config,
+            &webhook_dispatcher,
         ))
     };
 
@@ -595,6 +641,18 @@ fn main() -> ExitCode {
                 if start_instant.elapsed() >= limit {
                     stop_requested.store(true, Ordering::SeqCst);
                     break;
+                }
+            }
+
+            if let Some(watch_dur) = config_watch_interval {
+                if last_config_check.elapsed() >= watch_dur {
+                    last_config_check = Instant::now();
+                    try_hot_reload_config(
+                        &config_path,
+                        &mut last_config_text,
+                        &live_configs,
+                        &telemetry_store,
+                    );
                 }
             }
 
@@ -619,6 +677,16 @@ fn main() -> ExitCode {
                         "HA FAILOVER: primary unhealthy for >= {}s — promoting to ACTIVE fan control",
                         controller_config.ha.failover_after_seconds
                     ));
+                    if let Some(ref wh) = webhook_dispatcher {
+                        wh.send(AlertEvent {
+                            event_key: "ha-failover".to_string(),
+                            level: "warn".to_string(),
+                            server: "ha-coordinator".to_string(),
+                            title: "Dell Fan Controller: HA Failover Active".to_string(),
+                            message: "Primary controller unreachable — standby promoted to ACTIVE fan control.".to_string(),
+                            bypass_cooldown: true,
+                        });
+                    }
                     if let Ok(mut map) = states.lock() {
                         for s in enabled_servers.iter() {
                             map.insert(s.name.clone(), initial_state(s));
@@ -627,10 +695,12 @@ fn main() -> ExitCode {
                     active_workers = Some(spawn_active_workers(
                         &controller_config,
                         &enabled_servers,
+                        &live_configs,
                         &states,
                         &debug_logger,
                         &telemetry_store,
                         &active_mqtt_config,
+                        &webhook_dispatcher,
                     ));
                 }
                 HaTransition::DemoteToStandby => {
@@ -638,6 +708,16 @@ fn main() -> ExitCode {
                         "HA FAILBACK: primary healthy for >= {}s — yielding back to HOT STANDBY",
                         controller_config.ha.failback_delay_seconds
                     ));
+                    if let Some(ref wh) = webhook_dispatcher {
+                        wh.send(AlertEvent {
+                            event_key: "ha-failback".to_string(),
+                            level: "info".to_string(),
+                            server: "ha-coordinator".to_string(),
+                            title: "Dell Fan Controller: HA Failback Complete".to_string(),
+                            message: "Primary controller recovered — standby yielded cleanly back to HOT STANDBY.".to_string(),
+                            bypass_cooldown: true,
+                        });
+                    }
                     if let Some(workers) = active_workers.take() {
                         // Do NOT publish MQTT offline or run IPMI shutdown-safety on failback:
                         // Primary is already healthy and actively managing iDRACs.
@@ -668,7 +748,7 @@ fn main() -> ExitCode {
             wait_interruptible(sleep_dur, &stop_requested, &wake_pair);
         }
     } else {
-        // Standalone / Primary coordinator loop: waits for SIGTERM/SIGINT or max_runtime_minutes.
+        // Standalone / Primary coordinator loop: handles zero-downtime config hot-reload and runtime limit.
         while !stop_requested.load(Ordering::SeqCst) {
             if let Some(limit) = max_runtime {
                 if start_instant.elapsed() >= limit {
@@ -680,15 +760,25 @@ fn main() -> ExitCode {
                     }
                     break;
                 }
-                let remaining = limit.saturating_sub(start_instant.elapsed());
-                wait_interruptible(
-                    remaining.min(Duration::from_secs(1)),
-                    &stop_requested,
-                    &wake_pair,
-                );
-            } else {
-                wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
             }
+            if let Some(watch_dur) = config_watch_interval {
+                if last_config_check.elapsed() >= watch_dur {
+                    last_config_check = Instant::now();
+                    try_hot_reload_config(
+                        &config_path,
+                        &mut last_config_text,
+                        &live_configs,
+                        &telemetry_store,
+                    );
+                }
+            }
+            let sleep_dur = match max_runtime {
+                Some(limit) => limit
+                    .saturating_sub(start_instant.elapsed())
+                    .min(Duration::from_secs(1)),
+                None => Duration::from_secs(2),
+            };
+            wait_interruptible(sleep_dur, &stop_requested, &wake_pair);
         }
     }
 
@@ -699,10 +789,19 @@ fn main() -> ExitCode {
 
     if was_actively_controlling {
         let final_states = states.lock().map(|g| g.clone()).unwrap_or_default();
+        let current_servers: Vec<ServerConfig> = live_configs
+            .read()
+            .map(|map| {
+                enabled_servers
+                    .iter()
+                    .map(|s| map.get(&s.name).cloned().unwrap_or_else(|| s.clone()))
+                    .collect()
+            })
+            .unwrap_or_else(|_| (*enabled_servers).clone());
         let shutdown_runner = IpmitoolRunner::default();
         apply_shutdown_safety_parallel(
             &shutdown_runner,
-            &enabled_servers,
+            &current_servers,
             &final_states,
             controller_config.command_timeout_seconds,
         );
@@ -713,7 +812,55 @@ fn main() -> ExitCode {
     if let Some(handle) = web_handle {
         let _ = handle.join();
     }
+    if let Some(handle) = webhook_handle {
+        let _ = handle.join();
+    }
     ExitCode::SUCCESS
+}
+
+fn try_hot_reload_config(
+    config_path: &Path,
+    last_config_text: &mut String,
+    live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
+    telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
+) {
+    let Ok(new_text) = std::fs::read_to_string(config_path) else {
+        return;
+    };
+    if new_text == *last_config_text {
+        return;
+    }
+    *last_config_text = new_text;
+
+    match load_config(config_path) {
+        Ok((_new_ctrl, new_servers)) => {
+            let mut updated_list = Vec::new();
+            if let Ok(mut map) = live_configs.write() {
+                for srv in new_servers {
+                    if srv.enabled && map.contains_key(&srv.name) {
+                        map.insert(srv.name.clone(), srv.clone());
+                        updated_list.push(srv);
+                    }
+                }
+            }
+            if !updated_list.is_empty() {
+                log_line(&format!(
+                    "Config hot-reload applied in-place for {} server(s) (zero downtime).",
+                    updated_list.len()
+                ));
+                if let Some(ref store) = telemetry_store {
+                    if let Ok(mut guard) = store.write() {
+                        guard.apply_hot_reload_configs(&updated_list, now_epoch_seconds());
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log_line(&format!(
+                "Warning: config hot-reload rejected (keeping active config): {err}"
+            ));
+        }
+    }
 }
 
 struct ActiveWorkers {
@@ -743,13 +890,16 @@ impl ActiveWorkers {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_active_workers(
     controller_config: &ControllerConfig,
     enabled_servers: &Arc<Vec<ServerConfig>>,
+    live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     active_mqtt_config: &Option<MqttConfig>,
+    webhook_dispatcher: &Option<WebhookDispatcher>,
 ) -> ActiveWorkers {
     let cycle_stop = Arc::new(AtomicBool::new(false));
     let cycle_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -781,31 +931,40 @@ fn spawn_active_workers(
     };
 
     let mut worker_handles = Vec::with_capacity(server_count);
-    for (idx, server) in enabled_servers.iter().cloned().enumerate() {
+    for (idx, initial_server) in enabled_servers.iter().cloned().enumerate() {
         let stop = Arc::clone(&cycle_stop);
         let wake = Arc::clone(&cycle_wake);
         let runner = Arc::clone(&loop_runner);
         let logger = Arc::clone(debug_logger);
+        let shared_configs = Arc::clone(live_configs);
         let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
-        // Micro-stagger startup-init (250ms per host) so initial protection is near-instant,
-        // then apply full phase offset after tick 0 so steady-state ipmitool forks never burst in lockstep.
+        let webhooks = webhook_dispatcher.clone();
         let startup_micro_stagger = Duration::from_millis((idx as u64).saturating_mul(250));
         let steady_phase_offset =
             Duration::from_secs((idx as u64).saturating_mul(stagger_step_secs));
 
         worker_handles.push(std::thread::spawn(move || {
-            let mut local_state = initial_state(&server);
+            let server_name = initial_server.name.clone();
+            let mut local_state = initial_state(&initial_server);
             let mut consecutive_errors: u32 = 0;
+            let mut in_emergency = false;
+            let mut ticks_completed: u64 = 0;
             let mut first_cycle = true;
-            let host_timeout = server.effective_timeout(default_timeout);
 
             if !startup_micro_stagger.is_zero() {
                 wait_interruptible(startup_micro_stagger, &stop, &wake);
             }
 
             while !stop.load(Ordering::SeqCst) {
+                let server = shared_configs
+                    .read()
+                    .ok()
+                    .and_then(|map| map.get(&server_name).cloned())
+                    .unwrap_or_else(|| initial_server.clone());
+                let host_timeout = server.effective_timeout(default_timeout);
+
                 let now = now_epoch_seconds();
                 let mut tmp_logger = DebugLogger::buffered();
                 let cycle_res = control_server_with_snapshot(
@@ -825,14 +984,82 @@ fn spawn_active_workers(
                     Ok((next_state, snapshot)) => {
                         if consecutive_errors > 0 {
                             log_line(&format!(
-                                "[{}] recovered after {consecutive_errors} consecutive IPMI error(s)",
-                                server.name
+                                "[{server_name}] recovered after {consecutive_errors} consecutive IPMI error(s)"
                             ));
+                            if consecutive_errors >= 3 {
+                                if let Some(ref wh) = webhooks {
+                                    wh.send(AlertEvent {
+                                        event_key: "ipmi-outage".to_string(),
+                                        level: "info".to_string(),
+                                        server: server_name.clone(),
+                                        title: format!("[{server_name}] iDRAC Recovered"),
+                                        message: format!("IPMI communication recovered after {consecutive_errors} failed polls."),
+                                        bypass_cooldown: true,
+                                    });
+                                }
+                            }
                             consecutive_errors = 0;
                         }
+
+                        // Webhook alerts for emergency enter/exit and RPM-guard reasserts
+                        let now_emerg = snapshot.mode == "dell-dynamic"
+                            || snapshot.reason.contains("emergency");
+                        if now_emerg && !in_emergency {
+                            in_emergency = true;
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "thermal-emergency".to_string(),
+                                    level: "crit".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] Thermal Emergency"),
+                                    message: format!(
+                                        "CPU reached {}C (threshold {}C); mode={} reason={}",
+                                        snapshot.cpu_temp_c.unwrap_or(0),
+                                        server.emergency_threshold_c,
+                                        snapshot.mode,
+                                        snapshot.reason
+                                    ),
+                                    bypass_cooldown: false,
+                                });
+                            }
+                        } else if !now_emerg && in_emergency {
+                            in_emergency = false;
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "thermal-emergency".to_string(),
+                                    level: "info".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] Thermal Emergency Cleared"),
+                                    message: format!(
+                                        "CPU cooled to {}C; returned to static {}%.",
+                                        snapshot.cpu_temp_c.unwrap_or(0),
+                                        snapshot.fan_pct
+                                    ),
+                                    bypass_cooldown: true,
+                                });
+                            }
+                        }
+                        if snapshot.reason.contains("rpm-guard-reassert") {
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "rpm-guard".to_string(),
+                                    level: "warn".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] RPM Guard Reasserted"),
+                                    message: format!(
+                                        "Chassis fan RPM ({}) exceeded guard ({}); static {}% reasserted.",
+                                        snapshot.max_fan_rpm.unwrap_or(0),
+                                        server.max_fan_rpm_guard.unwrap_or(0),
+                                        snapshot.fan_pct
+                                    ),
+                                    bypass_cooldown: false,
+                                });
+                            }
+                        }
+
                         local_state = next_state.clone();
                         if let Ok(mut map) = shared_states.lock() {
-                            map.insert(server.name.clone(), next_state);
+                            map.insert(server_name.clone(), next_state);
                         }
                         let buffered = tmp_logger.take_buffered();
                         let log_writable = if let Ok(mut log_guard) = logger.lock() {
@@ -845,21 +1072,37 @@ fn spawn_active_workers(
                         };
                         if let Some(ref pub_handle) = mqtt_pub {
                             pub_handle.publish_tick(
-                                &server.name,
+                                &server_name,
                                 &snapshot,
                                 server.emergency_threshold_c,
                             );
                         }
+                        ticks_completed = ticks_completed.saturating_add(1);
                         if let Some(ref store) = telemetry {
                             if let Ok(mut guard) = store.write() {
                                 guard.debug_log_writable = log_writable;
-                                guard.record_tick(&server.name, snapshot, now);
+                                guard.record_tick(&server_name, snapshot, now);
+                                if ticks_completed == 1 || ticks_completed % 10 == 0 {
+                                    guard.refresh_curve_advice(&server);
+                                }
                             }
                         }
                     }
                     Err(err) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         mark_state_for_reinit(&mut local_state);
+                        if consecutive_errors == 3 {
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "ipmi-outage".to_string(),
+                                    level: "crit".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] iDRAC Unreachable"),
+                                    message: "3 consecutive IPMI poll failures; retrying in background.".to_string(),
+                                    bypass_cooldown: false,
+                                });
+                            }
+                        }
                         if consecutive_errors <= 3 || consecutive_errors % 10 == 0 {
                             let note = if consecutive_errors >= 3 {
                                 format!(
@@ -868,21 +1111,21 @@ fn spawn_active_workers(
                             } else {
                                 String::new()
                             };
-                            log_line(&format!("[{}] error={err}{note}", server.name));
+                            log_line(&format!("[{server_name}] error={err}{note}"));
                         }
                         let log_writable = if let Ok(mut log_guard) = logger.lock() {
-                            log_guard.write_error_event(&server.name, &err);
+                            log_guard.write_error_event(&server_name, &err);
                             log_guard.is_writable()
                         } else {
                             true
                         };
                         if let Some(ref pub_handle) = mqtt_pub {
-                            pub_handle.publish_error(&server.name);
+                            pub_handle.publish_error(&server_name);
                         }
                         if let Some(ref store) = telemetry {
                             if let Ok(mut guard) = store.write() {
                                 guard.debug_log_writable = log_writable;
-                                guard.record_error(&server.name, &err, now);
+                                guard.record_error(&server_name, &err, now);
                             }
                         }
                     }

@@ -1,12 +1,17 @@
+use dell_multi_fan_controller::advisor::{
+    compute_curve_advice, estimate_cooling_gain_c_per_pct, to_fan_bands, ThermalSample,
+};
 use dell_multi_fan_controller::config::{
-    load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControllerConfig,
-    DebugLogMode, FanBand, HaConfig, HaRole, MqttConfig, SecretString, ServerConfig,
+    load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControlStrategy,
+    ControllerConfig, DebugLogMode, FanBand, HaConfig, HaRole, MqttConfig, PidConfig, SecretString,
+    ServerConfig, WebhookConfig, WebhookFormat,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, apply_shutdown_safety_parallel, apply_shutdown_safety_with_states,
-    build_hunting_suggestion, control_server, control_server_with_snapshot, effective_damping,
-    initial_state, mark_state_for_reinit, maybe_change_band, rotated_log_path, ControlMode,
-    DebugLogger, ServerState,
+    apply_inlet_boost, apply_shutdown_safety, apply_shutdown_safety_parallel,
+    apply_shutdown_safety_with_states, build_hunting_suggestion, compute_pid_fan_pct,
+    control_server, control_server_with_snapshot, effective_damping, effective_predictive_temp,
+    initial_state, mark_state_for_reinit, maybe_change_band, rotated_log_path, update_temp_slope,
+    ControlMode, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
@@ -24,6 +29,7 @@ use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
     build_demo_fixture, route_request, spawn_web_server, WebContext,
 };
+use dell_multi_fan_controller::webhooks::{post_webhook, spawn_webhook_dispatcher, AlertEvent};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -130,6 +136,11 @@ fn make_server() -> ServerConfig {
         command_timeout_seconds: None,
         max_step_down_bands: None,
         auto_damp_hunting: true,
+        predictive_lead_seconds: 0,
+        inlet_temp_boost_threshold_c: None,
+        inlet_fan_offset_pct: 5,
+        control_strategy: ControlStrategy::Curve,
+        pid: None,
         fan_curve: vec![
             FanBand {
                 temp_gte_c: 0,
@@ -1075,8 +1086,10 @@ fn make_controller_config() -> ControllerConfig {
         debug_log_mode: DebugLogMode::All,
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:0".to_string(),
+        config_watch_seconds: 0,
         mqtt: None,
         ha: HaConfig::default(),
+        webhooks: Vec::new(),
     }
 }
 
@@ -2496,4 +2509,349 @@ fn test_summarize_log_sliding_window_prevents_false_hunting_and_formats_standby_
         md.contains("| Safety events | `0 emergency`, `0 RPM-guard reasserts` |\n\n- **Sanitized curve profile:**"),
         "expected blank line between table and profile on 0-active host:\n{md}"
     );
+}
+
+#[test]
+fn test_predictive_dt_dt_preemptively_steps_up_on_fast_spike_and_stays_quiet_when_flat() {
+    let mut srv = make_server();
+    srv.predictive_lead_seconds = 30;
+    // Curve: 0C->10%, 55C->15%, 65C->25%
+
+    let mut logger = DebugLogger::new(None);
+    // 1. Startup steady at 45C (Band 0, 10%)
+    let mock1 = MockIpmi::from_outputs(&[
+        "Temp | 0Eh | ok | 3.1 | 45 degrees C\n",
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let (st1, _) =
+        control_server_with_snapshot(&mock1, &srv, &initial_state(&srv), 20, &mut logger, 1000.0)
+            .unwrap();
+    assert_eq!(st1.band_index, 0);
+
+    // 2. Rapid spike 45C -> 53C in 30s (+16C/min -> EMA 0.4 * 16 = +6.4C/min -> +3C lead -> 56C >= 55C -> Band 1!)
+    let mock2 = MockIpmi::from_outputs(&[
+        "Temp | 0Eh | ok | 3.1 | 53 degrees C\n",
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let (st2, snap2) =
+        control_server_with_snapshot(&mock2, &srv, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert_eq!(st2.band_index, 1);
+    assert_eq!(st2.fan_pct, 15);
+    assert_eq!(snap2.reason, "predictive band up");
+    assert!(snap2.temp_slope_c_per_min > 5.0);
+
+    // Direct helper check: flat or cooling slope never adds lead boost
+    assert_eq!(effective_predictive_temp(53, 0.0, 30), 53);
+    assert_eq!(effective_predictive_temp(53, -4.0, 30), 53);
+    assert_eq!(update_temp_slope(&st1, 45, 1030.0), 0.0);
+}
+
+#[test]
+fn test_inlet_temp_boost_raises_fan_floor_and_releases_when_ambient_cools() {
+    let mut srv = make_server();
+    srv.inlet_temp_boost_threshold_c = Some(30);
+    srv.inlet_fan_offset_pct = 6;
+    let mut logger = DebugLogger::new(None);
+
+    // Hot room (Inlet 32C >= 30C) while CPU is cool (42C -> Band 0 base 10% + 6% = 16%)
+    let hot_room_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 32 degrees C
+Temp             | 0Eh | ok  |  3.1 | 42 degrees C
+";
+    let mock_hot = MockIpmi::from_outputs(&[hot_room_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let (st_hot, snap_hot) = control_server_with_snapshot(
+        &mock_hot,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    assert_eq!(st_hot.fan_pct, 16);
+    assert!(snap_hot.inlet_boost_active);
+    assert!(snap_hot.reason.contains("inlet-boost"));
+
+    // Room cools back down (Inlet 24C < 30C) -> returns cleanly to 10%
+    let cool_room_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 24 degrees C
+Temp             | 0Eh | ok  |  3.1 | 42 degrees C
+";
+    let mock_cool = MockIpmi::from_outputs(&[cool_room_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let (st_cool, snap_cool) =
+        control_server_with_snapshot(&mock_cool, &srv, &st_hot, 20, &mut logger, 1030.0).unwrap();
+    assert_eq!(st_cool.fan_pct, 10);
+    assert!(!snap_cool.inlet_boost_active);
+
+    // Clamps cleanly at 100%
+    assert_eq!(apply_inlet_boost(&srv, 98, Some(35)), (100, true));
+}
+
+#[test]
+fn test_bounded_pid_mode_smoothly_tracks_target_temp_within_bounds() {
+    let pid = PidConfig {
+        target_temp_c: 58,
+        min_fan_pct: 12,
+        max_fan_pct: 55,
+        deadband_c: 2,
+        kp: 1.2,
+        ki: 0.04,
+        kd: 0.35,
+        max_step_up_pct: 8,
+        max_step_down_pct: 2,
+    };
+    let mut srv = make_server();
+    srv.control_strategy = ControlStrategy::Pid;
+    srv.pid = Some(pid.clone());
+    srv.fan_curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 12,
+        },
+        FanBand {
+            temp_gte_c: 72,
+            fan_pct: 55,
+        },
+    ];
+    let mut logger = DebugLogger::new(None);
+
+    // 1. Startup at 50C (below 58C target) -> starts at min_fan_pct (12%)
+    let m1 = MockIpmi::from_outputs(&[
+        "Temp | 0Eh | ok | 3.1 | 50 degrees C\n",
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let (st1, snap1) =
+        control_server_with_snapshot(&m1, &srv, &initial_state(&srv), 20, &mut logger, 1000.0)
+            .unwrap();
+    assert_eq!(st1.fan_pct, 12);
+    assert_eq!(snap1.reason, "startup-init");
+
+    // 2. Inside deadband (59C, within 58 +/- 2C) -> holds steady at 12%
+    let (pct_hold, _, reason_hold) = compute_pid_fan_pct(&pid, &st1, 59, 0.0, 30.0);
+    assert_eq!(pct_hold, 12);
+    assert_eq!(reason_hold, "pid-hold");
+
+    // 3. Hotter than target (64C -> +6C error) -> smoothly steps up (capped by max_step_up_pct=8)
+    let m2 = MockIpmi::from_outputs(&[
+        "Temp | 0Eh | ok | 3.1 | 64 degrees C\n",
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let (st2, snap2) =
+        control_server_with_snapshot(&m2, &srv, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert!(st2.fan_pct > 12 && st2.fan_pct <= 20);
+    assert_eq!(snap2.reason, "pid-up");
+
+    // 4. Cool well below target (46C) -> steps down gently by at most max_step_down_pct (2%)
+    let (pct_down, _, reason_down) = compute_pid_fan_pct(&pid, &st2, 46, -1.0, 30.0);
+    assert_eq!(reason_down, "pid-down");
+    assert_eq!(st2.fan_pct - pct_down, 2);
+}
+
+#[test]
+fn test_curve_advisor_learns_cooling_gain_and_emits_safe_5_band_curve() {
+    let srv = make_server(); // floor = 10%, emergency = 72C
+    let mut samples = Vec::new();
+    // Simulate realistic cooling physics: +5% fan drops CPU ~3C two ticks later
+    for cycle in 0..8 {
+        let base_c = 48 + (cycle % 3) * 2;
+        samples.push(ThermalSample {
+            cpu_temp_c: base_c + 4,
+            inlet_temp_c: Some(23),
+            fan_pct: 10,
+        });
+        samples.push(ThermalSample {
+            cpu_temp_c: base_c + 4,
+            inlet_temp_c: Some(23),
+            fan_pct: 18,
+        });
+        samples.push(ThermalSample {
+            cpu_temp_c: base_c,
+            inlet_temp_c: Some(23),
+            fan_pct: 18,
+        });
+    }
+
+    let gain = estimate_cooling_gain_c_per_pct(&samples).expect("expected cooling gain estimate");
+    assert!(gain > 0.2 && gain < 1.5, "unexpected gain: {gain}");
+
+    let advice = compute_curve_advice(&srv, &samples).expect("expected curve advice");
+    assert_eq!(advice.suggested_curve.len(), 5);
+    assert_eq!(advice.suggested_curve[0].temp_gte_c, 0);
+    // Must never lower the user's configured floor (10%)
+    assert_eq!(advice.suggested_curve[0].fan_pct, 10);
+    // Must be strictly ascending temperatures and duties
+    let bands = to_fan_bands(&advice);
+    for pair in bands.windows(2) {
+        assert!(pair[1].temp_gte_c > pair[0].temp_gte_c);
+        assert!(pair[1].fan_pct > pair[0].fan_pct);
+    }
+    assert!(advice.suggested_json.starts_with('['));
+}
+
+#[test]
+fn test_telemetry_hot_reload_updates_curve_without_losing_history() {
+    let srv = make_server();
+    let ctrl = make_controller_config();
+    let mut telemetry = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_, snap) =
+        control_server_with_snapshot(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1010.0)
+            .unwrap();
+    telemetry.record_tick(&srv.name, snap, 1010.0);
+    assert_eq!(telemetry.servers[0].history.len(), 1);
+
+    let mut updated = srv.clone();
+    updated.hysteresis_down_c = 4;
+    updated.fan_curve.push(FanBand {
+        temp_gte_c: 70,
+        fan_pct: 40,
+    });
+    telemetry.apply_hot_reload_configs(&[updated], 1020.0);
+
+    // History preserved, curve updated in-place, reload timeline event recorded
+    assert_eq!(telemetry.servers[0].history.len(), 1);
+    assert_eq!(telemetry.servers[0].hysteresis_down_c, 4);
+    assert_eq!(telemetry.servers[0].fan_curve.len(), 4);
+    assert!(telemetry
+        .events
+        .iter()
+        .any(|e| e.reason == "config-hot-reload"));
+}
+
+#[test]
+fn test_webhook_live_http_post_formats_cooldown_and_token_header() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server_handle = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).unwrap_or(0);
+            received.push(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+        }
+        received
+    });
+
+    let hook = WebhookConfig {
+        name: "test-hook".to_string(),
+        enabled: true,
+        url: format!("http://127.0.0.1:{port}/alerts"),
+        format: WebhookFormat::Gotify,
+        cooldown_seconds: 300,
+        timeout_seconds: 3,
+        auth_header: None,
+        token: Some(SecretString::new("gotify-secret-tok")),
+    };
+
+    // Direct synchronous POST check
+    let status = post_webhook(
+        &hook,
+        &AlertEvent {
+            event_key: "thermal-emergency".to_string(),
+            level: "crit".to_string(),
+            server: "compute-1u-01".to_string(),
+            title: "Emergency".to_string(),
+            message: "CPU hit 76C".to_string(),
+            bypass_cooldown: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(status, 200);
+
+    // Background dispatcher cooldown check: 2 identical alerts inside cooldown -> only 1 delivered!
+    let stop = Arc::new(AtomicBool::new(false));
+    let (dispatcher, handle) = spawn_webhook_dispatcher(vec![hook], Arc::clone(&stop)).unwrap();
+    let ev = AlertEvent {
+        event_key: "rpm-guard".to_string(),
+        level: "warn".to_string(),
+        server: "compute-1u-01".to_string(),
+        title: "RPM Guard".to_string(),
+        message: "RPM > 9000".to_string(),
+        bypass_cooldown: false,
+    };
+    dispatcher.send(ev.clone());
+    dispatcher.send(ev); // suppressed by 300s cooldown
+    std::thread::sleep(Duration::from_millis(300));
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+
+    let received = server_handle.join().unwrap();
+    assert_eq!(received.len(), 2);
+    assert!(received[0].contains("X-Gotify-Key: gotify-secret-tok"));
+    assert!(received[0].contains("\"priority\":8"));
+    assert!(received[1].contains("\"priority\":5"));
+}
+
+#[test]
+fn test_v17_config_parsing_pid_predictive_inlet_and_webhooks() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("v17.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "config_watch_seconds": 10,
+            "webhooks": [{
+                "name": "lan-ntfy",
+                "enabled": true,
+                "url": "http://192.0.2.60:8080/dell-fans",
+                "format": "ntfy",
+                "token_env": "NTFY_TOK"
+            }],
+            "servers": [{
+                "name": "pid-server",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "control_strategy": "pid",
+                "predictive_lead_seconds": 30,
+                "inlet_temp_boost_threshold_c": 30,
+                "inlet_fan_offset_pct": 8,
+                "pid": {
+                    "target_temp_c": 58,
+                    "min_fan_pct": 12,
+                    "max_fan_pct": 55
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (ctrl, servers) = load_config_with_env(&cfg_path, |k| {
+        if k == "NTFY_TOK" {
+            Some("Bearer tok123".to_string())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    assert_eq!(ctrl.config_watch_seconds, 10);
+    assert_eq!(ctrl.webhooks.len(), 1);
+    assert_eq!(ctrl.webhooks[0].format, WebhookFormat::Ntfy);
+    assert_eq!(servers[0].control_strategy, ControlStrategy::Pid);
+    assert_eq!(servers[0].predictive_lead_seconds, 30);
+    assert_eq!(servers[0].inlet_temp_boost_threshold_c, Some(30));
+    assert_eq!(servers[0].inlet_fan_offset_pct, 8);
+    // Synthesized 2-band fallback curve when fan_curve omitted in PID mode
+    assert_eq!(servers[0].fan_curve.len(), 2);
+    assert_eq!(servers[0].fan_curve[0].fan_pct, 12);
+    assert_eq!(servers[0].fan_curve[1].fan_pct, 55);
 }

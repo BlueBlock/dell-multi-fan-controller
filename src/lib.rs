@@ -1,3 +1,4 @@
+pub mod advisor;
 pub mod config;
 pub mod controller;
 pub mod ha;
@@ -7,3 +8,4 @@ pub mod probe;
 pub mod summary;
 pub mod telemetry;
 pub mod web;
+pub mod webhooks;
