@@ -6,6 +6,9 @@ services:
     image: dell-multi-fan-controller:latest
     container_name: dell-multi-fan-controller
     restart: unless-stopped
+    # Built-in read-only Web UI (enabled by default; set WEB_UI_ENABLED=false or remove ports to disable).
+    ports:
+      - "8080:8080"
     # Uncomment host networking if your Docker bridge cannot route UDP 623 to your iDRAC subnet.
     # network_mode: host
     logging:
@@ -15,6 +18,8 @@ services:
         max-file: "3"
     environment:
       CONFIG_PATH: /app/config/servers.json
+      # WEB_UI_ENABLED: "true"
+      # WEB_UI_BIND: "0.0.0.0:8080"
       # Recommended: pass iDRAC credentials via environment variables (referenced by idrac_password_env)
       # IDRAC_PW_COMPUTE_01: "replace-with-secret"
       # IDRAC_PW_STORAGE_01: "replace-with-secret"

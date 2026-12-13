@@ -5,6 +5,7 @@ RUN apk add --no-cache musl-dev
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY web ./web
 
 RUN cargo build --release --locked
 
@@ -19,6 +20,8 @@ COPY --from=builder /build/target/release/dell-multi-fan-controller /usr/local/b
 
 WORKDIR /app
 ENV CONFIG_PATH=/app/config/servers.json
+
+EXPOSE 8080
 
 USER appuser
 

@@ -4,6 +4,20 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-13
+
+### Added
+- **Built-in, zero-dependency Rust Web UI (`src/web.rs`, `src/telemetry.rs`, `web/index.html`):**
+  - Enabled by default on `0.0.0.0:8080`, and cleanly disableable (`web_ui_enabled: false`, `WEB_UI_ENABLED=false`, or `--no-web-ui`) so zero ports or threads are opened for ultra-lightweight headless setups.
+  - **Dark Mode by default + Light Mode toggle** (persisted in `localStorage`), zero external CDN/JS dependencies (100% offline-capable).
+  - **Graphical animated SVG fan array:** renders an individual spinning rotor + RPM guard ring for every chassis fan reported by iDRAC, scaled dynamically to live RPM.
+  - **Interactive SVG fan curve & history charts:** stepped curve plot with live operating point, plus `15m`/`1h`/`6h`/`24h` hoverable CPU/inlet/fan-duty history charts pre-seeded from JSONL logs on startup.
+  - **Active warnings banner & filterable event timeline:** flags emergencies, RPM-guard reasserts, possible band hunting, IPMI errors, and unwritable log paths.
+  - **One-click "Review & Submit to GitHub" modal:** generates scrubbed hardware probe or tuning summary Markdown right in the browser, requires explicit user review/approval, and opens a pre-filled GitHub issue (with clipboard copy fallback and zero stored GitHub tokens).
+  - **Strictly read-only & screenshot-safe:** `GET`/`HEAD` only (`405` on mutations), never exposes iDRAC IPs, usernames, or passwords in API responses.
+- **`--demo-ui` mode:** preview and develop the Web UI locally with realistic simulated Dell PowerEdge servers without live iDRAC hardware.
+- **Tests:** Expanded to 36 unit & integration tests including HTTP routing, read-only enforcement, secret redaction, live `TcpListener` round-trip, and config toggles.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

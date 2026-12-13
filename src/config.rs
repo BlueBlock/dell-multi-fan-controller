@@ -88,6 +88,8 @@ pub struct ControllerConfig {
     pub debug_log_max_mb: u64,
     pub debug_log_max_files: u32,
     pub debug_log_mode: DebugLogMode,
+    pub web_ui_enabled: bool,
+    pub web_ui_bind: String,
 }
 
 impl ControllerConfig {
@@ -112,6 +114,10 @@ struct RawConfig {
     debug_log_max_files: i64,
     #[serde(default)]
     debug_log_mode: Option<String>,
+    #[serde(default = "default_true")]
+    web_ui_enabled: bool,
+    #[serde(default = "default_web_ui_bind")]
+    web_ui_bind: String,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -175,6 +181,10 @@ fn default_debug_log_max_mb() -> i64 {
 
 fn default_debug_log_max_files() -> i64 {
     3
+}
+
+fn default_web_ui_bind() -> String {
+    "0.0.0.0:8080".to_string()
 }
 
 fn default_true() -> bool {
@@ -388,6 +398,11 @@ where
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let web_ui_bind = raw.web_ui_bind.trim().to_string();
+    if web_ui_bind.is_empty() {
+        return Err("web_ui_bind cannot be empty".to_string());
+    }
+
     let controller_config = ControllerConfig {
         loop_interval_seconds: raw.loop_interval_seconds as u64,
         command_timeout_seconds: raw.command_timeout_seconds as u64,
@@ -396,6 +411,8 @@ where
         debug_log_max_mb: raw.debug_log_max_mb as u64,
         debug_log_max_files: raw.debug_log_max_files as u32,
         debug_log_mode,
+        web_ui_enabled: raw.web_ui_enabled,
+        web_ui_bind,
     };
 
     if raw.servers.is_empty() {

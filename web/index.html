@@ -1,0 +1,1526 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dell Multi-Fan Controller</title>
+<style>
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius-lg: 16px;
+  --radius-md: 12px;
+  --radius-sm: 8px;
+}
+
+html[data-theme="dark"] {
+  --bg: #070b14;
+  --bg-glow: radial-gradient(ellipse 80% 50% at 50% -15%, rgba(56, 189, 248, 0.14), transparent 70%);
+  --surface: #0f172a;
+  --surface-2: #162036;
+  --surface-3: #1e293b;
+  --border: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.25);
+  --text: #f1f5f9;
+  --text-muted: #94a3b8;
+  --text-dim: #64748b;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.15);
+  --crit: #fb7185;
+  --crit-soft: rgba(251, 113, 133, 0.16);
+  --purple: #a78bfa;
+  --purple-soft: rgba(167, 139, 250, 0.14);
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --fan-track: rgba(148, 163, 184, 0.16);
+  --fan-hub: #0f172a;
+  --chart-grid: rgba(148, 163, 184, 0.12);
+}
+
+html[data-theme="light"] {
+  --bg: #f1f5f9;
+  --bg-glow: radial-gradient(ellipse 80% 50% at 50% -15%, rgba(14, 165, 233, 0.12), transparent 70%);
+  --surface: #ffffff;
+  --surface-2: #f8fafc;
+  --surface-3: #e2e8f0;
+  --border: rgba(15, 23, 42, 0.1);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --text: #0f172a;
+  --text-muted: #475569;
+  --text-dim: #64748b;
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.12);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --crit: #e11d48;
+  --crit-soft: rgba(225, 29, 72, 0.12);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.12);
+  --shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+  --fan-track: rgba(15, 23, 42, 0.1);
+  --fan-hub: #ffffff;
+  --chart-grid: rgba(15, 23, 42, 0.08);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background: var(--bg);
+  background-image: var(--bg-glow);
+  background-attachment: fixed;
+  color: var(--text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.app-shell {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+}
+
+/* Header */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  margin-bottom: 20px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.brand-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+
+.brand-icon svg {
+  width: 24px;
+  height: 24px;
+  animation: spin 4.5s linear infinite;
+}
+
+.brand-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.brand-title h1 {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.brand-sub {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  display: inline-block;
+  box-shadow: 0 0 0 3px var(--ok-soft);
+  animation: pulse 2s ease-in-out infinite;
+}
+
+.live-dot.offline {
+  background: var(--crit);
+  box-shadow: 0 0 0 3px var(--crit-soft);
+  animation: none;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+}
+
+.badge-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(56,189,248,0.22); }
+.badge-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(52,211,153,0.25); }
+.badge-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251,191,36,0.28); }
+.badge-crit { background: var(--crit-soft); color: var(--crit); border-color: rgba(251,113,133,0.3); }
+.badge-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167,139,250,0.25); }
+.badge-muted { background: var(--surface-3); color: var(--text-muted); }
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+  font-family: var(--font-sans);
+}
+
+.btn:hover { background: var(--surface-3); border-color: var(--accent); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.btn-primary {
+  background: var(--accent);
+  color: #031525;
+  border-color: transparent;
+}
+.btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+
+.btn-sm { padding: 5px 10px; font-size: 0.76rem; }
+
+/* Warnings Banner */
+.warnings-banner {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.warnings-banner.visible { display: flex; }
+
+.alert-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 16px;
+  border-radius: var(--radius-md);
+  font-size: 0.85rem;
+  font-weight: 500;
+  border: 1px solid;
+}
+
+.alert-row.crit {
+  background: var(--crit-soft);
+  border-color: rgba(251, 113, 133, 0.35);
+  color: var(--crit);
+}
+
+.alert-row.warn {
+  background: var(--warn-soft);
+  border-color: rgba(251, 191, 36, 0.35);
+  color: var(--warn);
+}
+
+/* KPI Strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+
+.kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+
+.kpi-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.kpi-value {
+  font-size: 1.65rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+}
+
+.kpi-sub {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* Section Headers */
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 6px 0 14px;
+}
+
+.section-header h2 {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.range-pills {
+  display: inline-flex;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px;
+  gap: 2px;
+}
+
+.range-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.range-pill.active {
+  background: var(--accent);
+  color: #031525;
+}
+
+/* Server Grid */
+.servers-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
+  gap: 18px;
+  margin-bottom: 24px;
+}
+
+.server-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 20px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.server-card.state-crit { border-color: rgba(251, 113, 133, 0.45); }
+.server-card.state-warn { border-color: rgba(251, 191, 36, 0.4); }
+
+.server-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.server-name-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.server-name {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.server-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-top: 3px;
+  font-family: var(--font-mono);
+}
+
+/* Metrics Bar inside server card */
+.metrics-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.metric-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+
+.metric-box .label {
+  font-size: 0.69rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.metric-box .val {
+  font-size: 1.2rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  margin-top: 2px;
+}
+
+.metric-box .sub {
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  margin-top: 2px;
+  font-family: var(--font-mono);
+}
+
+.temp-bar {
+  height: 4px;
+  border-radius: 99px;
+  background: var(--surface-3);
+  margin-top: 6px;
+  overflow: hidden;
+}
+
+.temp-bar > div {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 0.4s ease;
+}
+
+/* Graphical Fan Array */
+.panel-box {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 13px 14px;
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 10px;
+}
+
+.fans-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 10px;
+}
+
+.fan-tile {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 6px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  text-align: center;
+  transition: border-color 0.2s ease, transform 0.15s ease;
+}
+
+.fan-tile:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+
+.fan-svg {
+  width: 58px;
+  height: 58px;
+}
+
+.fan-rotor {
+  transform-origin: 32px 32px;
+  animation: spin var(--spin-dur, 2s) linear infinite;
+}
+
+.fan-rotor.stopped {
+  animation: none;
+  opacity: 0.4;
+}
+
+.fan-rpm {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.fan-name {
+  font-size: 0.69rem;
+  color: var(--text-muted);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Charts Row */
+.charts-row {
+  display: grid;
+  grid-template-columns: 1fr 1.35fr;
+  gap: 12px;
+}
+
+.chart-wrap {
+  position: relative;
+  width: 100%;
+}
+
+.chart-svg {
+  width: 100%;
+  height: 168px;
+  display: block;
+}
+
+.chart-legend {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.chart-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  white-space: nowrap;
+  z-index: 10;
+  display: none;
+}
+
+/* Host warnings inline */
+.host-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-warn-pill {
+  font-size: 0.78rem;
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-warn-pill.crit { background: var(--crit-soft); border-color: rgba(251,113,133,0.3); color: var(--crit); }
+.host-warn-pill.warn { background: var(--warn-soft); border-color: rgba(251,191,36,0.3); color: var(--warn); }
+.host-warn-pill.info { background: var(--surface-3); border-color: var(--border); color: var(--text-muted); }
+
+/* Events Panel */
+.events-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 18px 20px;
+  box-shadow: var(--shadow);
+}
+
+.events-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 290px;
+  overflow-y: auto;
+  margin-top: 10px;
+}
+
+.event-row {
+  display: grid;
+  grid-template-columns: 148px 135px 150px 1fr;
+  gap: 10px;
+  align-items: center;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 0.79rem;
+}
+
+.event-ts { font-family: var(--font-mono); color: var(--text-dim); font-size: 0.74rem; }
+.event-host { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.event-detail { color: var(--text-muted); font-family: var(--font-mono); font-size: 0.75rem; }
+
+/* Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(4px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 100;
+}
+
+.modal-backdrop.open { display: flex; }
+
+.modal {
+  width: 100%;
+  max-width: 780px;
+  max-height: 90vh;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.modal-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.modal-head h3 { margin: 0; font-size: 1.05rem; }
+
+.modal-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal-tabs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.privacy-note {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-soft);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  color: var(--ok);
+  font-size: 0.81rem;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.field-group label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.input, .select, .textarea {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  padding: 8px 10px;
+  font-family: var(--font-sans);
+  font-size: 0.83rem;
+}
+
+.textarea {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  min-height: 230px;
+  resize: vertical;
+  line-height: 1.45;
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 0.83rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.check-row input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent); }
+
+.modal-foot {
+  padding: 14px 20px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.empty-note {
+  color: var(--text-dim);
+  font-size: 0.82rem;
+  text-align: center;
+  padding: 18px 8px;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.92); }
+}
+
+@media (max-width: 980px) {
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .servers-grid { grid-template-columns: 1fr; }
+  .charts-row { grid-template-columns: 1fr; }
+  .metrics-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .event-row { grid-template-columns: 1fr; gap: 4px; }
+  .form-row { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg viewBox="0 0 64 64" fill="currentColor">
+          <circle cx="32" cy="32" r="7"/>
+          <path d="M32 6c9 0 14 7 11 15-2 5-6 6-11 4-2-7-4-19 0-19z"/>
+          <path d="M58 32c0 9-7 14-15 11-5-2-6-6-4-11 7-2 19-4 19 0z"/>
+          <path d="M32 58c-9 0-14-7-11-15 2-5 6-6 11-4 2 7 4 19 0 19z"/>
+          <path d="M6 32c0-9 7-14 15-11 5 2 6 6 4 11-7 2-19 4-19 0z"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          <h1>dell-multi-fan-controller</h1>
+          <span class="badge badge-accent" id="version-badge">v--</span>
+          <span class="badge badge-purple" id="demo-badge" style="display:none">DEMO MODE</span>
+        </div>
+        <div class="brand-sub">
+          <span class="live-dot" id="live-dot"></span>
+          <span id="conn-label">Connecting...</span>
+          <span>·</span>
+          <span id="uptime-label">Uptime --</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="btn btn-primary" id="btn-contribute" title="Generate a scrubbed hardware or tuning report and submit to GitHub">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        Contribute Report
+      </button>
+      <button class="btn" id="btn-refresh" title="Refresh now">Refresh</button>
+      <button class="btn" id="btn-theme" title="Toggle Dark / Light theme">Light Mode</button>
+    </div>
+  </header>
+
+  <section class="warnings-banner" id="warnings-banner" aria-live="polite"></section>
+
+  <section class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Fleet Status</div>
+      <div class="kpi-value" id="kpi-fleet">--</div>
+      <div class="kpi-sub" id="kpi-fleet-sub">Waiting for telemetry...</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Peak CPU Temp</div>
+      <div class="kpi-value" id="kpi-temp">--</div>
+      <div class="kpi-sub" id="kpi-temp-sub">Across active hosts</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Peak Chassis Fan</div>
+      <div class="kpi-value" id="kpi-rpm">--</div>
+      <div class="kpi-sub" id="kpi-rpm-sub">Avg duty --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Active Warnings</div>
+      <div class="kpi-value" id="kpi-warn">0</div>
+      <div class="kpi-sub" id="kpi-warn-sub">Sweep every --s</div>
+    </div>
+  </section>
+
+  <div class="section-header">
+    <h2>Managed Dell PowerEdge Hosts</h2>
+    <div class="range-pills" id="range-pills" role="group" aria-label="History time window">
+      <button class="range-pill" data-mins="15">15m</button>
+      <button class="range-pill active" data-mins="60">1h</button>
+      <button class="range-pill" data-mins="360">6h</button>
+      <button class="range-pill" data-mins="1440">24h</button>
+    </div>
+  </div>
+
+  <section class="servers-grid" id="servers-grid">
+    <div class="empty-note">Loading live server telemetry...</div>
+  </section>
+
+  <section class="events-card">
+    <div class="section-header" style="margin:0">
+      <h2>Recent Fleet Events &amp; Warnings</h2>
+      <div class="range-pills" id="event-filters">
+        <button class="range-pill active" data-filter="all">All</button>
+        <button class="range-pill" data-filter="alerts">Warnings &amp; Errors</button>
+        <button class="range-pill" data-filter="bands">Band Changes</button>
+      </div>
+    </div>
+    <div class="events-list" id="events-list">
+      <div class="empty-note">No notable transitions recorded yet.</div>
+    </div>
+  </section>
+</div>
+
+<!-- Review & Submit to GitHub Modal -->
+<div class="modal-backdrop" id="report-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="modal-title">Review &amp; Submit Scrubbed Report to GitHub</h3>
+      <button class="btn btn-sm" id="btn-close-modal">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-tabs">
+        <button class="btn btn-sm btn-primary" id="tab-probe">Hardware Compatibility Probe</button>
+        <button class="btn btn-sm" id="tab-summary">History &amp; Tuning Summary</button>
+        <select class="select" id="probe-host-select" aria-label="Select host to probe"></select>
+        <button class="btn btn-sm" id="btn-generate-report">Generate Scrubbed Report</button>
+      </div>
+
+      <div class="privacy-note">
+        <strong>Privacy &amp; Safety Check:</strong> Reports are strictly read-only and automatically scrubbed of IPs, hostnames, Dell Service Tags, serial numbers, asset tags, MAC addresses, and credentials. Review and edit the Markdown below before opening GitHub.
+      </div>
+
+      <div class="form-row" id="probe-meta-fields">
+        <div class="field-group">
+          <label for="input-model">Dell PowerEdge Model</label>
+          <input class="input" id="input-model" placeholder="e.g. PowerEdge R730xd">
+        </div>
+        <div class="field-group">
+          <label for="input-idrac">iDRAC Generation &amp; Firmware</label>
+          <input class="input" id="input-idrac" placeholder="e.g. iDRAC8 2.86">
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="report-markdown">Scrubbed Markdown Preview (editable)</label>
+        <textarea class="textarea" id="report-markdown" placeholder="Click 'Generate Scrubbed Report' to populate..."></textarea>
+      </div>
+
+      <label class="check-row">
+        <input type="checkbox" id="chk-review-approved">
+        <span>I have reviewed the scrubbed report above and confirmed it contains no private IPs, credentials, Service Tags, or personal details.</span>
+      </label>
+    </div>
+    <div class="modal-foot">
+      <span id="modal-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" id="btn-copy-md">Copy Markdown</button>
+        <button class="btn btn-primary" id="btn-open-github" disabled>Open Pre-Filled GitHub Issue</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const REPO_URL = "https://github.com/BlueBlock/dell-multi-fan-controller";
+  let historyMinutes = 60;
+  let eventFilter = "all";
+  let latestStatus = null;
+  let latestEvents = [];
+  let historyCache = {};
+  let activeReportMode = "probe";
+  let refreshTimer = null;
+
+  // Theme initialization (Dark Mode default)
+  const savedTheme = localStorage.getItem("dmfc-theme") || "dark";
+  applyTheme(savedTheme);
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("dmfc-theme", theme);
+    const btn = document.getElementById("btn-theme");
+    if (btn) btn.textContent = theme === "dark" ? "Light Mode" : "Dark Mode";
+  }
+
+  document.getElementById("btn-theme").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme");
+    applyTheme(cur === "dark" ? "light" : "dark");
+  });
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatUptime(secs) {
+    if (!Number.isFinite(secs) || secs < 0) return "--";
+    const d = Math.floor(secs / 86400);
+    const h = Math.floor((secs % 86400) / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = Math.floor(secs % 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  function statusBadge(server) {
+    if (server.mode === "error") return `<span class="badge badge-crit">ERROR</span>`;
+    if (server.mode === "dell-dynamic" || server.reason.includes("emergency"))
+      return `<span class="badge badge-crit">EMERGENCY · ${esc(server.mode.toUpperCase())}</span>`;
+    if (server.mode === "skip") return `<span class="badge badge-muted">STANDBY</span>`;
+    if (server.mode === "static")
+      return `<span class="badge badge-ok">STATIC · BAND ${server.band_index}</span>`;
+    return `<span class="badge badge-accent">${esc(server.mode.toUpperCase())}</span>`;
+  }
+
+  function tempColor(temp, emerg) {
+    if (temp == null) return "var(--text-dim)";
+    if (temp >= emerg) return "var(--crit)";
+    if (temp >= emerg - 8) return "var(--warn)";
+    return "var(--accent)";
+  }
+
+  function fanColor(rpm, guard) {
+    const ref = guard || 14000;
+    const ratio = rpm / ref;
+    if (rpm === 0) return "var(--text-dim)";
+    if (guard && rpm > guard) return "var(--crit)";
+    if (ratio >= 0.8) return "var(--warn)";
+    if (ratio >= 0.5) return "var(--accent)";
+    return "var(--ok)";
+  }
+
+  function fanSpinDuration(rpm) {
+    if (!rpm || rpm <= 0) return "0s";
+    // Map 1000..15000 RPM smoothly to 2.4s..0.24s per visual revolution
+    const clamped = Math.max(800, Math.min(16000, rpm));
+    const dur = 2.6 - ((clamped - 800) / (16000 - 800)) * 2.34;
+    return `${dur.toFixed(2)}s`;
+  }
+
+  function renderFanTile(fan, guard) {
+    const color = fanColor(fan.rpm, guard);
+    const maxScale = guard ? Math.max(guard * 1.15, 10000) : 15000;
+    const pct = Math.min(1, Math.max(0, fan.rpm / maxScale));
+    const circumference = 2 * Math.PI * 28;
+    const dashOffset = (circumference * (1 - pct)).toFixed(1);
+    const stopped = fan.rpm <= 0;
+    const dur = fanSpinDuration(fan.rpm);
+    const guardTitle = guard
+      ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (${Math.round((fan.rpm / guard) * 100)}% of ${guard.toLocaleString()} RPM guard)`
+      : `${fan.name}: ${fan.rpm.toLocaleString()} RPM`;
+
+    return `
+      <div class="fan-tile" title="${esc(guardTitle)}">
+        <svg class="fan-svg" viewBox="0 0 64 64" aria-label="${esc(guardTitle)}">
+          <circle cx="32" cy="32" r="28" fill="none" stroke="var(--fan-track)" stroke-width="4.5"/>
+          <circle cx="32" cy="32" r="28" fill="none" stroke="${color}" stroke-width="4.5"
+            stroke-linecap="round" stroke-dasharray="${circumference.toFixed(1)}" stroke-dashoffset="${dashOffset}"
+            transform="rotate(-90 32 32)"/>
+          <g class="fan-rotor ${stopped ? "stopped" : ""}" style="--spin-dur:${dur}" fill="${color}">
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(51.4 32 32)"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(102.8 32 32)"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(154.3 32 32)"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(205.7 32 32)"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(257.1 32 32)"/>
+            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(308.6 32 32)"/>
+            <circle cx="32" cy="32" r="6.5" fill="var(--fan-hub)" stroke="${color}" stroke-width="2.2"/>
+            <circle cx="32" cy="32" r="2.2" fill="${color}"/>
+          </g>
+        </svg>
+        <div class="fan-rpm">${fan.rpm.toLocaleString()}</div>
+        <div class="fan-name">${esc(fan.name)}</div>
+      </div>`;
+  }
+
+  function renderCurveSvg(server) {
+    const W = 320, H = 168, padL = 34, padR = 14, padT = 14, padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const curve = server.fan_curve || [];
+    if (!curve.length) return `<div class="empty-note">No curve bands</div>`;
+
+    const minT = Math.min(25, curve[0].temp_gte_c > 0 ? curve[0].temp_gte_c - 10 : 25);
+    const maxT = Math.max(server.emergency_threshold_c + 10, curve[curve.length - 1].temp_gte_c + 12, 85);
+    const maxP = Math.max(100, ...curve.map(b => b.fan_pct));
+
+    const x = t => padL + ((Math.max(minT, Math.min(maxT, t)) - minT) / (maxT - minT)) * plotW;
+    const y = p => padT + plotH - (Math.max(0, Math.min(maxP, p)) / maxP) * plotH;
+
+    // Build stepped SVG path
+    let d = "";
+    for (let i = 0; i < curve.length; i++) {
+      const startT = i === 0 ? minT : curve[i].temp_gte_c;
+      const endT = i + 1 < curve.length ? curve[i + 1].temp_gte_c : maxT;
+      const x1 = x(startT), x2 = x(endT), yp = y(curve[i].fan_pct);
+      d += (i === 0 ? `M ${x1.toFixed(1)} ${yp.toFixed(1)}` : ` L ${x1.toFixed(1)} ${yp.toFixed(1)}`);
+      d += ` L ${x2.toFixed(1)} ${yp.toFixed(1)}`;
+    }
+    const areaD = `${d} L ${x(maxT).toFixed(1)} ${y(0).toFixed(1)} L ${x(minT).toFixed(1)} ${y(0).toFixed(1)} Z`;
+
+    const emergX = x(server.emergency_threshold_c);
+    const gridYs = [0, 25, 50, 75, 100];
+    const gridTs = [30, 45, 60, 75];
+
+    let liveMarker = "";
+    if (server.cpu_temp_c != null) {
+      const lx = x(server.cpu_temp_c);
+      const ly = y(server.fan_pct);
+      const col = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
+      liveMarker = `
+        <line x1="${lx.toFixed(1)}" y1="${padT}" x2="${lx.toFixed(1)}" y2="${padT + plotH}" stroke="${col}" stroke-dasharray="3 3" opacity="0.6"/>
+        <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="8" fill="${col}" opacity="0.22"/>
+        <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4.2" fill="${col}" stroke="var(--surface)" stroke-width="1.8"/>`;
+    }
+
+    return `
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${gridYs.map(p => `
+          <line x1="${padL}" y1="${y(p).toFixed(1)}" x2="${W - padR}" y2="${y(p).toFixed(1)}" stroke="var(--chart-grid)"/>
+          <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${p}%</text>
+        `).join("")}
+        ${gridTs.filter(t => t >= minT && t <= maxT).map(t => `
+          <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${t}°C</text>
+        `).join("")}
+        <rect x="${emergX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - emergX).toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+        <line x1="${emergX.toFixed(1)}" y1="${padT}" x2="${emergX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--crit)" stroke-dasharray="4 3" stroke-width="1.2"/>
+        <path d="${areaD}" fill="var(--accent-soft)"/>
+        <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round"/>
+        ${liveMarker}
+      </svg>`;
+  }
+
+  function renderHistorySvg(serverIndex, points) {
+    const W = 430, H = 168, padL = 34, padR = 34, padT = 14, padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.fan_pct != null);
+    if (valid.length < 2) {
+      return `<div class="empty-note" style="height:168px;display:grid;place-items:center">Collecting history points (${valid.length} sample${valid.length === 1 ? "" : "s"})...</div>`;
+    }
+
+    const temps = valid.flatMap(p => [p.cpu_temp_c, p.inlet_temp_c].filter(v => v != null));
+    const minT = Math.min(20, Math.floor((Math.min(...temps, 30) - 5) / 5) * 5);
+    const maxT = Math.max(80, Math.ceil((Math.max(...temps, 70) + 5) / 5) * 5);
+    const xIdx = i => padL + (i / (valid.length - 1)) * plotW;
+    const yT = t => padT + plotH - ((t - minT) / (maxT - minT)) * plotH;
+    const yP = p => padT + plotH - (Math.min(100, Math.max(0, p)) / 100) * plotH;
+
+    function buildPath(getter, yFn) {
+      let path = "";
+      let open = false;
+      valid.forEach((pt, idx) => {
+        const val = getter(pt);
+        if (val == null) { open = false; return; }
+        const cmd = open ? "L" : "M";
+        path += `${cmd} ${xIdx(idx).toFixed(1)} ${yFn(val).toFixed(1)} `;
+        open = true;
+      });
+      return path.trim();
+    }
+
+    const cpuPath = buildPath(p => p.cpu_temp_c, yT);
+    const inletPath = buildPath(p => p.inlet_temp_c, yT);
+    const fanPath = buildPath(p => p.fan_pct, yP);
+    const firstTime = (valid[0].ts || "").slice(11, 16);
+    const midTime = (valid[Math.floor(valid.length / 2)].ts || "").slice(11, 16);
+    const lastTime = (valid[valid.length - 1].ts || "").slice(11, 16);
+
+    const tTicks = [minT, Math.round((minT + maxT) / 2), maxT];
+    const pTicks = [0, 50, 100];
+
+    return `
+      <div class="chart-wrap" data-history-host="${serverIndex}">
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          ${tTicks.map(t => `
+            <line x1="${padL}" y1="${yT(t).toFixed(1)}" x2="${W - padR}" y2="${yT(t).toFixed(1)}" stroke="var(--chart-grid)"/>
+            <text x="${padL - 5}" y="${(yT(t) + 3).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="9" font-family="var(--font-mono)">${t}°</text>
+          `).join("")}
+          ${pTicks.map(p => `
+            <text x="${W - padR + 5}" y="${(yP(p) + 3).toFixed(1)}" text-anchor="start" fill="var(--purple)" font-size="9" font-family="var(--font-mono)">${p}%</text>
+          `).join("")}
+          <text x="${padL}" y="${H - 7}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(firstTime)}</text>
+          <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(midTime)}</text>
+          <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(lastTime)}</text>
+          ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.4" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
+          ${fanPath ? `<path d="${fanPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
+          ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
+        </svg>
+        <div class="chart-tooltip"></div>
+      </div>`;
+  }
+
+  function renderServerCard(server, nowEpoch) {
+    const hasCrit = (server.warnings || []).some(w => w.level === "crit");
+    const hasWarn = (server.warnings || []).some(w => w.level === "warn");
+    const cardState = hasCrit ? "state-crit" : hasWarn ? "state-warn" : "";
+
+    const tempPct = server.cpu_temp_c != null
+      ? Math.min(100, Math.max(5, Math.round((server.cpu_temp_c / (server.emergency_threshold_c + 5)) * 100)))
+      : 0;
+    const tCol = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
+
+    const dwellElapsed = server.last_change_epoch > 0 ? Math.max(0, Math.floor(nowEpoch - server.last_change_epoch)) : 0;
+    const dwellLeft = Math.max(0, server.min_step_hold_seconds - dwellElapsed);
+    const dwellText = server.mode === "static"
+      ? (dwellLeft > 0 ? `Dwell ${dwellLeft}s left` : `Dwell ready`)
+      : `Hold ${server.min_step_hold_seconds}s`;
+
+    const ambientLine = [
+      server.inlet_temp_c != null ? `Inlet ${server.inlet_temp_c}°C` : null,
+      server.exhaust_temp_c != null ? `Exhaust ${server.exhaust_temp_c}°C` : null,
+    ].filter(Boolean).join(" · ") || "No ambient sensors";
+
+    const fansHtml = (server.fans && server.fans.length)
+      ? `<div class="fans-grid">${server.fans.map(f => renderFanTile(f, server.max_fan_rpm_guard)).join("")}</div>`
+      : `<div class="empty-note">No fan RPM sensors reported on last sweep</div>`;
+
+    const warningsHtml = (server.warnings && server.warnings.length)
+      ? `<div class="host-warnings">${server.warnings.map(w => `
+          <div class="host-warn-pill ${esc(w.level)}">
+            <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
+          </div>`).join("")}</div>`
+      : "";
+
+    const histPoints = historyCache[server.index] || [];
+
+    return `
+      <article class="server-card ${cardState}" id="server-${server.index}">
+        <div class="server-head">
+          <div>
+            <div class="server-name-row">
+              <h3 class="server-name">${esc(server.name)}</h3>
+              ${statusBadge(server)}
+              ${server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
+            </div>
+            <div class="server-meta">
+              reason=${esc(server.reason)} · updated=${esc(server.last_updated_ts || "pending")}
+            </div>
+          </div>
+          <button class="btn btn-sm" data-probe-idx="${server.index}" title="Run read-only scrubbed hardware probe">Probe</button>
+        </div>
+
+        ${warningsHtml}
+
+        <div class="metrics-strip">
+          <div class="metric-box">
+            <div class="label">CPU Max Temp</div>
+            <div class="val" style="color:${tCol}">${server.cpu_temp_c != null ? `${server.cpu_temp_c}°C` : "--"}</div>
+            <div class="sub">Emerg ${server.emergency_threshold_c}°C</div>
+            <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
+          </div>
+          <div class="metric-box">
+            <div class="label">Target Fan Duty</div>
+            <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
+            <div class="sub">Band ${server.band_index} (≥${server.band_floor_c}°C)</div>
+          </div>
+          <div class="metric-box">
+            <div class="label">Ambient Air</div>
+            <div class="val" style="font-size:0.98rem;margin-top:5px">${server.inlet_temp_c != null ? `${server.inlet_temp_c}°C` : "--"}</div>
+            <div class="sub">${esc(ambientLine)}</div>
+          </div>
+          <div class="metric-box">
+            <div class="label">Damping &amp; Guard</div>
+            <div class="val" style="font-size:0.95rem;margin-top:5px">${esc(dwellText)}</div>
+            <div class="sub">Hyst -${server.hysteresis_down_c}°C · ${server.max_fan_rpm_guard ? `Guard ${server.max_fan_rpm_guard}` : "No RPM guard"}</div>
+          </div>
+        </div>
+
+        <div class="panel-box">
+          <div class="panel-title">
+            <span>Chassis Fan Array (${(server.fans || []).length} sensors)</span>
+            <span style="font-family:var(--font-mono)">Peak: ${server.max_fan_rpm != null ? `${server.max_fan_rpm.toLocaleString()} RPM` : "--"}</span>
+          </div>
+          ${fansHtml}
+        </div>
+
+        <div class="charts-row">
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>Fan Curve</span>
+              <span style="font-family:var(--font-mono)">${server.fan_curve.length} bands</span>
+            </div>
+            ${renderCurveSvg(server)}
+          </div>
+          <div class="panel-box">
+            <div class="panel-title">
+              <span>History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})</span>
+              <span class="chart-legend">
+                <span><span class="legend-dot" style="background:var(--accent)"></span>CPU °C</span>
+                <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
+                <span><span class="legend-dot" style="background:var(--purple)"></span>Fan %</span>
+              </span>
+            </div>
+            ${renderHistorySvg(server.index, histPoints)}
+          </div>
+        </div>
+      </article>`;
+  }
+
+  function attachHistoryTooltips() {
+    document.querySelectorAll("[data-history-host]").forEach(wrap => {
+      const idx = Number(wrap.getAttribute("data-history-host"));
+      const points = (historyCache[idx] || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.fan_pct != null);
+      const tip = wrap.querySelector(".chart-tooltip");
+      if (!tip || points.length < 2) return;
+
+      wrap.addEventListener("mousemove", (ev) => {
+        const rect = wrap.getBoundingClientRect();
+        const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+        const p = points[Math.round(rel * (points.length - 1))];
+        if (!p) return;
+        tip.style.display = "block";
+        tip.innerHTML = [
+          `<strong>${esc(p.ts || "")}</strong>`,
+          p.cpu_temp_c != null ? `CPU: ${p.cpu_temp_c}°C` : null,
+          p.inlet_temp_c != null ? `Inlet: ${p.inlet_temp_c}°C` : null,
+          p.fan_pct != null ? `Fan: ${p.fan_pct}%` : null,
+          p.max_fan_rpm != null ? `RPM: ${p.max_fan_rpm.toLocaleString()}` : null,
+        ].filter(Boolean).join(" · ");
+        const tipX = Math.min(rect.width - tip.offsetWidth - 6, Math.max(6, ev.clientX - rect.left + 10));
+        tip.style.left = `${tipX}px`;
+        tip.style.top = `8px`;
+      });
+      wrap.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+    });
+  }
+
+  function renderEvents() {
+    const list = document.getElementById("events-list");
+    const filtered = latestEvents.filter(ev => {
+      if (eventFilter === "alerts") return ev.level === "crit" || ev.level === "warn";
+      if (eventFilter === "bands") return ev.reason === "band up" || ev.reason === "band down" || ev.reason === "startup-init";
+      return true;
+    });
+
+    if (!filtered.length) {
+      list.innerHTML = `<div class="empty-note">No matching events yet.</div>`;
+      return;
+    }
+
+    list.innerHTML = filtered.slice(0, 60).map(ev => {
+      const cls = ev.level === "crit" ? "badge-crit" : ev.level === "warn" ? "badge-warn" : "badge-accent";
+      return `
+        <div class="event-row">
+          <span class="event-ts">${esc(ev.ts)}</span>
+          <span class="event-host">${esc(ev.server)}</span>
+          <span><span class="badge ${cls}">${esc(ev.reason)}</span></span>
+          <span class="event-detail">${esc(ev.detail)}</span>
+        </div>`;
+    }).join("");
+  }
+
+  function renderDashboard(data) {
+    latestStatus = data;
+    document.getElementById("version-badge").textContent = `v${data.version}`;
+    document.getElementById("demo-badge").style.display = data.demo_mode ? "inline-flex" : "none";
+    document.getElementById("live-dot").classList.remove("offline");
+    document.getElementById("conn-label").textContent = data.demo_mode ? "Simulated live feed · 5s" : "Live · 5s refresh";
+    document.getElementById("uptime-label").textContent = `Uptime ${formatUptime(data.uptime_seconds)}`;
+
+    const fleet = data.fleet;
+    document.getElementById("kpi-fleet").textContent = `${fleet.active_servers} / ${fleet.total_servers}`;
+    document.getElementById("kpi-fleet-sub").textContent = `${fleet.standby_servers} standby · ${fleet.error_servers} error · ${fleet.emergency_servers} emergency`;
+
+    document.getElementById("kpi-temp").textContent = fleet.peak_cpu_temp_c != null ? `${fleet.peak_cpu_temp_c}°C` : "--";
+    document.getElementById("kpi-temp-sub").textContent = fleet.peak_cpu_host ? `Hottest: ${fleet.peak_cpu_host}` : "No active CPU readings";
+
+    document.getElementById("kpi-rpm").textContent = fleet.peak_fan_rpm != null ? `${fleet.peak_fan_rpm.toLocaleString()} RPM` : "--";
+    document.getElementById("kpi-rpm-sub").textContent = fleet.avg_fan_pct != null ? `Fleet avg duty: ${fleet.avg_fan_pct}%` : "No active fan duty";
+
+    const warnEl = document.getElementById("kpi-warn");
+    warnEl.textContent = String(fleet.warning_count);
+    warnEl.style.color = fleet.warning_count > 0 ? "var(--warn)" : "var(--ok)";
+    document.getElementById("kpi-warn-sub").textContent = `Sweep every ${data.loop_interval_seconds}s`;
+
+    // Global warnings banner
+    const banner = document.getElementById("warnings-banner");
+    if (data.warnings && data.warnings.length) {
+      banner.classList.add("visible");
+      banner.innerHTML = data.warnings.map(w => `
+        <div class="alert-row ${esc(w.level)}">
+          <strong>${w.level === "crit" ? "CRITICAL" : "WARNING"}:</strong>
+          <span>${esc(w.message)}</span>
+        </div>`).join("");
+    } else {
+      banner.classList.remove("visible");
+      banner.innerHTML = "";
+    }
+
+    // Update probe host dropdown
+    const select = document.getElementById("probe-host-select");
+    const prevVal = select.value;
+    select.innerHTML = data.servers.map(s => `<option value="${s.index}">${esc(s.name)}</option>`).join("");
+    if (prevVal && data.servers.some(s => String(s.index) === prevVal)) {
+      select.value = prevVal;
+    }
+
+    // Render server cards
+    const grid = document.getElementById("servers-grid");
+    grid.innerHTML = data.servers.map(s => renderServerCard(s, data.now_epoch)).join("");
+    attachHistoryTooltips();
+
+    grid.querySelectorAll("[data-probe-idx]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const idx = btn.getAttribute("data-probe-idx");
+        openReportModal("probe", idx);
+      });
+    });
+  }
+
+  async function refreshAll() {
+    try {
+      const [statusRes, eventsRes] = await Promise.all([
+        fetch("/api/status", { cache: "no-store" }),
+        fetch("/api/events", { cache: "no-store" }),
+      ]);
+      if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
+      const status = await statusRes.json();
+      const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
+      latestEvents = eventsData.events || [];
+
+      await Promise.all((status.servers || []).map(async (srv) => {
+        const res = await fetch(`/api/history?server=${srv.index}&minutes=${historyMinutes}`, { cache: "no-store" });
+        if (res.ok) {
+          const hist = await res.json();
+          historyCache[srv.index] = hist.points || [];
+        }
+      }));
+
+      renderDashboard(status);
+      renderEvents();
+    } catch (err) {
+      document.getElementById("live-dot").classList.add("offline");
+      document.getElementById("conn-label").textContent = "Disconnected — retrying...";
+    }
+  }
+
+  // Range pills
+  document.getElementById("range-pills").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-mins]");
+    if (!btn) return;
+    historyMinutes = Number(btn.getAttribute("data-mins"));
+    document.querySelectorAll("#range-pills .range-pill").forEach(p => p.classList.toggle("active", p === btn));
+    refreshAll();
+  });
+
+  // Event filters
+  document.getElementById("event-filters").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-filter]");
+    if (!btn) return;
+    eventFilter = btn.getAttribute("data-filter");
+    document.querySelectorAll("#event-filters .range-pill").forEach(p => p.classList.toggle("active", p === btn));
+    renderEvents();
+  });
+
+  document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+  // GitHub Review & Submit Modal
+  const modal = document.getElementById("report-modal");
+  const mdArea = document.getElementById("report-markdown");
+  const approveChk = document.getElementById("chk-review-approved");
+  const btnOpenGh = document.getElementById("btn-open-github");
+  const modalStatus = document.getElementById("modal-status");
+
+  function updateSubmitEnabled() {
+    btnOpenGh.disabled = !(approveChk.checked && mdArea.value.trim().length > 0);
+  }
+  approveChk.addEventListener("change", updateSubmitEnabled);
+  mdArea.addEventListener("input", updateSubmitEnabled);
+
+  function setReportMode(mode) {
+    activeReportMode = mode;
+    document.getElementById("tab-probe").classList.toggle("btn-primary", mode === "probe");
+    document.getElementById("tab-summary").classList.toggle("btn-primary", mode === "summary");
+    document.getElementById("probe-host-select").style.display = mode === "probe" ? "" : "none";
+    document.getElementById("probe-meta-fields").style.display = mode === "probe" ? "grid" : "none";
+  }
+
+  function openReportModal(mode = "probe", hostIndex = null) {
+    setReportMode(mode);
+    if (hostIndex != null) {
+      document.getElementById("probe-host-select").value = String(hostIndex);
+    }
+    approveChk.checked = false;
+    updateSubmitEnabled();
+    modal.classList.add("open");
+    generateReport();
+  }
+
+  async function generateReport() {
+    modalStatus.textContent = activeReportMode === "probe"
+      ? "Running read-only scrubbed IPMI probe..."
+      : "Generating scrubbed history & tuning summary...";
+    mdArea.value = "";
+    approveChk.checked = false;
+    updateSubmitEnabled();
+
+    try {
+      if (activeReportMode === "probe") {
+        const idx = document.getElementById("probe-host-select").value || "0";
+        const res = await fetch(`/api/probe/${idx}`, { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        mdArea.value = data.markdown || "";
+        if (data.model) document.getElementById("input-model").value = data.model;
+        if (data.idrac) document.getElementById("input-idrac").value = data.idrac;
+        modalStatus.textContent = "Read-only probe complete. Review carefully before submitting.";
+      } else {
+        const res = await fetch("/api/summary", { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        mdArea.value = data.markdown || "";
+        modalStatus.textContent = "Scrubbed tuning summary generated. Review carefully before submitting.";
+      }
+    } catch (err) {
+      modalStatus.textContent = `Error: ${err.message}`;
+    }
+    updateSubmitEnabled();
+  }
+
+  document.getElementById("btn-contribute").addEventListener("click", () => openReportModal("probe"));
+  document.getElementById("btn-close-modal").addEventListener("click", () => modal.classList.remove("open"));
+  modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
+  document.getElementById("tab-probe").addEventListener("click", () => { setReportMode("probe"); generateReport(); });
+  document.getElementById("tab-summary").addEventListener("click", () => { setReportMode("summary"); generateReport(); });
+  document.getElementById("btn-generate-report").addEventListener("click", generateReport);
+
+  document.getElementById("btn-copy-md").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(mdArea.value);
+      modalStatus.textContent = "Copied scrubbed Markdown to clipboard.";
+    } catch {
+      mdArea.select();
+      document.execCommand("copy");
+      modalStatus.textContent = "Copied scrubbed Markdown to clipboard.";
+    }
+  });
+
+  btnOpenGh.addEventListener("click", async () => {
+    const markdown = mdArea.value.trim();
+    if (!markdown || !approveChk.checked) return;
+
+    const params = new URLSearchParams();
+    if (activeReportMode === "probe") {
+      const model = document.getElementById("input-model").value.trim();
+      const idrac = document.getElementById("input-idrac").value.trim();
+      params.set("template", "hardware_report.yml");
+      if (model) {
+        params.set("title", `[Hardware] ${model}${idrac ? ` (${idrac})` : ""}`);
+        params.set("model", model);
+      }
+      if (idrac) params.set("idrac", idrac);
+      if (markdown.length <= 5000) {
+        params.set("probe_output", markdown);
+      } else {
+        try { await navigator.clipboard.writeText(markdown); } catch {}
+        params.set("probe_output", "Report was copied to your clipboard because it exceeded URL length limits — press Ctrl+V / Cmd+V here.");
+        modalStatus.textContent = "Full report copied to clipboard; paste it in the GitHub issue form.";
+      }
+    } else {
+      params.set("title", "[Tuning Report] Fan curve & telemetry summary");
+      if (markdown.length <= 5000) {
+        params.set("body", markdown);
+      } else {
+        try { await navigator.clipboard.writeText(markdown); } catch {}
+        params.set("body", "Summary was copied to your clipboard — press Ctrl+V / Cmd+V here.");
+        modalStatus.textContent = "Full summary copied to clipboard; paste it in the GitHub issue form.";
+      }
+    }
+
+    window.open(`${REPO_URL}/issues/new?${params.toString()}`, "_blank", "noopener,noreferrer");
+  });
+
+  refreshAll();
+  refreshTimer = setInterval(refreshAll, 5000);
+})();
+</script>
+</body>
+</html>

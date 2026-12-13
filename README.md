@@ -19,12 +19,34 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 
 **`dell-multi-fan-controller`** manages your entire fleet from **one ~25 MB Alpine container** (a ~700 KB stripped Rust binary + `ipmitool`, running as non-root UID 1000) or as a standalone Linux binary:
 
+- **Built-in read-only Web UI (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors per chassis fan, interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, and a one-click **"Review & Submit to GitHub"** scrubbed report modal. Enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`) for ultra-minimal headless deployments.
 - **Per-host multi-band curves:** Map CPU-zone temperatures to exact static fan percentages per server.
 - **Anti-oscillation damping:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), configurable `shutdown_fan_pct`, optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleep wakes immediately on `SIGTERM`/`SIGINT` (no waiting out a 30s sleep and getting `SIGKILL`ed by Docker) and applies each host's shutdown safety profile cleanly.
 - **Real-world fleet resilience:** Skips powered-off hosts without error spam, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
+
+---
+
+## Built-In Web UI
+
+The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on port **`8080`** (enabled by default):
+
+- **Dark Mode default + Light Mode toggle** (persisted in `localStorage`).
+- **Animated SVG Fan Array:** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`.
+- **Interactive Fan Curve & History Charts:** Stepped temperature-to-duty curve with live operating-point marker, plus hoverable `15m` / `1h` / `6h` / `24h` CPU/inlet/fan-duty charts (pre-seeded from JSONL logs on startup).
+- **Live Warnings & Timeline:** Highlights thermal emergencies, RPM-guard reasserts, possible band hunting, IPMI errors, and unwritable `/logs` directories.
+- **One-Click "Review & Submit to GitHub":** Runs a read-only scrubbed probe or history summary right in the browser, lets you review/edit every line, requires explicit confirmation, and opens a pre-filled GitHub issue (no GitHub tokens stored in the container).
+- **Screenshot-safe & disableable:** Never exposes iDRAC IPs, usernames, or passwords in `/api/*`. To run completely headless with zero HTTP sockets or threads, set `"web_ui_enabled": false`, `WEB_UI_ENABLED=false`, or pass `--no-web-ui`.
+
+**Try the UI locally without a Dell server (simulated fleet):**
+
+```bash
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.3.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+# or from source:
+cargo run -- --demo-ui
+```
 
 ---
 
@@ -121,9 +143,11 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.2.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.3.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
+    ports:
+      - "8080:8080" # Remove or set WEB_UI_ENABLED=false to run headless
     environment:
       CONFIG_PATH: /app/config/servers.json
       IDRAC_PW_COMPUTE_01: "${IDRAC_PW_COMPUTE_01}"
@@ -156,8 +180,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.2.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.2`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.3.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.3`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -165,16 +189,20 @@ When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-
 ## CLI Options
 
 ```text
-dell-multi-fan-controller [--config <path>] [--check-config]
+dell-multi-fan-controller [--config <path>] [--check-config] [--no-web-ui] [--web-ui-bind <addr>]
 dell-multi-fan-controller --probe [--config <path>] [--server <name>]
 IPMI_PASSWORD='<password>' dell-multi-fan-controller --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]
 dell-multi-fan-controller --summarize-log <path> [--config <path>]
+dell-multi-fan-controller --demo-ui [--web-ui-bind <addr>]
 ```
 
 | Flag | Description |
 |---|---|
 | `--config <path>` | Path to `servers.json` (overrides `$CONFIG_PATH`; defaults to `/app/config/servers.json`) |
 | `--check-config` | Parse and validate configuration, then exit `0`/`1` without contacting any iDRAC hosts |
+| `--no-web-ui` | Disable the built-in Web UI completely (overrides `WEB_UI_ENABLED` and `servers.json`) |
+| `--web-ui-bind <addr>` | Listen address for the Web UI (default: `0.0.0.0:8080` or `$WEB_UI_BIND`) |
+| `--demo-ui` | Launch the Web UI locally with simulated Dell PowerEdge servers (no iDRAC or `ipmitool` needed) |
 | `--probe` | Run a read-only, scrubbed hardware compatibility probe for servers in `servers.json` (prints Markdown to stdout) |
 | `--server <name>` | Limit `--probe` to a single server entry from `servers.json` |
 | `--probe-host <host>` | Run a standalone read-only, scrubbed probe without a config file (reads password from `$IPMI_PASSWORD`) |
@@ -251,6 +279,8 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `debug_log_max_mb` | integer | `10` | Max JSONL file size in MiB before rotating (`0` = unlimited for external `logrotate`) |
 | `debug_log_max_files` | integer | `3` | Number of rotated backups to keep (`.1`, `.2`, ...; `0` = truncate in place) |
 | `debug_log_mode` | string | `"all"` | `"all"` logs every loop tick; `"changes"` logs startup, band shifts, emergencies, reasserts, mode changes, and errors |
+| `web_ui_enabled` | boolean | `true` | Enable/disable the built-in read-only Web UI (also overridable via `WEB_UI_ENABLED=false` or `--no-web-ui`) |
+| `web_ui_bind` | string | `"0.0.0.0:8080"` | Bind `host:port` for the built-in Web UI (also overridable via `WEB_UI_BIND` or `--web-ui-bind`) |
 | `servers` | array | *required* | List of server objects (at least one enabled server required) |
 
 ### Per-Server Settings
