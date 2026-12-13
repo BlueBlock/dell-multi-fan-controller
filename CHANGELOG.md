@@ -4,6 +4,14 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.1] - 2026-12-13
+
+### Fixed
+- **Staggered concurrent worker phase offsets (`src/main.rs`):** Applies a tiny `250ms * idx` micro-stagger on `startup-init` (preserving near-instant initial cooling) followed by a steady-state phase offset (`idx * clamp(loop_interval / server_count, 1..=3)` seconds) after tick 0 so multi-host `ipmitool` forks and LAN RMCP+ bursts spread smoothly instead of spiking CPU in lockstep.
+- **60-minute sliding-window hunting detection in `--summarize-log` (`src/summary.rs`):** Gates hunting warnings and concrete tuning suggestions on **peak reversals within any 60-minute sliding window (`>= 3`)** rather than lifetime total reversals across multi-hour/multi-day logs — eliminating false-positive oscillation warnings on calm hosts.
+- **Excluded `startup-init` and `skip` gaps from reversal stitching (`src/summary.rs`):** Container upgrade restarts and power-off intervals reset direction tracking so restarts never count as band hunting.
+- **Clean `--summarize-log` Markdown formatting:** Always inserts a blank line between the Markdown summary table and footer bullets (including 0-active powered-off hosts) and formats constant ambient temps cleanly (`24C` instead of `24C-24C`).
+
 ## [1.6.0] - 2026-12-13
 
 ### Added
