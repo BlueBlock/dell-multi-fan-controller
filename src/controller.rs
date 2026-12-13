@@ -379,6 +379,14 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
     }
 }
 
+/// Mark a host state so the very next healthy tick immediately re-applies `pre_static_raw_commands`
+/// and manual static fan mode (e.g., after a host reboot, power-off `skip`, or iDRAC IPMI outage
+/// where iDRAC may have reverted to Dell automatic fan control).
+pub fn mark_state_for_reinit(state: &mut ServerState) {
+    state.initialized = false;
+    state.loops_since_reassert = 0;
+}
+
 pub fn band_for_temp(temp_c: i32, bands: &[FanBand]) -> usize {
     let mut index = 0;
     for (i, band) in bands.iter().enumerate() {
@@ -557,7 +565,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
-        return Ok((state.clone(), snap));
+        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
+        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
+        // since iDRAC resets fans to Dell automatic mode across power cycles.
+        let mut next_state = state.clone();
+        mark_state_for_reinit(&mut next_state);
+        return Ok((next_state, snap));
     }
 
     let max_cpu = *cpu_temps.iter().max().expect("cpu_temps is non-empty");
@@ -716,7 +729,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
-        return Ok((state.clone(), snap));
+        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
+        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
+        // since iDRAC resets fans to Dell automatic mode across power cycles.
+        let mut next_state = state.clone();
+        mark_state_for_reinit(&mut next_state);
+        return Ok((next_state, snap));
     }
 
     if state.mode == ControlMode::DellDynamic {
@@ -819,7 +837,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
         };
-        return Ok((state.clone(), snap));
+        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
+        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
+        // since iDRAC resets fans to Dell automatic mode across power cycles.
+        let mut next_state = state.clone();
+        mark_state_for_reinit(&mut next_state);
+        return Ok((next_state, snap));
     }
 
     let mut eval_state = state.clone();

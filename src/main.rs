@@ -3,7 +3,7 @@ use dell_multi_fan_controller::config::{
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, log_line,
-    DebugLogger, ServerState,
+    mark_state_for_reinit, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
 use dell_multi_fan_controller::probe::run_probe;
@@ -561,6 +561,7 @@ fn main() -> ExitCode {
 
         worker_handles.push(std::thread::spawn(move || {
             let mut local_state = initial_state(&server);
+            let mut consecutive_errors: u32 = 0;
             let host_timeout = server.effective_timeout(default_timeout);
 
             while !stop.load(Ordering::SeqCst) {
@@ -582,6 +583,13 @@ fn main() -> ExitCode {
 
                 match cycle_res {
                     Ok((next_state, snapshot)) => {
+                        if consecutive_errors > 0 {
+                            log_line(&format!(
+                                "[{}] recovered after {consecutive_errors} consecutive IPMI error(s)",
+                                server.name
+                            ));
+                            consecutive_errors = 0;
+                        }
                         local_state = next_state.clone();
                         if let Ok(mut map) = shared_states.lock() {
                             map.insert(server.name.clone(), next_state);
@@ -603,7 +611,18 @@ fn main() -> ExitCode {
                         }
                     }
                     Err(err) => {
-                        log_line(&format!("[{}] error={err}", server.name));
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        // Ensure the very first healthy tick after an IPMI outage / iDRAC reboot
+                        // immediately re-applies pre-static OEM commands + manual static fan mode.
+                        mark_state_for_reinit(&mut local_state);
+                        if consecutive_errors <= 3 || consecutive_errors % 10 == 0 {
+                            let note = if consecutive_errors >= 3 {
+                                format!(" (consecutive={consecutive_errors}; throttling repeat logs)")
+                            } else {
+                                String::new()
+                            };
+                            log_line(&format!("[{}] error={err}{note}", server.name));
+                        }
                         let log_writable = if let Ok(mut log_guard) = logger.lock() {
                             log_guard.write_error_event(&server.name, &err);
                             log_guard.is_writable()

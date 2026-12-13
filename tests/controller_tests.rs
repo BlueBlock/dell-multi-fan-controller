@@ -5,7 +5,8 @@ use dell_multi_fan_controller::config::{
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety, apply_shutdown_safety_parallel, apply_shutdown_safety_with_states,
     build_hunting_suggestion, control_server, control_server_with_snapshot, effective_damping,
-    initial_state, maybe_change_band, rotated_log_path, ControlMode, DebugLogger, ServerState,
+    initial_state, mark_state_for_reinit, maybe_change_band, rotated_log_path, ControlMode,
+    DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
@@ -1818,4 +1819,73 @@ fn test_summarize_log_detects_reversals_and_emits_tuning_suggestion() {
         md.contains("**Tuning suggestion:**"),
         "expected concrete tuning hint in summary:\n{md}"
     );
+}
+
+#[test]
+fn test_reboot_skip_forces_immediate_static_reinit_on_return() {
+    let mut srv = make_server();
+    srv.reassert_static_every_loops = 10;
+    let mut logger = DebugLogger::new(None);
+
+    // 1. Host is up and initialized in Band 1 (58C -> 15%).
+    let active_state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 1,
+        fan_pct: 15,
+        last_change_epoch: 1000.0,
+        loops_since_reassert: 1,
+        initialized: true,
+        ..ServerState::default()
+    };
+
+    // 2. Host reboots / powers off (CPU sensors unavailable -> mode=skip).
+    let mock_off = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, ""]);
+    let (after_skip, snap_skip) =
+        control_server_with_snapshot(&mock_off, &srv, &active_state, 20, &mut logger, 1030.0)
+            .unwrap();
+    assert_eq!(snap_skip.mode, "skip");
+    assert!(
+        !after_skip.initialized,
+        "skip must clear initialized so post-reboot return re-asserts static mode immediately"
+    );
+    assert_eq!(after_skip.fan_pct, 15);
+    assert_eq!(mock_off.recorded_args().len(), 2); // No IPMI writes while off
+
+    // 3. Host boots back up in the SAME band (58C -> Band 1).
+    // Even though reassert_static_every_loops=10 and desired==current band, it MUST write static immediately!
+    let mock_boot = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let (after_boot, snap_boot) =
+        control_server_with_snapshot(&mock_boot, &srv, &after_skip, 20, &mut logger, 1090.0)
+            .unwrap();
+    assert!(after_boot.initialized);
+    assert_eq!(snap_boot.reason, "startup-init");
+    assert_eq!(snap_boot.band_index, 1);
+    assert_eq!(snap_boot.fan_pct, 15);
+    assert_eq!(mock_boot.recorded_args().len(), 4);
+    assert_eq!(
+        mock_boot.recorded_args()[2],
+        vec!["raw", "0x30", "0x30", "0x01", "0x00"]
+    );
+    assert_eq!(
+        mock_boot.recorded_args()[3],
+        vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x0f"]
+    );
+}
+
+#[test]
+fn test_mark_state_for_reinit_preserves_fan_pct_and_clears_initialized() {
+    let mut state = ServerState {
+        mode: ControlMode::Static,
+        band_index: 2,
+        fan_pct: 32,
+        last_change_epoch: 500.0,
+        loops_since_reassert: 4,
+        initialized: true,
+        ..ServerState::default()
+    };
+    mark_state_for_reinit(&mut state);
+    assert!(!state.initialized);
+    assert_eq!(state.loops_since_reassert, 0);
+    assert_eq!(state.fan_pct, 32);
+    assert_eq!(state.band_index, 2);
 }
