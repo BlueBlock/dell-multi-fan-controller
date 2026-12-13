@@ -1,0 +1,665 @@
+use crate::config::{ControllerConfig, ServerConfig};
+use crate::controller::timestamp_now;
+use crate::probe::sanitize_command_error;
+use crate::summary::{discover_log_files, LogSummary};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::Path;
+
+const MAX_HISTORY_POINTS_PER_HOST: usize = 2_880; // 24h at 30s intervals
+const MAX_FLEET_EVENTS: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FanReading {
+    pub name: String,
+    pub rpm: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FanBandDto {
+    pub temp_gte_c: i32,
+    pub fan_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HostWarning {
+    pub level: String, // "info" | "warn" | "crit"
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPoint {
+    pub ts: String,
+    pub epoch: f64,
+    pub mode: String,
+    pub reason: String,
+    pub cpu_temp_c: Option<i32>,
+    pub inlet_temp_c: Option<i32>,
+    pub exhaust_temp_c: Option<i32>,
+    pub fan_pct: Option<u8>,
+    pub band_index: Option<usize>,
+    pub max_fan_rpm: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TimelineEvent {
+    pub ts: String,
+    pub epoch: f64,
+    pub server_index: usize,
+    pub server: String,
+    pub level: String, // "info" | "warn" | "crit"
+    pub mode: String,
+    pub reason: String,
+    pub detail: String,
+}
+
+/// Snapshot produced by a single `control_server` cycle.
+#[derive(Debug, Clone)]
+pub struct HostTickSnapshot {
+    pub mode: String,
+    pub reason: String,
+    pub cpu_temp_c: Option<i32>,
+    pub cpu_temps: Vec<i32>,
+    pub inlet_temp_c: Option<i32>,
+    pub exhaust_temp_c: Option<i32>,
+    pub fan_pct: u8,
+    pub band_index: usize,
+    pub band_floor_c: i32,
+    pub fans: Vec<FanReading>,
+    pub max_fan_rpm: Option<u32>,
+    pub last_change_epoch: f64,
+    pub loops_since_reassert: u32,
+}
+
+/// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
+#[derive(Debug, Clone, Serialize)]
+pub struct LiveHostSnapshot {
+    pub index: usize,
+    pub name: String,
+    pub mode: String,
+    pub reason: String,
+    pub last_updated_ts: Option<String>,
+    pub last_updated_epoch: f64,
+    pub cpu_temp_c: Option<i32>,
+    pub cpu_temps: Vec<i32>,
+    pub inlet_temp_c: Option<i32>,
+    pub exhaust_temp_c: Option<i32>,
+    pub fan_pct: u8,
+    pub band_index: usize,
+    pub band_floor_c: i32,
+    pub fans: Vec<FanReading>,
+    pub max_fan_rpm: Option<u32>,
+    pub last_change_epoch: f64,
+    pub min_step_hold_seconds: u64,
+    pub hysteresis_down_c: i32,
+    pub emergency_threshold_c: i32,
+    pub emergency_release_delta_c: i32,
+    pub force_static_mode: bool,
+    pub shutdown_fan_pct: Option<u8>,
+    pub max_fan_rpm_guard: Option<u32>,
+    pub reassert_static_every_loops: u32,
+    pub loops_since_reassert: u32,
+    pub pre_static_raw_commands_count: usize,
+    pub fan_curve: Vec<FanBandDto>,
+    pub last_error: Option<String>,
+    pub warnings: Vec<HostWarning>,
+    #[serde(skip_serializing)]
+    pub history: VecDeque<HistoryPoint>,
+}
+
+impl LiveHostSnapshot {
+    pub fn from_config(index: usize, server: &ServerConfig) -> Self {
+        let floor = server.fan_curve.first().map_or(0, |b| b.temp_gte_c);
+        let fan_pct = server.fan_curve.first().map_or(20, |b| b.fan_pct);
+        Self {
+            index,
+            name: server.name.clone(),
+            mode: "initializing".to_string(),
+            reason: "awaiting-first-sweep".to_string(),
+            last_updated_ts: None,
+            last_updated_epoch: 0.0,
+            cpu_temp_c: None,
+            cpu_temps: Vec::new(),
+            inlet_temp_c: None,
+            exhaust_temp_c: None,
+            fan_pct,
+            band_index: 0,
+            band_floor_c: floor,
+            fans: Vec::new(),
+            max_fan_rpm: None,
+            last_change_epoch: 0.0,
+            min_step_hold_seconds: server.min_step_hold_seconds,
+            hysteresis_down_c: server.hysteresis_down_c,
+            emergency_threshold_c: server.emergency_threshold_c,
+            emergency_release_delta_c: server.emergency_release_delta_c,
+            force_static_mode: server.force_static_mode,
+            shutdown_fan_pct: server.shutdown_fan_pct,
+            max_fan_rpm_guard: server.max_fan_rpm_guard,
+            reassert_static_every_loops: server.reassert_static_every_loops,
+            loops_since_reassert: 0,
+            pre_static_raw_commands_count: server.pre_static_raw_commands.len(),
+            fan_curve: server
+                .fan_curve
+                .iter()
+                .map(|b| FanBandDto {
+                    temp_gte_c: b.temp_gte_c,
+                    fan_pct: b.fan_pct,
+                })
+                .collect(),
+            last_error: None,
+            warnings: Vec::new(),
+            history: VecDeque::new(),
+        }
+    }
+
+    pub fn recompute_warnings(&mut self, now_epoch: f64) {
+        let mut warnings = Vec::new();
+
+        if self.mode == "error" {
+            let detail = self.last_error.as_deref().unwrap_or("IPMI error");
+            warnings.push(HostWarning {
+                level: "crit".to_string(),
+                code: "ipmi-error".to_string(),
+                message: format!("IPMI communication failed ({detail})"),
+            });
+        }
+
+        if self.mode == "dell-dynamic"
+            || self.reason.contains("emergency")
+            || self
+                .cpu_temp_c
+                .is_some_and(|t| t >= self.emergency_threshold_c)
+        {
+            warnings.push(HostWarning {
+                level: "crit".to_string(),
+                code: "emergency-thermal".to_string(),
+                message: format!(
+                    "Thermal emergency active (threshold {}C)",
+                    self.emergency_threshold_c
+                ),
+            });
+        }
+
+        if self.reason.contains("rpm-guard-reassert")
+            || self
+                .max_fan_rpm_guard
+                .zip(self.max_fan_rpm)
+                .is_some_and(|(guard, rpm)| rpm > guard)
+        {
+            warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "rpm-guard".to_string(),
+                message: format!(
+                    "Fan RPM exceeded guard ({} > {} RPM); static control reasserted",
+                    self.max_fan_rpm.unwrap_or(0),
+                    self.max_fan_rpm_guard.unwrap_or(0)
+                ),
+            });
+        }
+
+        // Count band transitions in the last 60 minutes to flag potential hunting.
+        let one_hour_ago = now_epoch - 3600.0;
+        let recent_transitions = self
+            .history
+            .iter()
+            .filter(|pt| {
+                pt.epoch >= one_hour_ago && (pt.reason == "band up" || pt.reason == "band down")
+            })
+            .count();
+        if recent_transitions >= 6 {
+            warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "band-hunting".to_string(),
+                message: format!(
+                    "{recent_transitions} band transitions in the last hour — consider increasing hysteresis or adding an intermediate band"
+                ),
+            });
+        }
+
+        if self.mode == "skip" {
+            warnings.push(HostWarning {
+                level: "info".to_string(),
+                code: "host-standby".to_string(),
+                message: "No CPU temperature sensors active (host likely powered off)".to_string(),
+            });
+        }
+
+        self.warnings = warnings;
+    }
+
+    pub fn push_history(&mut self, point: HistoryPoint) {
+        if self.history.len() >= MAX_HISTORY_POINTS_PER_HOST {
+            self.history.pop_front();
+        }
+        self.history.push_back(point);
+    }
+}
+
+#[derive(Debug)]
+pub struct TelemetryState {
+    pub version: String,
+    pub started_at_epoch: f64,
+    pub loop_interval_seconds: u64,
+    pub max_runtime_minutes: u64,
+    pub debug_log_path: Option<String>,
+    pub debug_log_writable: bool,
+    pub demo_mode: bool,
+    pub servers: Vec<LiveHostSnapshot>,
+    pub events: VecDeque<TimelineEvent>,
+    name_to_index: HashMap<String, usize>,
+}
+
+impl TelemetryState {
+    pub fn new(
+        controller_config: &ControllerConfig,
+        enabled_servers: &[ServerConfig],
+        started_at_epoch: f64,
+        demo_mode: bool,
+    ) -> Self {
+        let mut servers = Vec::with_capacity(enabled_servers.len());
+        let mut name_to_index = HashMap::with_capacity(enabled_servers.len());
+
+        for (idx, srv) in enabled_servers.iter().enumerate() {
+            servers.push(LiveHostSnapshot::from_config(idx, srv));
+            name_to_index.insert(srv.name.clone(), idx);
+        }
+
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at_epoch,
+            loop_interval_seconds: controller_config.loop_interval_seconds,
+            max_runtime_minutes: controller_config.max_runtime_minutes,
+            debug_log_path: controller_config.debug_log_path.clone(),
+            debug_log_writable: true,
+            demo_mode,
+            servers,
+            events: VecDeque::new(),
+            name_to_index,
+        }
+    }
+
+    /// Pre-seed in-memory history from existing JSONL log files (including rotated backups) on startup.
+    pub fn seed_from_jsonl_path(&mut self, log_path: &Path) {
+        let files = discover_log_files(log_path);
+        for file in files {
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let Some(server_name) = obj.get("server").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(&idx) = self.name_to_index.get(server_name) else {
+                    continue;
+                };
+
+                let ts = obj
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let epoch = parse_local_ts_to_epoch(&ts).unwrap_or(0.0);
+                let mode = obj
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("static")
+                    .to_string();
+                let reason = obj
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+
+                let pt = HistoryPoint {
+                    ts,
+                    epoch,
+                    mode,
+                    reason,
+                    cpu_temp_c: obj.get("temp_c").and_then(Value::as_i64).map(|v| v as i32),
+                    inlet_temp_c: obj
+                        .get("inlet_temp_c")
+                        .and_then(Value::as_i64)
+                        .map(|v| v as i32),
+                    exhaust_temp_c: obj
+                        .get("exhaust_temp_c")
+                        .and_then(Value::as_i64)
+                        .map(|v| v as i32),
+                    fan_pct: obj
+                        .get("fan_pct")
+                        .and_then(Value::as_u64)
+                        .filter(|&v| v <= 100)
+                        .map(|v| v as u8),
+                    band_index: obj
+                        .get("band_index")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as usize),
+                    max_fan_rpm: obj
+                        .get("max_fan_rpm")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                };
+
+                self.servers[idx].push_history(pt);
+            }
+        }
+    }
+
+    pub fn record_tick(&mut self, server_name: &str, tick: HostTickSnapshot, now_epoch: f64) {
+        let Some(&idx) = self.name_to_index.get(server_name) else {
+            return;
+        };
+        let ts = timestamp_now();
+        let prev_mode = self.servers[idx].mode.clone();
+
+        {
+            let host = &mut self.servers[idx];
+            host.mode = tick.mode.clone();
+            host.reason = tick.reason.clone();
+            host.last_updated_ts = Some(ts.clone());
+            host.last_updated_epoch = now_epoch;
+            host.cpu_temp_c = tick.cpu_temp_c;
+            host.cpu_temps = tick.cpu_temps;
+            host.inlet_temp_c = tick.inlet_temp_c;
+            host.exhaust_temp_c = tick.exhaust_temp_c;
+            host.fan_pct = tick.fan_pct;
+            host.band_index = tick.band_index;
+            host.band_floor_c = tick.band_floor_c;
+            host.fans = tick.fans;
+            host.max_fan_rpm = tick.max_fan_rpm;
+            host.last_change_epoch = tick.last_change_epoch;
+            host.loops_since_reassert = tick.loops_since_reassert;
+            host.last_error = None;
+
+            host.push_history(HistoryPoint {
+                ts: ts.clone(),
+                epoch: now_epoch,
+                mode: tick.mode.clone(),
+                reason: tick.reason.clone(),
+                cpu_temp_c: tick.cpu_temp_c,
+                inlet_temp_c: tick.inlet_temp_c,
+                exhaust_temp_c: tick.exhaust_temp_c,
+                fan_pct: if tick.mode == "skip" {
+                    None
+                } else {
+                    Some(tick.fan_pct)
+                },
+                band_index: if tick.mode == "skip" {
+                    None
+                } else {
+                    Some(tick.band_index)
+                },
+                max_fan_rpm: tick.max_fan_rpm,
+            });
+            host.recompute_warnings(now_epoch);
+        }
+
+        if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
+            let level = if tick.reason.contains("emergency") || tick.mode == "dell-dynamic" {
+                "crit"
+            } else if tick.reason.contains("rpm-guard") || tick.reason == "band up" {
+                "warn"
+            } else {
+                "info"
+            };
+            let detail = if tick.mode == "skip" {
+                "No CPU sensors active (standby)".to_string()
+            } else {
+                format!(
+                    "CPU {}C -> {}% (band {}, max {} RPM)",
+                    tick.cpu_temp_c
+                        .map_or_else(|| "?".to_string(), |t| t.to_string()),
+                    tick.fan_pct,
+                    tick.band_index,
+                    tick.max_fan_rpm
+                        .map_or_else(|| "?".to_string(), |r| r.to_string())
+                )
+            };
+            self.push_event(TimelineEvent {
+                ts,
+                epoch: now_epoch,
+                server_index: idx,
+                server: server_name.to_string(),
+                level: level.to_string(),
+                mode: tick.mode,
+                reason: tick.reason,
+                detail,
+            });
+        }
+    }
+
+    pub fn record_error(&mut self, server_name: &str, raw_err: &str, now_epoch: f64) {
+        let Some(&idx) = self.name_to_index.get(server_name) else {
+            return;
+        };
+        let sanitized = sanitize_command_error(raw_err);
+        let ts = timestamp_now();
+
+        {
+            let host = &mut self.servers[idx];
+            host.mode = "error".to_string();
+            host.reason = "ipmi-error".to_string();
+            host.last_updated_ts = Some(ts.clone());
+            host.last_updated_epoch = now_epoch;
+            host.last_error = Some(sanitized.clone());
+
+            host.push_history(HistoryPoint {
+                ts: ts.clone(),
+                epoch: now_epoch,
+                mode: "error".to_string(),
+                reason: "ipmi-error".to_string(),
+                cpu_temp_c: None,
+                inlet_temp_c: None,
+                exhaust_temp_c: None,
+                fan_pct: None,
+                band_index: None,
+                max_fan_rpm: None,
+            });
+            host.recompute_warnings(now_epoch);
+        }
+
+        self.push_event(TimelineEvent {
+            ts,
+            epoch: now_epoch,
+            server_index: idx,
+            server: server_name.to_string(),
+            level: "crit".to_string(),
+            mode: "error".to_string(),
+            reason: "ipmi-error".to_string(),
+            detail: format!("IPMI cycle failed ({sanitized})"),
+        });
+    }
+
+    pub fn push_event(&mut self, event: TimelineEvent) {
+        if self.events.len() >= MAX_FLEET_EVENTS {
+            self.events.pop_back();
+        }
+        self.events.push_front(event);
+    }
+
+    /// Generate a scrubbed Markdown summary directly from in-memory ring-buffer history (or JSONL fallback).
+    pub fn build_scrubbed_summary(&self, configs: &[ServerConfig]) -> String {
+        let mut jsonl = String::new();
+        for host in &self.servers {
+            for pt in &host.history {
+                let mut rec = serde_json::Map::new();
+                rec.insert("ts".into(), json!(pt.ts));
+                rec.insert("server".into(), json!(host.name));
+                rec.insert("mode".into(), json!(pt.mode));
+                rec.insert("reason".into(), json!(pt.reason));
+                if let Some(v) = pt.cpu_temp_c {
+                    rec.insert("temp_c".into(), json!(v));
+                }
+                if let Some(v) = pt.inlet_temp_c {
+                    rec.insert("inlet_temp_c".into(), json!(v));
+                }
+                if let Some(v) = pt.exhaust_temp_c {
+                    rec.insert("exhaust_temp_c".into(), json!(v));
+                }
+                if let Some(v) = pt.fan_pct {
+                    rec.insert("fan_pct".into(), json!(v));
+                }
+                if let Some(v) = pt.band_index {
+                    rec.insert("band_index".into(), json!(v));
+                }
+                if let Some(v) = pt.max_fan_rpm {
+                    rec.insert("max_fan_rpm".into(), json!(v));
+                }
+                if let Ok(line) = serde_json::to_string(&Value::Object(rec)) {
+                    jsonl.push_str(&line);
+                    jsonl.push('\n');
+                }
+            }
+        }
+        let summary = LogSummary::from_jsonl(&jsonl);
+        summary.to_markdown(Some(configs))
+    }
+
+    pub fn status_json(&self, now_epoch: f64) -> Value {
+        let active_count = self
+            .servers
+            .iter()
+            .filter(|s| s.mode == "static" || s.mode == "dell-dynamic")
+            .count();
+        let standby_count = self.servers.iter().filter(|s| s.mode == "skip").count();
+        let error_count = self.servers.iter().filter(|s| s.mode == "error").count();
+        let emergency_count = self
+            .servers
+            .iter()
+            .filter(|s| {
+                s.mode == "dell-dynamic"
+                    || s.reason.contains("emergency")
+                    || s.cpu_temp_c.is_some_and(|t| t >= s.emergency_threshold_c)
+            })
+            .count();
+
+        let peak_cpu_temp = self.servers.iter().filter_map(|s| s.cpu_temp_c).max();
+        let peak_cpu_host = self
+            .servers
+            .iter()
+            .filter_map(|s| s.cpu_temp_c.map(|t| (t, s.name.as_str())))
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, n)| n);
+
+        let peak_fan_rpm = self.servers.iter().filter_map(|s| s.max_fan_rpm).max();
+        let active_duties: Vec<u64> = self
+            .servers
+            .iter()
+            .filter(|s| s.mode == "static" || s.mode == "dell-dynamic")
+            .map(|s| u64::from(s.fan_pct))
+            .collect();
+        let avg_fan_pct = if active_duties.is_empty() {
+            None
+        } else {
+            Some(
+                (active_duties.iter().sum::<u64>() as f64 / active_duties.len() as f64 * 10.0)
+                    .round()
+                    / 10.0,
+            )
+        };
+
+        let mut fleet_warnings = Vec::new();
+        if !self.debug_log_writable {
+            fleet_warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "log-unwritable".to_string(),
+                message: "Debug JSONL log path is not writable — check container /logs ownership (UID 1000). Control loop continues safely.".to_string(),
+            });
+        }
+        for host in &self.servers {
+            for w in &host.warnings {
+                if w.level == "crit" || w.level == "warn" {
+                    fleet_warnings.push(HostWarning {
+                        level: w.level.clone(),
+                        code: w.code.clone(),
+                        message: format!("[{}] {}", host.name, w.message),
+                    });
+                }
+            }
+        }
+
+        let uptime_seconds = (now_epoch - self.started_at_epoch).max(0.0) as u64;
+
+        json!({
+            "version": self.version,
+            "demo_mode": self.demo_mode,
+            "now_epoch": now_epoch,
+            "uptime_seconds": uptime_seconds,
+            "loop_interval_seconds": self.loop_interval_seconds,
+            "max_runtime_minutes": self.max_runtime_minutes,
+            "debug_log_writable": self.debug_log_writable,
+            "fleet": {
+                "total_servers": self.servers.len(),
+                "active_servers": active_count,
+                "standby_servers": standby_count,
+                "error_servers": error_count,
+                "emergency_servers": emergency_count,
+                "peak_cpu_temp_c": peak_cpu_temp,
+                "peak_cpu_host": peak_cpu_host,
+                "peak_fan_rpm": peak_fan_rpm,
+                "avg_fan_pct": avg_fan_pct,
+                "warning_count": fleet_warnings.len(),
+            },
+            "warnings": fleet_warnings,
+            "servers": self.servers,
+        })
+    }
+
+    pub fn history_json(&self, server_index: usize, minutes: u64, now_epoch: f64) -> Option<Value> {
+        let host = self.servers.get(server_index)?;
+        let cutoff = if minutes == 0 {
+            0.0
+        } else {
+            now_epoch - (minutes as f64 * 60.0)
+        };
+        let points: Vec<&HistoryPoint> = host
+            .history
+            .iter()
+            .filter(|pt| pt.epoch == 0.0 || pt.epoch >= cutoff)
+            .collect();
+
+        Some(json!({
+            "server_index": host.index,
+            "server": host.name,
+            "minutes": minutes,
+            "points": points,
+        }))
+    }
+}
+
+fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
+    prev_mode != mode
+        || matches!(
+            reason,
+            "startup-init"
+                | "band up"
+                | "band down"
+                | "emergency-enter"
+                | "emergency-static-hold"
+                | "emergency-exit"
+        )
+        || reason.contains("rpm-guard-reassert")
+}
+
+fn parse_local_ts_to_epoch(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp() as f64);
+    }
+    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").ok()?;
+    let dt = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())?;
+    Some(dt.timestamp() as f64)
+}

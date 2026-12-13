@@ -4,6 +4,29 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-13
+
+### Added
+- **Built-in, zero-dependency Rust Web UI (`src/web.rs`, `src/telemetry.rs`, `web/index.html`):**
+  - Enabled by default on `0.0.0.0:8080`, and cleanly disableable (`web_ui_enabled: false`, `WEB_UI_ENABLED=false`, or `--no-web-ui`) so zero ports or threads are opened for ultra-lightweight headless setups.
+  - **Dark Mode by default + Light Mode toggle** (persisted in `localStorage`), zero external CDN/JS dependencies (100% offline-capable).
+  - **Graphical animated SVG fan array:** renders an individual spinning rotor + RPM guard ring for every chassis fan reported by iDRAC, scaled dynamically to live RPM.
+  - **Interactive SVG fan curve & history charts:** stepped curve plot with live operating point, plus `15m`/`1h`/`6h`/`24h` hoverable CPU/inlet/fan-duty history charts pre-seeded from JSONL logs on startup.
+  - **Active warnings banner & filterable event timeline:** flags emergencies, RPM-guard reasserts, possible band hunting, IPMI errors, and unwritable log paths.
+  - **One-click "Review & Submit to GitHub" modal:** generates scrubbed hardware probe or tuning summary Markdown right in the browser, requires explicit user review/approval, and opens a pre-filled GitHub issue (with clipboard copy fallback and zero stored GitHub tokens).
+  - **Strictly read-only & screenshot-safe:** `GET`/`HEAD` only (`405` on mutations), never exposes iDRAC IPs, usernames, or passwords in API responses.
+- **`--demo-ui` mode:** preview and develop the Web UI locally with realistic simulated Dell PowerEdge servers without live iDRAC hardware.
+- **Live-verified PowerEdge compatibility entries:** Documented verified `PowerEdge R630`, `PowerEdge R730xd`, and `PowerEdge R230` (iDRAC8 `2.86`, IPMI `2.0`) baselines in `COMPATIBILITY.md`.
+
+### Fixed
+- **Clean `rpm_guard` formatting in `--summarize-log`:** Replaced Rust `Debug` formatting (`Some(9000)` / `None`) with `9000 RPM` / `none`.
+- **Disambiguated `Product Name` in `--probe`:** Omits redundant `Unknown (...)` BMC product names when FRU `Product Name` is present, and otherwise labels the BMC row `BMC Product Name`.
+- **Plain ASCII ranges:** Replaced Unicode en-dash (`U+2013`) with plain ASCII `-` in `--probe` and `--summarize-log` output so non-UTF8 terminals and Windows pipes stay clean.
+- **Timezone/DST-safe JSONL timestamps:** JSONL telemetry now writes RFC 3339 timestamps with explicit timezone offsets (e.g., `2026-12-13T13:05:00-05:00`), while `--summarize-log` and Web UI history seeding remain backward-compatible with legacy naive `YYYY-MM-DD HH:MM:SS` logs.
+
+### Tests
+- Expanded to 38 unit & integration tests including HTTP routing, read-only enforcement, secret redaction, live `TcpListener` round-trip, RFC 3339 cross-timezone log spans, and probe/summary output formatting.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added

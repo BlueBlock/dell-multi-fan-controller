@@ -60,6 +60,11 @@ impl ProbeReport {
             "- **Privacy:** Allowlist-filtered & scrubbed (no IPs, hostnames, credentials, MACs, Service Tags, or serial numbers)\n\n",
         );
 
+        let has_fru_product_name = self
+            .fru_info
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("product name"));
+
         out.push_str("#### System & iDRAC Identity\n\n");
         if self.fru_info.is_empty() && self.mc_info.is_empty() && self.aux_firmware_rev.is_none() {
             out.push_str("_No FRU or BMC identity data returned._\n\n");
@@ -69,7 +74,14 @@ impl ProbeReport {
                 out.push_str(&format!("| {} | `{}` |\n", k, escape_md_cell(v)));
             }
             for (k, v) in &self.mc_info {
-                out.push_str(&format!("| {} | `{}` |\n", k, escape_md_cell(v)));
+                if k.eq_ignore_ascii_case("product name") {
+                    if has_fru_product_name && v.to_ascii_lowercase().starts_with("unknown") {
+                        continue;
+                    }
+                    out.push_str(&format!("| BMC Product Name | `{}` |\n", escape_md_cell(v)));
+                } else {
+                    out.push_str(&format!("| {} | `{}` |\n", k, escape_md_cell(v)));
+                }
             }
             if let Some(aux) = &self.aux_firmware_rev {
                 out.push_str(&format!(
@@ -102,7 +114,7 @@ impl ProbeReport {
         match (self.fan_rpm_count, self.fan_rpm_min, self.fan_rpm_max) {
             (count, Some(min), Some(max)) if count > 0 => {
                 out.push_str(&format!(
-                    "- **Fan sensors parsed:** {count} (`{min}–{max} RPM`)\n"
+                    "- **Fan sensors parsed:** {count} (`{min}-{max} RPM`)\n"
                 ));
             }
             _ => {

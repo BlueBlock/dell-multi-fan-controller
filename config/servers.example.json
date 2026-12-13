@@ -6,6 +6,8 @@
   "debug_log_max_mb": 10,
   "debug_log_max_files": 3,
   "debug_log_mode": "all",
+  "web_ui_enabled": true,
+  "web_ui_bind": "0.0.0.0:8080",
   "servers": [
     {
       "name": "compute-1u-01",

@@ -1,7 +1,7 @@
 use crate::config::ServerConfig;
 use crate::controller::rotated_log_path;
 use crate::probe::sanitize_command_error;
-use chrono::NaiveDateTime;
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
 struct HostStats {
-    first_ts: Option<NaiveDateTime>,
-    last_ts: Option<NaiveDateTime>,
+    first_ts_epoch: Option<i64>,
+    last_ts_epoch: Option<i64>,
     total_events: usize,
     active_ticks: usize,
     skip_ticks: usize,
@@ -39,8 +39,18 @@ pub struct LogSummary {
     hosts: HashMap<String, HostStats>,
 }
 
-fn parse_ts(raw: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()
+/// Parse RFC 3339 (timezone-aware) or legacy naive `YYYY-MM-DD HH:MM:SS` into Unix epoch seconds.
+fn parse_ts_epoch(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").ok()?;
+    let dt = Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())?;
+    Some(dt.timestamp())
 }
 
 fn format_duration_secs(secs: i64) -> String {
@@ -149,14 +159,18 @@ impl LogSummary {
             let stats = self.hosts.entry(server_name.to_string()).or_default();
             stats.total_events += 1;
 
-            if let Some(ts) = obj.get("ts").and_then(Value::as_str).and_then(parse_ts) {
-                stats.first_ts = Some(match stats.first_ts {
-                    Some(prev) => prev.min(ts),
-                    None => ts,
+            if let Some(ts_epoch) = obj
+                .get("ts")
+                .and_then(Value::as_str)
+                .and_then(parse_ts_epoch)
+            {
+                stats.first_ts_epoch = Some(match stats.first_ts_epoch {
+                    Some(prev) => prev.min(ts_epoch),
+                    None => ts_epoch,
                 });
-                stats.last_ts = Some(match stats.last_ts {
-                    Some(prev) => prev.max(ts),
-                    None => ts,
+                stats.last_ts_epoch = Some(match stats.last_ts_epoch {
+                    Some(prev) => prev.max(ts_epoch),
+                    None => ts_epoch,
                 });
             }
 
@@ -260,11 +274,11 @@ impl LogSummary {
 
             out.push_str(&format!("\n#### {label}\n\n"));
 
-            let duration_secs = match (stats.first_ts, stats.last_ts) {
-                (Some(first), Some(last)) => (last - first).num_seconds().max(0),
+            let duration_secs = match (stats.first_ts_epoch, stats.last_ts_epoch) {
+                (Some(first), Some(last)) => (last - first).max(0),
                 _ => 0,
             };
-            let duration_str = match (stats.first_ts, stats.last_ts) {
+            let duration_str = match (stats.first_ts_epoch, stats.last_ts_epoch) {
                 (Some(_), Some(_)) => format_duration_secs(duration_secs),
                 _ => "unknown".to_string(),
             };
@@ -290,13 +304,13 @@ impl LogSummary {
             if !stats.inlet_temps.is_empty() {
                 let min = *stats.inlet_temps.iter().min().unwrap();
                 let max = *stats.inlet_temps.iter().max().unwrap();
-                out.push_str(&format!("| Inlet / ambient temp | `{min}C–{max}C` |\n"));
+                out.push_str(&format!("| Inlet / ambient temp | `{min}C-{max}C` |\n"));
             }
 
             if !stats.exhaust_temps.is_empty() {
                 let min = *stats.exhaust_temps.iter().min().unwrap();
                 let max = *stats.exhaust_temps.iter().max().unwrap();
-                out.push_str(&format!("| Exhaust temp | `{min}C–{max}C` |\n"));
+                out.push_str(&format!("| Exhaust temp | `{min}C-{max}C` |\n"));
             }
 
             if !stats.fan_pcts.is_empty() {
@@ -383,8 +397,11 @@ impl LogSummary {
                 } else {
                     "dell-dynamic".to_string()
                 };
+                let rpm_guard_desc = cfg
+                    .max_fan_rpm_guard
+                    .map_or_else(|| "none".to_string(), |rpm| format!("{rpm} RPM"));
                 out.push_str(&format!(
-                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={:?}` · `pre_static_cmds={}`\n",
+                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
                     curve.join(", "),
                     cfg.hysteresis_down_c,
                     cfg.min_step_hold_seconds,
@@ -393,7 +410,7 @@ impl LogSummary {
                     cfg.emergency_release_delta_c,
                     cfg.force_static_mode,
                     shutdown_desc,
-                    cfg.max_fan_rpm_guard,
+                    rpm_guard_desc,
                     cfg.pre_static_raw_commands.len(),
                 ));
             }

@@ -3,3 +3,5 @@ pub mod controller;
 pub mod ipmi;
 pub mod probe;
 pub mod summary;
+pub mod telemetry;
+pub mod web;

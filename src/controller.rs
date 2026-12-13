@@ -3,7 +3,8 @@ use crate::ipmi::{
     apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
-use chrono::Local;
+use crate::telemetry::{FanReading, HostTickSnapshot};
+use chrono::{Local, SecondsFormat};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -37,6 +38,11 @@ pub struct ServerState {
 
 pub fn timestamp_now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Timezone-aware RFC 3339 timestamp for JSONL telemetry (immune to TZ changes and DST shifts).
+pub fn timestamp_rfc3339_now() -> String {
+    Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
 pub fn log_line(msg: &str) {
@@ -184,7 +190,7 @@ impl DebugLogger {
 
             payload
                 .entry("ts".to_string())
-                .or_insert_with(|| Value::String(timestamp_now()));
+                .or_insert_with(|| Value::String(timestamp_rfc3339_now()));
 
             let line = serde_json::to_string(&Value::Object(payload))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -203,6 +209,11 @@ impl DebugLogger {
                 self.error_reported = true;
             }
         }
+    }
+
+    /// Returns `false` if a write error has been encountered on the configured debug log path.
+    pub fn is_writable(&self) -> bool {
+        !self.error_reported
     }
 
     /// Record a sanitized IPMI error event without leaking target IPs, hostnames, or raw stderr.
@@ -312,6 +323,25 @@ pub fn control_server<R: IpmiRunner>(
     debug_logger: &mut DebugLogger,
     now_epoch: f64,
 ) -> Result<ServerState, String> {
+    control_server_with_snapshot(
+        runner,
+        server,
+        state,
+        timeout_seconds,
+        debug_logger,
+        now_epoch,
+    )
+    .map(|(next, _)| next)
+}
+
+pub fn control_server_with_snapshot<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    state: &ServerState,
+    timeout_seconds: u64,
+    debug_logger: &mut DebugLogger,
+    now_epoch: f64,
+) -> Result<(ServerState, HostTickSnapshot), String> {
     let sdr = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
     let (cpu_temps, all_temps) = parse_temperatures(&sdr);
     let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
@@ -319,6 +349,10 @@ pub fn control_server<R: IpmiRunner>(
     let fan_sdr = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
     let fan_rpms = parse_fan_rpms(&fan_sdr);
     let max_fan_rpm = fan_rpms.iter().map(|(_name, rpm)| *rpm).max();
+    let fan_readings: Vec<FanReading> = fan_rpms
+        .into_iter()
+        .map(|(name, rpm)| FanReading { name, rpm })
+        .collect();
 
     if cpu_temps.is_empty() {
         // Common when host OS/CPUs are powered off but iDRAC remains reachable.
@@ -346,7 +380,22 @@ pub fn control_server<R: IpmiRunner>(
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
-        return Ok(state.clone());
+        let snap = HostTickSnapshot {
+            mode: "skip".to_string(),
+            reason: "no-cpu-sensors".to_string(),
+            cpu_temp_c: None,
+            cpu_temps: Vec::new(),
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: state.fan_pct,
+            band_index: state.band_index,
+            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            fans: fan_readings,
+            max_fan_rpm,
+            last_change_epoch: state.last_change_epoch,
+            loops_since_reassert: state.loops_since_reassert,
+        };
+        return Ok((state.clone(), snap));
     }
 
     let max_cpu = *cpu_temps.iter().max().expect("cpu_temps is non-empty");
@@ -377,14 +426,30 @@ pub fn control_server<R: IpmiRunner>(
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
-            return Ok(ServerState {
+            let next = ServerState {
                 mode: ControlMode::Static,
                 band_index: emergency_idx,
                 fan_pct: emergency_fan,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
-            });
+            };
+            let snap = HostTickSnapshot {
+                mode: "static".to_string(),
+                reason: "emergency-static-hold".to_string(),
+                cpu_temp_c: Some(max_cpu),
+                cpu_temps,
+                inlet_temp_c: inlet_temp,
+                exhaust_temp_c: exhaust_temp,
+                fan_pct: emergency_fan,
+                band_index: emergency_idx,
+                band_floor_c: server.fan_curve[emergency_idx].temp_gte_c,
+                fans: fan_readings,
+                max_fan_rpm,
+                last_change_epoch: now_epoch,
+                loops_since_reassert: 0,
+            };
+            return Ok((next, snap));
         }
 
         if state.mode != ControlMode::DellDynamic {
@@ -408,14 +473,30 @@ pub fn control_server<R: IpmiRunner>(
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
-            return Ok(ServerState {
+            let next = ServerState {
                 mode: ControlMode::DellDynamic,
                 band_index: state.band_index,
                 fan_pct: state.fan_pct,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
-            });
+            };
+            let snap = HostTickSnapshot {
+                mode: "dell-dynamic".to_string(),
+                reason: "emergency-enter".to_string(),
+                cpu_temp_c: Some(max_cpu),
+                cpu_temps,
+                inlet_temp_c: inlet_temp,
+                exhaust_temp_c: exhaust_temp,
+                fan_pct: state.fan_pct,
+                band_index: state.band_index,
+                band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+                fans: fan_readings,
+                max_fan_rpm,
+                last_change_epoch: now_epoch,
+                loops_since_reassert: 0,
+            };
+            return Ok((next, snap));
         }
 
         log_line(&format!(
@@ -437,7 +518,22 @@ pub fn control_server<R: IpmiRunner>(
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
-        return Ok(state.clone());
+        let snap = HostTickSnapshot {
+            mode: "dell-dynamic".to_string(),
+            reason: "emergency-hold".to_string(),
+            cpu_temp_c: Some(max_cpu),
+            cpu_temps,
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: state.fan_pct,
+            band_index: state.band_index,
+            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            fans: fan_readings,
+            max_fan_rpm,
+            last_change_epoch: state.last_change_epoch,
+            loops_since_reassert: state.loops_since_reassert,
+        };
+        return Ok((state.clone(), snap));
     }
 
     if state.mode == ControlMode::DellDynamic {
@@ -466,14 +562,30 @@ pub fn control_server<R: IpmiRunner>(
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
-            return Ok(ServerState {
+            let next = ServerState {
                 mode: ControlMode::Static,
                 band_index: desired_idx,
                 fan_pct: desired_fan,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
-            });
+            };
+            let snap = HostTickSnapshot {
+                mode: "static".to_string(),
+                reason: "emergency-exit".to_string(),
+                cpu_temp_c: Some(max_cpu),
+                cpu_temps,
+                inlet_temp_c: inlet_temp,
+                exhaust_temp_c: exhaust_temp,
+                fan_pct: desired_fan,
+                band_index: desired_idx,
+                band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
+                fans: fan_readings,
+                max_fan_rpm,
+                last_change_epoch: now_epoch,
+                loops_since_reassert: 0,
+            };
+            return Ok((next, snap));
         }
 
         log_line(&format!(
@@ -496,7 +608,22 @@ pub fn control_server<R: IpmiRunner>(
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
-        return Ok(state.clone());
+        let snap = HostTickSnapshot {
+            mode: "dell-dynamic".to_string(),
+            reason: "await-recovery".to_string(),
+            cpu_temp_c: Some(max_cpu),
+            cpu_temps,
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: state.fan_pct,
+            band_index: state.band_index,
+            band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+            fans: fan_readings,
+            max_fan_rpm,
+            last_change_epoch: state.last_change_epoch,
+            loops_since_reassert: state.loops_since_reassert,
+        };
+        return Ok((state.clone(), snap));
     }
 
     let (desired_idx, base_reason) = maybe_change_band(server, state, max_cpu, now_epoch);
@@ -524,14 +651,30 @@ pub fn control_server<R: IpmiRunner>(
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
-        return Ok(ServerState {
+        let next = ServerState {
             mode: ControlMode::Static,
             band_index: desired_idx,
             fan_pct: desired_fan,
             last_change_epoch: now_epoch,
             loops_since_reassert: 0,
             initialized: true,
-        });
+        };
+        let snap = HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: base_reason.to_string(),
+            cpu_temp_c: Some(max_cpu),
+            cpu_temps,
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: desired_fan,
+            band_index: desired_idx,
+            band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
+            fans: fan_readings,
+            max_fan_rpm,
+            last_change_epoch: now_epoch,
+            loops_since_reassert: 0,
+        };
+        return Ok((next, snap));
     }
 
     // Re-assert periodically to avoid drift while reducing unnecessary IPMI writes.
@@ -561,7 +704,7 @@ pub fn control_server<R: IpmiRunner>(
     payload.insert("server".into(), Value::from(server.name.clone()));
     payload.insert("mode".into(), Value::from(state.mode.as_str()));
     payload.insert("temp_c".into(), Value::from(max_cpu));
-    payload.insert("reason".into(), Value::from(reason));
+    payload.insert("reason".into(), Value::from(reason.clone()));
     payload.insert("fan_pct".into(), Value::from(state.fan_pct));
     payload.insert("band_index".into(), Value::from(state.band_index));
     payload.insert(
@@ -572,14 +715,30 @@ pub fn control_server<R: IpmiRunner>(
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
     debug_logger.write_event(payload);
 
-    Ok(ServerState {
+    let next = ServerState {
         mode: state.mode,
         band_index: state.band_index,
         fan_pct: state.fan_pct,
         last_change_epoch: state.last_change_epoch,
         loops_since_reassert,
         initialized: true,
-    })
+    };
+    let snap = HostTickSnapshot {
+        mode: state.mode.as_str().to_string(),
+        reason,
+        cpu_temp_c: Some(max_cpu),
+        cpu_temps,
+        inlet_temp_c: inlet_temp,
+        exhaust_temp_c: exhaust_temp,
+        fan_pct: state.fan_pct,
+        band_index: state.band_index,
+        band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+        fans: fan_readings,
+        max_fan_rpm,
+        last_change_epoch: state.last_change_epoch,
+        loops_since_reassert,
+    };
+    Ok((next, snap))
 }
 
 pub fn apply_shutdown_safety<R: IpmiRunner>(

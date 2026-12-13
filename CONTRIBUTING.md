@@ -29,6 +29,12 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 ```
 
+To preview the Web UI locally with simulated Dell PowerEdge servers (no iDRAC required):
+
+```bash
+cargo run -- --demo-ui
+```
+
 To verify the container image locally:
 
 ```bash
@@ -47,7 +53,10 @@ docker run --rm dell-multi-fan-controller:local --version
 | `src/controller.rs` | State machine (`ControlMode`, `ServerState`), hysteresis & dwell logic, emergency handling, RPM guard, JSONL `DebugLogger`, and shutdown safety profiles. |
 | `src/probe.rs` | Read-only hardware compatibility probe (`--probe` / `--probe-host`), allowlist FRU/BMC filtering, defense-in-depth PII/IP/MAC/Service-Tag scrubbing, and Markdown formatting. |
 | `src/summary.rs` | Offline scrubbed JSONL history & curve profile summarizer (`--summarize-log`), supporting rotated backups, percentile stats, band residency, and hunting detection. |
-| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--probe`, `--probe-host`, `--summarize-log`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, canary runtime timer, and main entrypoint. |
+| `src/telemetry.rs` | Live in-memory telemetry ring buffer (24h per host), warning evaluator (emergency, RPM guard, band hunting, IPMI errors), and screenshot-safe JSON DTOs. |
+| `src/web.rs` | Embedded pure-Rust HTTP/1.1 read-only server (`std::net::TcpListener`), `/api/*` endpoints, security headers, and `--demo-ui` simulator. |
+| `web/index.html` | Self-contained offline Dark/Light Web UI SPA (animated SVG fans, curve plot, history charts, and Review & Submit to GitHub modal). |
+| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--no-web-ui`, `--web-ui-bind`, `--demo-ui`, `--probe`, `--probe-host`, `--summarize-log`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, and entrypoint. |
 | `tests/controller_tests.rs` | Unit and integration tests using an in-memory `MockIpmi` runner (no live iDRAC required). |
 | `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.21` non-root (`appuser` UID 1000) image. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |

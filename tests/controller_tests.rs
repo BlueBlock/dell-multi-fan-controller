@@ -1,21 +1,29 @@
 use dell_multi_fan_controller::config::{
-    load_config_metadata_only, load_config_with_env, parse_raw_sequences, DebugLogMode, FanBand,
-    SecretString, ServerConfig,
+    load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControllerConfig,
+    DebugLogMode, FanBand, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, control_server, initial_state, maybe_change_band, rotated_log_path,
-    ControlMode, DebugLogger, ServerState,
+    apply_shutdown_safety, control_server, control_server_with_snapshot, initial_state,
+    maybe_change_band, rotated_log_path, ControlMode, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
 use dell_multi_fan_controller::probe::{parse_pcie_response_status, run_probe, scrub_text};
 use dell_multi_fan_controller::summary::summarize_log_path;
+use dell_multi_fan_controller::telemetry::TelemetryState;
+use dell_multi_fan_controller::web::{
+    build_demo_fixture, route_request, spawn_web_server, WebContext,
+};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
 
 const SAMPLE_TEMP_SDR: &str = "\
@@ -702,8 +710,12 @@ fn test_probe_is_strictly_read_only_and_parses_all_fields() {
     assert!(md.contains("PowerEdge R730xd"));
     assert!(md.contains("2.86"));
     assert!(md.contains("54C, 58C"));
-    assert!(md.contains("3480–3720 RPM"));
+    assert!(md.contains("3480-3720 RPM"));
     assert!(md.contains("disabled / off"));
+    // Plain ASCII dash only (no en-dash) and no duplicate "Unknown (0x100)" Product Name row
+    assert!(!md.contains('\u{2013}'));
+    assert!(!md.contains("Unknown (0x100)"));
+    assert_eq!(md.matches("| Product Name |").count(), 1);
 }
 
 #[test]
@@ -983,8 +995,11 @@ fn test_summarize_log_reads_rotated_files_scrubs_names_and_flags_hunting() {
     assert!(md.contains("#### Host #1"));
     assert!(md.contains("40m"));
     assert!(md.contains("`7 active`, `1 skipped`, `1 errors`"));
-    assert!(md.contains("21C–25C"));
-    assert!(md.contains("24C–36C"));
+    assert!(md.contains("21C-25C"));
+    assert!(md.contains("24C-36C"));
+    assert!(!md.contains('\u{2013}'));
+    assert!(md.contains("rpm_guard=9000 RPM"));
+    assert!(!md.contains("Some("));
     assert!(md.contains("1 hold-down saves"));
     assert!(md.contains("1 emergency"));
     assert!(md.contains("1 RPM-guard reasserts"));
@@ -1030,4 +1045,277 @@ fn test_config_debug_log_options_and_metadata_only_loader() {
     .unwrap();
     let err = load_config_with_env(&bad_cfg, |_| None).unwrap_err();
     assert!(err.contains("debug_log_mode"));
+}
+
+fn make_controller_config() -> ControllerConfig {
+    ControllerConfig {
+        loop_interval_seconds: 30,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        debug_log_path: None,
+        debug_log_max_mb: 10,
+        debug_log_max_files: 3,
+        debug_log_mode: DebugLogMode::All,
+        web_ui_enabled: true,
+        web_ui_bind: "127.0.0.1:0".to_string(),
+    }
+}
+
+#[test]
+fn test_web_ui_routes_are_read_only_and_never_expose_secrets() {
+    let mut srv = make_server();
+    srv.name = "rack-node-01".to_string();
+    srv.idrac_host = "198.51.100.88".to_string();
+    srv.idrac_username = "secret_bmc_user".to_string();
+    srv.idrac_password = SecretString::new("ultra-secret-pw");
+
+    let ctrl = make_controller_config();
+    let mut telemetry = TelemetryState::new(&ctrl, &[srv.clone()], 900.0, false);
+
+    let mock_tick = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_next, snap) = control_server_with_snapshot(
+        &mock_tick,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    telemetry.record_tick(&srv.name, snap, 1000.0);
+
+    let ctx = WebContext {
+        telemetry: Arc::new(RwLock::new(telemetry)),
+        servers: Arc::new(vec![srv]),
+        default_timeout_seconds: 20,
+        demo_mode: false,
+    };
+    let noop_runner = MockIpmi::from_outputs(&[]);
+
+    // Root HTML serves dark-mode-by-default UI with light mode toggle & GitHub modal
+    let root = route_request("GET", "/", &ctx, &noop_runner);
+    assert_eq!(root.status_code, 200);
+    let html = String::from_utf8(root.body).unwrap();
+    assert!(html.contains("data-theme=\"dark\""));
+    assert!(html.contains("Light Mode"));
+    assert!(html.contains("Contribute Report"));
+
+    // Strictly read-only: POST must be rejected with 405
+    let post = route_request("POST", "/api/status", &ctx, &noop_runner);
+    assert_eq!(post.status_code, 405);
+
+    // /api/status includes fans & temps but NEVER exposes idrac_host, username, or password
+    let status = route_request("GET", "/api/status", &ctx, &noop_runner);
+    assert_eq!(status.status_code, 200);
+    let status_text = String::from_utf8(status.body).unwrap();
+    for secret in ["198.51.100.88", "secret_bmc_user", "ultra-secret-pw"] {
+        assert!(
+            !status_text.contains(secret),
+            "/api/status must not expose '{secret}'"
+        );
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+    assert_eq!(parsed["servers"][0]["fans"].as_array().unwrap().len(), 3);
+    assert_eq!(parsed["servers"][0]["cpu_temp_c"], 58);
+    assert_eq!(parsed["servers"][0]["inlet_temp_c"], 23);
+
+    // /api/history works for valid index and returns 404 for out-of-range
+    let hist_ok = route_request(
+        "GET",
+        "/api/history?server=0&minutes=60",
+        &ctx,
+        &noop_runner,
+    );
+    assert_eq!(hist_ok.status_code, 200);
+    let hist_404 = route_request(
+        "GET",
+        "/api/history?server=99&minutes=60",
+        &ctx,
+        &noop_runner,
+    );
+    assert_eq!(hist_404.status_code, 404);
+
+    // /api/events returns timeline
+    let events = route_request("GET", "/api/events", &ctx, &noop_runner);
+    assert_eq!(events.status_code, 200);
+}
+
+#[test]
+fn test_web_ui_probe_and_summary_endpoints_return_scrubbed_markdown() {
+    let mut srv = make_server();
+    srv.name = "private-prod-server".to_string();
+    srv.idrac_host = "198.51.100.77".to_string();
+    srv.idrac_password = SecretString::new("super-secret-pass");
+
+    let ctrl = make_controller_config();
+    let mut telemetry = TelemetryState::new(&ctrl, &[srv.clone()], 900.0, false);
+    let mock_tick = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_next, snap) = control_server_with_snapshot(
+        &mock_tick,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    telemetry.record_tick(&srv.name, snap, 1000.0);
+
+    let ctx = WebContext {
+        telemetry: Arc::new(RwLock::new(telemetry)),
+        servers: Arc::new(vec![srv]),
+        default_timeout_seconds: 20,
+        demo_mode: false,
+    };
+
+    let probe_mock = MockIpmi::from_outputs(&[
+        SAMPLE_MC_INFO,
+        SAMPLE_FRU_PRINT,
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 01 00 00\n",
+    ]);
+    let probe_resp = route_request("GET", "/api/probe/0", &ctx, &probe_mock);
+    assert_eq!(probe_resp.status_code, 200);
+    let probe_json: serde_json::Value = serde_json::from_slice(&probe_resp.body).unwrap();
+    assert_eq!(probe_json["model"], "PowerEdge R730xd");
+    assert_eq!(probe_json["idrac"], "iDRAC firmware 2.86");
+    let probe_md = probe_json["markdown"].as_str().unwrap();
+    for forbidden in [
+        "7X9Z1A2",
+        "198.51.100.77",
+        "super-secret-pass",
+        "private-prod-server",
+    ] {
+        assert!(!probe_md.contains(forbidden));
+    }
+
+    let summary_resp = route_request("GET", "/api/summary", &ctx, &probe_mock);
+    assert_eq!(summary_resp.status_code, 200);
+    let summary_json: serde_json::Value = serde_json::from_slice(&summary_resp.body).unwrap();
+    let summary_md = summary_json["markdown"].as_str().unwrap();
+    assert!(summary_md.contains("#### Host #1"));
+    assert!(!summary_md.contains("private-prod-server"));
+    assert!(!summary_md.contains("super-secret-pass"));
+}
+
+#[test]
+fn test_web_ui_live_tcp_server_serves_and_stops_cleanly() {
+    let (_ctrl, servers, state) = build_demo_fixture();
+    let ctx = Arc::new(WebContext {
+        telemetry: Arc::new(RwLock::new(state)),
+        servers: Arc::new(servers),
+        default_timeout_seconds: 20,
+        demo_mode: true,
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = spawn_web_server("127.0.0.1:0", ctx, Arc::clone(&stop)).unwrap();
+
+    let mut stream = TcpStream::connect(&addr).unwrap();
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+
+    assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(raw.contains("X-Frame-Options: DENY"));
+    assert!(raw.contains("X-Content-Type-Options: nosniff"));
+    assert!(raw.contains("\"status\":\"ok\""));
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+}
+
+#[test]
+fn test_config_web_ui_defaults_and_disable_toggle() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "web_ui_enabled": false,
+            "web_ui_bind": "127.0.0.1:9090",
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (ctrl, _) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert!(!ctrl.web_ui_enabled);
+    assert_eq!(ctrl.web_ui_bind, "127.0.0.1:9090");
+
+    // Default when omitted in existing v1.x configs: enabled on 0.0.0.0:8080
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("servers.example.json");
+    let (default_ctrl, _) = load_config_metadata_only(&example_path).unwrap();
+    assert!(default_ctrl.web_ui_enabled);
+    assert_eq!(default_ctrl.web_ui_bind, "0.0.0.0:8080");
+}
+
+#[test]
+fn test_demo_fixture_populates_servers_fans_history_and_warnings() {
+    let (_ctrl, servers, state) = build_demo_fixture();
+    assert_eq!(servers.len(), 3);
+    assert_eq!(state.servers[0].fans.len(), 6);
+    assert_eq!(state.servers[1].fans.len(), 6);
+    assert!(state.servers[0].history.len() >= 120);
+    assert!(!state.servers[1].warnings.is_empty());
+}
+
+#[test]
+fn test_probe_disambiguates_non_unknown_bmc_product_name() {
+    let srv = make_server();
+    let mc_named = "\
+Firmware Revision : 2.86
+Product Name      : iDRAC8 Enterprise
+";
+    let mock = MockIpmi::from_outputs(&[
+        mc_named,
+        SAMPLE_FRU_PRINT,
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 01 00 00\n",
+    ]);
+
+    let md = run_probe(&mock, &srv, 20).to_markdown("Host #1");
+    assert!(md.contains("| Product Name | `PowerEdge R730xd` |"));
+    assert!(md.contains("| BMC Product Name | `iDRAC8 Enterprise` |"));
+}
+
+#[test]
+fn test_summarize_log_handles_rfc3339_tz_change_and_none_rpm_guard() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("tz_shift.jsonl");
+
+    // 18:00:00+00:00 (UTC) and 13:30:00-05:00 (EST) are exactly 30 minutes apart!
+    let lines = [
+        json!({"ts":"2026-12-13T18:00:00+00:00","server":"s1","mode":"static","reason":"startup-init","temp_c":50,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T13:30:00-05:00","server":"s1","mode":"static","reason":"hold band","temp_c":52,"fan_pct":10,"band_index":0,"max_fan_rpm":3100}).to_string(),
+    ];
+    fs::write(&log_file, lines.join("\n") + "\n").unwrap();
+
+    let mut srv = make_server();
+    srv.name = "s1".to_string();
+    srv.max_fan_rpm_guard = None;
+
+    let md = summarize_log_path(&log_file)
+        .unwrap()
+        .to_markdown(Some(&[srv]));
+    assert!(
+        md.contains("`30m`"),
+        "expected exact 30m span across UTC->EST TZ switch:\n{md}"
+    );
+    assert!(md.contains("rpm_guard=none"));
+    assert!(!md.contains("rpm_guard=None"));
 }

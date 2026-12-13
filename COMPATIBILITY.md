@@ -24,7 +24,10 @@ Verified reports submitted via [Hardware Compatibility Reports](https://github.c
 
 | PowerEdge Model | iDRAC / Firmware | Status | 3rd-Party PCIe / Storage / GPU Class | Recommended Settings & Quirks | Report |
 |---|---|---|---|---|---|
-| *(Awaiting first community submissions)* | — | — | — | Run `--probe-host` below to add your model! | [Submit](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) |
+| **PowerEdge R630** | iDRAC8 `2.86` (IPMI `2.0`, Aux `0x00 0x06 0x56 0x56`) | Works (`force_static_mode`) | 1U rack (2 CPU sensors, 14 fan sensors) | Verified static curves, hysteresis/dwell, periodic reassert, and read-only `--probe`. | Maintainer verified |
+| **PowerEdge R730xd** | iDRAC8 `2.86` (IPMI `2.0`, Aux `0x00 0x06 0x56 0x56`) | Works (`force_static_mode`) | 2U rack (2 CPU sensors, 6 fan sensors; third-party PCIe/NVMe compatible) | Verified static curves, hysteresis/dwell, powered-off skip, and read-only `--probe`. | Maintainer verified |
+| **PowerEdge R230** | iDRAC8 `2.86` (IPMI `2.0`, Aux `0x00 0x06 0x56 0x56`) | Works (`force_static_mode`) | 1U entry rack (1 CPU sensor, 4 fan sensors) | Verified over high-latency WAN link using per-host `command_timeout_seconds`. | Maintainer verified |
+| *(More models welcome!)* | — | — | — | Run `--probe-host` below to add your model! | [Submit](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) |
 
 ### Status Legend
 

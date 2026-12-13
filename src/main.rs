@@ -2,16 +2,21 @@ use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, FanBand, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, control_server, initial_state, log_line, DebugLogger, ServerState,
+    apply_shutdown_safety, control_server_with_snapshot, initial_state, log_line, DebugLogger,
+    ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
 use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::summary::summarize_log_path;
+use dell_multi_fan_controller::telemetry::TelemetryState;
+use dell_multi_fan_controller::web::{
+    build_demo_fixture, spawn_web_server, tick_demo_state, WebContext,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn now_epoch_seconds() -> f64 {
@@ -31,19 +36,52 @@ fn wait_interruptible(duration: Duration, stop_flag: &AtomicBool, wake: &(Mutex<
     });
 }
 
+fn parse_env_bool(key: &str) -> Option<bool> {
+    let raw = std::env::var(key).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn install_signal_handler(
+    stop_requested: &Arc<AtomicBool>,
+    wake_pair: &Arc<(Mutex<bool>, Condvar)>,
+) {
+    let stop_flag = Arc::clone(stop_requested);
+    let wake = Arc::clone(wake_pair);
+    if let Err(err) = ctrlc::set_handler(move || {
+        stop_flag.store(true, Ordering::SeqCst);
+        let (lock, cvar) = &*wake;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+    }) {
+        log_line(&format!(
+            "Warning: unable to register signal handler: {err}"
+        ));
+    }
+}
+
 fn print_help() {
     let name = env!("CARGO_PKG_NAME");
     let ver = env!("CARGO_PKG_VERSION");
     println!(
         "{name} {ver}\n\n\
 Usage:\n  \
-  {name} [--config <path>] [--check-config]\n  \
+  {name} [--config <path>] [--check-config] [--no-web-ui] [--web-ui-bind <addr>]\n  \
   {name} --probe [--config <path>] [--server <name>]\n  \
   IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]\n  \
-  {name} --summarize-log <path> [--config <path>]\n\n\
+  {name} --summarize-log <path> [--config <path>]\n  \
+  {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
   --config <path>          Path to servers.json (default: $CONFIG_PATH or /app/config/servers.json)\n  \
   --check-config           Validate configuration and exit without contacting iDRAC hosts\n  \
+  --no-web-ui              Disable the built-in Web UI (or set WEB_UI_ENABLED=false)\n  \
+  --web-ui-bind <addr>     Web UI listen address (default: 0.0.0.0:8080 or $WEB_UI_BIND)\n  \
+  --demo-ui                Run the Web UI locally with simulated Dell servers (no iDRAC required)\n  \
   --probe                  Run read-only scrubbed hardware probe for servers in servers.json\n  \
   --server <name>          Limit --probe to one server name from servers.json\n  \
   --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
@@ -53,6 +91,54 @@ Options:\n  \
   -V, --version            Print version and exit\n  \
   -h, --help               Print this help message"
     );
+}
+
+fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
+    let (_ctrl, servers, state) = build_demo_fixture();
+    let bind_addr = cli_bind
+        .or_else(|| std::env::var("WEB_UI_BIND").ok())
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    install_signal_handler(&stop_requested, &wake_pair);
+
+    let telemetry = Arc::new(RwLock::new(state));
+    let ctx = Arc::new(WebContext {
+        telemetry: Arc::clone(&telemetry),
+        servers: Arc::new(servers),
+        default_timeout_seconds: 20,
+        demo_mode: true,
+    });
+
+    let (bound_addr, web_handle) =
+        match spawn_web_server(&bind_addr, ctx, Arc::clone(&stop_requested)) {
+            Ok(res) => res,
+            Err(err) => {
+                log_line(&format!("Fatal Web UI error: {err}"));
+                return ExitCode::FAILURE;
+            }
+        };
+
+    log_line(&format!(
+        "Demo Web UI running at http://{bound_addr} (simulated Dell servers, no IPMI calls). Press Ctrl+C to stop."
+    ));
+
+    let mut tick = 1u64;
+    while !stop_requested.load(Ordering::SeqCst) {
+        wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
+        if stop_requested.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Ok(mut guard) = telemetry.write() {
+            tick_demo_state(&mut guard, tick);
+        }
+        tick += 1;
+    }
+
+    let _ = web_handle.join();
+    log_line("Demo Web UI stopped.");
+    ExitCode::SUCCESS
 }
 
 fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> ExitCode {
@@ -207,6 +293,9 @@ fn main() -> ExitCode {
     let mut probe_timeout: u64 = 20;
     let mut summarize_log: Option<PathBuf> = None;
     let mut cli_config_path: Option<PathBuf> = None;
+    let mut cli_no_web_ui = false;
+    let mut cli_web_ui_bind: Option<String> = None;
+    let mut demo_ui = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -221,6 +310,21 @@ fn main() -> ExitCode {
             }
             "--check-config" => {
                 check_only = true;
+            }
+            "--no-web-ui" => {
+                cli_no_web_ui = true;
+            }
+            "--web-ui-bind" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    cli_web_ui_bind = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --web-ui-bind requires host:port");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--demo-ui" => {
+                demo_ui = true;
             }
             "--probe" => {
                 probe_config = true;
@@ -290,6 +394,10 @@ fn main() -> ExitCode {
         i += 1;
     }
 
+    if demo_ui {
+        return run_demo_ui(cli_web_ui_bind);
+    }
+
     if let Some(log_path) = summarize_log {
         return run_log_summary(&log_path, cli_config_path.as_deref());
     }
@@ -322,12 +430,32 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let web_ui_enabled = if cli_no_web_ui {
+        false
+    } else if let Some(env_enabled) = parse_env_bool("WEB_UI_ENABLED") {
+        env_enabled
+    } else {
+        controller_config.web_ui_enabled
+    };
+    let web_ui_bind = cli_web_ui_bind
+        .or_else(|| {
+            std::env::var("WEB_UI_BIND")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| controller_config.web_ui_bind.clone());
+
     if check_only {
         log_line(&format!(
-            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s",
+            "Configuration OK. enabled_servers={} loop_interval={}s timeout={}s web_ui={}",
             enabled_servers.len(),
             controller_config.loop_interval_seconds,
-            controller_config.command_timeout_seconds
+            controller_config.command_timeout_seconds,
+            if web_ui_enabled {
+                web_ui_bind.as_str()
+            } else {
+                "disabled"
+            }
         ));
         return ExitCode::SUCCESS;
     }
@@ -361,23 +489,42 @@ fn main() -> ExitCode {
 
     let stop_requested = Arc::new(AtomicBool::new(false));
     let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    install_signal_handler(&stop_requested, &wake_pair);
 
-    {
-        let stop_flag = Arc::clone(&stop_requested);
-        let wake = Arc::clone(&wake_pair);
-        if let Err(err) = ctrlc::set_handler(move || {
-            stop_flag.store(true, Ordering::SeqCst);
-            let (lock, cvar) = &*wake;
-            if let Ok(mut stopped) = lock.lock() {
-                *stopped = true;
-                cvar.notify_all();
-            }
-        }) {
-            log_line(&format!(
-                "Warning: unable to register signal handler: {err}"
-            ));
+    let enabled_servers = Arc::new(enabled_servers);
+    let (telemetry_store, web_handle) = if web_ui_enabled {
+        let mut telemetry_state = TelemetryState::new(
+            &controller_config,
+            &enabled_servers,
+            now_epoch_seconds(),
+            false,
+        );
+        if let Some(ref log_path) = controller_config.debug_log_path {
+            telemetry_state.seed_from_jsonl_path(Path::new(log_path));
         }
-    }
+        let store = Arc::new(RwLock::new(telemetry_state));
+        let web_ctx = Arc::new(WebContext {
+            telemetry: Arc::clone(&store),
+            servers: Arc::clone(&enabled_servers),
+            default_timeout_seconds: controller_config.command_timeout_seconds,
+            demo_mode: false,
+        });
+        match spawn_web_server(&web_ui_bind, web_ctx, Arc::clone(&stop_requested)) {
+            Ok((bound_addr, handle)) => {
+                log_line(&format!("Web UI listening on http://{bound_addr}"));
+                (Some(store), Some(handle))
+            }
+            Err(err) => {
+                log_line(&format!(
+                    "Warning: {err}. Continuing fan control without Web UI."
+                ));
+                (None, None)
+            }
+        }
+    } else {
+        log_line("Web UI disabled.");
+        (None, None)
+    };
 
     let runner = IpmitoolRunner;
     let mut debug_logger = DebugLogger::with_options(
@@ -397,26 +544,39 @@ fn main() -> ExitCode {
     let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
 
     while !stop_requested.load(Ordering::SeqCst) {
-        for server in &enabled_servers {
+        for server in enabled_servers.iter() {
             if stop_requested.load(Ordering::SeqCst) {
                 break;
             }
             let current_state = &states[&server.name];
             let host_timeout = server.effective_timeout(controller_config.command_timeout_seconds);
-            match control_server(
+            let now = now_epoch_seconds();
+            match control_server_with_snapshot(
                 &runner,
                 server,
                 current_state,
                 host_timeout,
                 &mut debug_logger,
-                now_epoch_seconds(),
+                now,
             ) {
-                Ok(next_state) => {
+                Ok((next_state, snapshot)) => {
                     states.insert(server.name.clone(), next_state);
+                    if let Some(ref store) = telemetry_store {
+                        if let Ok(mut guard) = store.write() {
+                            guard.debug_log_writable = debug_logger.is_writable();
+                            guard.record_tick(&server.name, snapshot, now);
+                        }
+                    }
                 }
                 Err(err) => {
                     log_line(&format!("[{}] error={err}", server.name));
                     debug_logger.write_error_event(&server.name, &err);
+                    if let Some(ref store) = telemetry_store {
+                        if let Ok(mut guard) = store.write() {
+                            guard.debug_log_writable = debug_logger.is_writable();
+                            guard.record_error(&server.name, &err, now);
+                        }
+                    }
                 }
             }
         }
@@ -446,5 +606,8 @@ fn main() -> ExitCode {
         &enabled_servers,
         controller_config.command_timeout_seconds,
     );
+    if let Some(handle) = web_handle {
+        let _ = handle.join();
+    }
     ExitCode::SUCCESS
 }
