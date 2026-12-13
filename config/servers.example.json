@@ -3,6 +3,9 @@
   "command_timeout_seconds": 20,
   "max_runtime_minutes": 180,
   "debug_log_path": "/logs/dell-multi-fan-controller.jsonl",
+  "debug_log_max_mb": 10,
+  "debug_log_max_files": 3,
+  "debug_log_mode": "all",
   "servers": [
     {
       "name": "compute-1u-01",

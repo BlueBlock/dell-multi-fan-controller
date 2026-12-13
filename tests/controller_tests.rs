@@ -1,14 +1,16 @@
 use dell_multi_fan_controller::config::{
-    load_config_with_env, parse_raw_sequences, FanBand, SecretString, ServerConfig,
+    load_config_metadata_only, load_config_with_env, parse_raw_sequences, DebugLogMode, FanBand,
+    SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, control_server, initial_state, maybe_change_band, ControlMode,
-    DebugLogger, ServerState,
+    apply_shutdown_safety, control_server, initial_state, maybe_change_band, rotated_log_path,
+    ControlMode, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::{
     build_ipmitool_args, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
 use dell_multi_fan_controller::probe::{parse_pcie_response_status, run_probe, scrub_text};
+use dell_multi_fan_controller::summary::summarize_log_path;
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -806,4 +808,226 @@ fn test_probe_pcie_response_parser() {
     );
     assert_eq!(parse_pcie_response_status("aa bb cc"), "raw: aa bb cc");
     assert_eq!(parse_pcie_response_status(""), "unrecognized response");
+}
+
+#[test]
+fn test_debug_logger_rotation_enforces_size_and_max_files() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("events.jsonl");
+
+    // Tiny 220-byte limit forces rotation across several writes with max 2 backups.
+    let mut logger = DebugLogger::with_options(
+        Some(log_file.to_string_lossy().to_string()),
+        220,
+        2,
+        DebugLogMode::All,
+    );
+
+    let srv = make_server();
+    let mut state = initial_state(&srv);
+    for tick in 0..8 {
+        let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+        state = control_server(
+            &mock,
+            &srv,
+            &state,
+            20,
+            &mut logger,
+            1000.0 + (tick as f64) * 30.0,
+        )
+        .unwrap();
+    }
+
+    assert!(log_file.is_file());
+    assert!(rotated_log_path(&log_file, 1).is_file());
+    assert!(rotated_log_path(&log_file, 2).is_file());
+    assert!(!rotated_log_path(&log_file, 3).exists());
+
+    // Every rotated file must contain valid JSONL lines
+    for p in [
+        log_file.clone(),
+        rotated_log_path(&log_file, 1),
+        rotated_log_path(&log_file, 2),
+    ] {
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.trim().is_empty());
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["server"], "test-server");
+        }
+    }
+}
+
+#[test]
+fn test_debug_logger_changes_mode_suppresses_steady_holds() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("changes.jsonl");
+
+    let mut srv = make_server();
+    srv.reassert_static_every_loops = 10;
+
+    let mut logger = DebugLogger::with_options(
+        Some(log_file.to_string_lossy().to_string()),
+        10 * 1024 * 1024,
+        3,
+        DebugLogMode::Changes,
+    );
+
+    let cool_sdr =
+        "Inlet Temp | 04h | ok | 7.1 | 23 degrees C\nTemp | 0Eh | ok | 3.1 | 40 degrees C\n";
+    let hot_sdr =
+        "Inlet Temp | 04h | ok | 7.1 | 24 degrees C\nTemp | 0Eh | ok | 3.1 | 60 degrees C\n";
+
+    // Tick 1: startup-init -> logged
+    let m1 = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let st = control_server(&m1, &srv, &initial_state(&srv), 20, &mut logger, 100.0).unwrap();
+
+    // Tick 2: steady hold band -> suppressed
+    let m2 = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR]);
+    let st = control_server(&m2, &srv, &st, 20, &mut logger, 130.0).unwrap();
+
+    // Tick 3: steady hold band -> suppressed
+    let m3 = MockIpmi::from_outputs(&[cool_sdr, SAMPLE_FAN_SDR]);
+    let st = control_server(&m3, &srv, &st, 20, &mut logger, 160.0).unwrap();
+
+    // Tick 4: band up -> logged
+    let m4 = MockIpmi::from_outputs(&[hot_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let _st = control_server(&m4, &srv, &st, 20, &mut logger, 190.0).unwrap();
+
+    // Error event -> logged
+    logger.write_error_event(
+        &srv.name,
+        "ipmitool timed out after 20s cmd=ipmitool -H 198.51.100.55 -U root -E sdr",
+    );
+
+    let text = fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["reason"], "startup-init");
+    assert_eq!(lines[1]["reason"], "band up");
+    assert_eq!(lines[2]["mode"], "error");
+    assert_eq!(lines[2]["error"], "timed out");
+    // Ensure IP never leaked into error event
+    assert!(!text.contains("198.51.100.55"));
+}
+
+#[test]
+fn test_telemetry_includes_inlet_and_exhaust_temps() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("ambient.jsonl");
+    let mut logger = DebugLogger::new(Some(log_file.to_string_lossy().to_string()));
+
+    let srv = make_server();
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    control_server(&mock, &srv, &initial_state(&srv), 20, &mut logger, 100.0).unwrap();
+
+    let text = fs::read_to_string(&log_file).unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(rec["temp_c"], 58);
+    assert_eq!(rec["inlet_temp_c"], 23);
+    assert_eq!(rec["exhaust_temp_c"], 31);
+}
+
+#[test]
+fn test_summarize_log_reads_rotated_files_scrubs_names_and_flags_hunting() {
+    let tmp = TempDir::new().unwrap();
+    let base_log = tmp.path().join("controller.jsonl");
+    let backup_log = rotated_log_path(&base_log, 1);
+
+    let private_name = "prod-dc1-node.internal";
+
+    // Older rotated file (.1) with 4 rapid band transitions over 15 min
+    let older_lines = [
+        json!({"ts":"2026-12-13 10:00:00","server":private_name,"mode":"static","reason":"startup-init","temp_c":52,"inlet_temp_c":22,"exhaust_temp_c":30,"fan_pct":10,"band_index":0,"max_fan_rpm":3200}),
+        json!({"ts":"2026-12-13 10:05:00","server":private_name,"mode":"static","reason":"band up","temp_c":58,"inlet_temp_c":23,"exhaust_temp_c":32,"fan_pct":15,"band_index":1,"max_fan_rpm":4100}),
+        json!({"ts":"2026-12-13 10:10:00","server":private_name,"mode":"static","reason":"band down","temp_c":52,"inlet_temp_c":23,"exhaust_temp_c":31,"fan_pct":10,"band_index":0,"max_fan_rpm":3250}),
+        json!({"ts":"2026-12-13 10:15:00","server":private_name,"mode":"static","reason":"band up","temp_c":59,"inlet_temp_c":24,"exhaust_temp_c":33,"fan_pct":15,"band_index":1,"max_fan_rpm":4200}),
+    ];
+    fs::write(
+        &backup_log,
+        older_lines
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Current file with hold-down, RPM guard, emergency, skip, error, and a malformed line
+    let current_lines = [
+        json!({"ts":"2026-12-13 10:20:00","server":private_name,"mode":"static","reason":"hold down","temp_c":54,"inlet_temp_c":23,"exhaust_temp_c":31,"fan_pct":15,"band_index":1,"max_fan_rpm":4150}).to_string(),
+        json!({"ts":"2026-12-13 10:25:00","server":private_name,"mode":"static","reason":"hold band-rpm-guard-reassert","temp_c":56,"inlet_temp_c":23,"exhaust_temp_c":32,"fan_pct":15,"band_index":1,"max_fan_rpm":9500}).to_string(),
+        json!({"ts":"2026-12-13 10:30:00","server":private_name,"mode":"static","reason":"emergency-static-hold","temp_c":74,"inlet_temp_c":25,"exhaust_temp_c":36,"fan_pct":25,"band_index":2,"max_fan_rpm":6800}).to_string(),
+        json!({"ts":"2026-12-13 10:35:00","server":private_name,"mode":"skip","reason":"no-cpu-sensors","inlet_temp_c":21,"exhaust_temp_c":24,"max_fan_rpm":2400}).to_string(),
+        json!({"ts":"2026-12-13 10:40:00","server":private_name,"mode":"error","reason":"ipmi-error","error":"ipmitool timed out after 20s to 198.51.100.77"}).to_string(),
+        "not-valid-json".to_string(),
+    ];
+    fs::write(&base_log, current_lines.join("\n") + "\n").unwrap();
+
+    let mut cfg_srv = make_server();
+    cfg_srv.name = private_name.to_string();
+    cfg_srv.idrac_host = "198.51.100.77".to_string();
+    cfg_srv.idrac_password = SecretString::new("my-live-secret");
+
+    let summary = summarize_log_path(&base_log).unwrap();
+    assert_eq!(summary.files_read, 2);
+    assert_eq!(summary.parsed_events, 9);
+    assert_eq!(summary.malformed_lines, 1);
+    assert_eq!(summary.host_count(), 1);
+
+    let md = summary.to_markdown(Some(&[cfg_srv]));
+    assert!(md.contains("#### Host #1"));
+    assert!(md.contains("40m"));
+    assert!(md.contains("`7 active`, `1 skipped`, `1 errors`"));
+    assert!(md.contains("21C–25C"));
+    assert!(md.contains("24C–36C"));
+    assert!(md.contains("1 hold-down saves"));
+    assert!(md.contains("1 emergency"));
+    assert!(md.contains("1 RPM-guard reasserts"));
+    assert!(md.contains("timed out: 1"));
+    assert!(md.contains("Sanitized curve profile"));
+    assert!(md.contains("0C->10%, 55C->15%, 65C->25%"));
+
+    // Privacy assertions: zero leaks of private server name, IP, or password
+    for secret in [private_name, "198.51.100.77", "my-live-secret"] {
+        assert!(!md.contains(secret), "summary leaked '{secret}':\n{md}");
+    }
+}
+
+#[test]
+fn test_config_debug_log_options_and_metadata_only_loader() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("servers.example.json");
+    // Metadata-only load succeeds without setting any password env vars
+    let (ctrl, servers) = load_config_metadata_only(&example_path).unwrap();
+    assert_eq!(ctrl.debug_log_max_mb, 10);
+    assert_eq!(ctrl.debug_log_max_files, 3);
+    assert_eq!(ctrl.debug_log_mode, DebugLogMode::All);
+    assert_eq!(servers.len(), 3);
+
+    // Invalid debug_log_mode fails clearly
+    let tmp = TempDir::new().unwrap();
+    let bad_cfg = tmp.path().join("bad.json");
+    fs::write(
+        &bad_cfg,
+        json!({
+            "debug_log_mode": "verbose",
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_cfg, |_| None).unwrap_err();
+    assert!(err.contains("debug_log_mode"));
 }

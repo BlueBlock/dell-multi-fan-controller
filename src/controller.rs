@@ -1,12 +1,14 @@
-use crate::config::{FanBand, ServerConfig};
+use crate::config::{DebugLogMode, FanBand, ServerConfig};
 use crate::ipmi::{
     apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
+use crate::probe::sanitize_command_error;
 use chrono::Local;
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlMode {
@@ -44,24 +46,132 @@ pub fn log_line(msg: &str) {
     let _ = out.flush();
 }
 
+pub fn rotated_log_path(base: &Path, index: u32) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(format!(".{index}"));
+    PathBuf::from(os)
+}
+
 #[derive(Debug, Default)]
 pub struct DebugLogger {
     path: Option<PathBuf>,
+    max_bytes: u64,
+    max_files: u32,
+    mode: DebugLogMode,
+    last_mode_by_server: HashMap<String, String>,
     error_reported: bool,
 }
 
 impl DebugLogger {
     pub fn new(path: Option<String>) -> Self {
+        Self::with_options(path, 10 * 1024 * 1024, 3, DebugLogMode::All)
+    }
+
+    pub fn with_options(
+        path: Option<String>,
+        max_bytes: u64,
+        max_files: u32,
+        mode: DebugLogMode,
+    ) -> Self {
         Self {
             path: path.map(PathBuf::from),
+            max_bytes,
+            max_files,
+            mode,
+            last_mode_by_server: HashMap::new(),
             error_reported: false,
         }
     }
 
+    fn should_record(&mut self, payload: &Map<String, Value>) -> bool {
+        if self.mode == DebugLogMode::All {
+            return true;
+        }
+
+        let server = payload
+            .get("server")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mode = payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let reason = payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+
+        let mode_changed = self
+            .last_mode_by_server
+            .get(server)
+            .map_or(true, |prev| prev != mode);
+        if !server.is_empty() && !mode.is_empty() {
+            self.last_mode_by_server
+                .insert(server.to_string(), mode.to_string());
+        }
+
+        if mode_changed || mode == "error" {
+            return true;
+        }
+
+        matches!(
+            reason,
+            "startup-init"
+                | "band up"
+                | "band down"
+                | "emergency-enter"
+                | "emergency-static-hold"
+                | "emergency-exit"
+                | "ipmi-error"
+        ) || reason.contains("reassert")
+    }
+
+    fn rotate_if_needed(path: &Path, max_bytes: u64, max_files: u32) -> io::Result<()> {
+        if max_bytes == 0 {
+            return Ok(());
+        }
+        let current_len = match fs::metadata(path) {
+            Ok(meta) => meta.len(),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        if current_len < max_bytes {
+            return Ok(());
+        }
+
+        if max_files == 0 {
+            OpenOptions::new().write(true).truncate(true).open(path)?;
+            return Ok(());
+        }
+
+        let oldest = rotated_log_path(path, max_files);
+        if oldest.exists() {
+            fs::remove_file(&oldest)?;
+        }
+
+        for idx in (1..max_files).rev() {
+            let src = rotated_log_path(path, idx);
+            if src.exists() {
+                let dst = rotated_log_path(path, idx + 1);
+                fs::rename(&src, &dst)?;
+            }
+        }
+
+        let first_backup = rotated_log_path(path, 1);
+        fs::rename(path, &first_backup)?;
+        Ok(())
+    }
+
     pub fn write_event(&mut self, mut payload: Map<String, Value>) {
+        if self.path.is_none() || !self.should_record(&payload) {
+            return;
+        }
         let Some(path) = &self.path else {
             return;
         };
+
+        let max_bytes = self.max_bytes;
+        let max_files = self.max_files;
 
         let result: io::Result<()> = (|| {
             if let Some(parent) = path.parent() {
@@ -69,6 +179,8 @@ impl DebugLogger {
                     fs::create_dir_all(parent)?;
                 }
             }
+
+            Self::rotate_if_needed(path, max_bytes, max_files)?;
 
             payload
                 .entry("ts".to_string())
@@ -91,6 +203,16 @@ impl DebugLogger {
                 self.error_reported = true;
             }
         }
+    }
+
+    /// Record a sanitized IPMI error event without leaking target IPs, hostnames, or raw stderr.
+    pub fn write_error_event(&mut self, server_name: &str, raw_err: &str) {
+        let mut payload = Map::new();
+        payload.insert("server".into(), Value::from(server_name));
+        payload.insert("mode".into(), Value::from("error"));
+        payload.insert("reason".into(), Value::from("ipmi-error"));
+        payload.insert("error".into(), Value::from(sanitize_command_error(raw_err)));
+        self.write_event(payload);
     }
 }
 
@@ -154,6 +276,34 @@ fn json_opt_u32(val: Option<u32>) -> Value {
     }
 }
 
+fn extract_ambient_temps(all_temps: &[(String, i32)]) -> (Option<i32>, Option<i32>) {
+    let mut inlet = None;
+    let mut exhaust = None;
+    for (name, temp) in all_temps {
+        let lower = name.to_ascii_lowercase();
+        if inlet.is_none() && (lower.contains("inlet") || lower.contains("ambient")) {
+            inlet = Some(*temp);
+        }
+        if exhaust.is_none() && lower.contains("exhaust") {
+            exhaust = Some(*temp);
+        }
+    }
+    (inlet, exhaust)
+}
+
+fn insert_ambient_temps(
+    payload: &mut Map<String, Value>,
+    inlet: Option<i32>,
+    exhaust: Option<i32>,
+) {
+    if let Some(t) = inlet {
+        payload.insert("inlet_temp_c".into(), Value::from(t));
+    }
+    if let Some(t) = exhaust {
+        payload.insert("exhaust_temp_c".into(), Value::from(t));
+    }
+}
+
 pub fn control_server<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -164,6 +314,7 @@ pub fn control_server<R: IpmiRunner>(
 ) -> Result<ServerState, String> {
     let sdr = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
     let (cpu_temps, all_temps) = parse_temperatures(&sdr);
+    let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
 
     let fan_sdr = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
     let fan_rpms = parse_fan_rpms(&fan_sdr);
@@ -192,6 +343,7 @@ pub fn control_server<R: IpmiRunner>(
         payload.insert("reason".into(), Value::from("no-cpu-sensors"));
         payload.insert("sensors".into(), Value::from(names));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
         return Ok(state.clone());
@@ -222,6 +374,7 @@ pub fn control_server<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(emergency_fan));
             payload.insert("band_index".into(), Value::from(emergency_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
             return Ok(ServerState {
@@ -252,6 +405,7 @@ pub fn control_server<R: IpmiRunner>(
             );
             payload.insert("fan_pct".into(), Value::from(state.fan_pct));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
             return Ok(ServerState {
@@ -280,6 +434,7 @@ pub fn control_server<R: IpmiRunner>(
         );
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
         return Ok(state.clone());
@@ -308,6 +463,7 @@ pub fn control_server<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(desired_fan));
             payload.insert("band_index".into(), Value::from(desired_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
 
             return Ok(ServerState {
@@ -337,6 +493,7 @@ pub fn control_server<R: IpmiRunner>(
         payload.insert("release_c".into(), Value::from(emergency_release_temp));
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
         return Ok(state.clone());
@@ -364,6 +521,7 @@ pub fn control_server<R: IpmiRunner>(
             Value::from(server.fan_curve[desired_idx].temp_gte_c),
         );
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
         return Ok(ServerState {
@@ -411,6 +569,7 @@ pub fn control_server<R: IpmiRunner>(
         Value::from(server.fan_curve[state.band_index].temp_gte_c),
     );
     payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+    insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
     debug_logger.write_event(payload);
 
     Ok(ServerState {

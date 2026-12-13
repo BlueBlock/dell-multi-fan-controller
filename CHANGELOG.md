@@ -4,6 +4,15 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-13
+
+### Added
+- **Bounded JSONL log rotation:** Added optional top-level `debug_log_max_mb` (default `10`, `0` = unlimited), `debug_log_max_files` (default `3`), and `debug_log_mode` (`"all"` | `"changes"`, default `"all"`) to prevent unbounded disk growth in continuous operation.
+- **Scrubbed history & tuning profile summarizer (`--summarize-log <path> [--config <path>]`):** Reads JSONL telemetry (including rotated `.1`..`.N` backups), anonymizes host labels (`Host #1`, `Host #2`), and outputs a compact Markdown summary covering observation span, CPU min/p50/p95/max temps, inlet/exhaust ranges, fan % & RPM stats, band residency, hunting detection, IPMI error breakdown, and optional sanitized curve profiles (without requiring live iDRAC passwords).
+- **Enriched JSONL telemetry (zero extra IPMI calls):** Records `inlet_temp_c` / `exhaust_temp_c` when present in SDR output and logs sanitized IPMI error events (`mode: "error"`) without leaking IPs or raw `stderr`.
+- **Bounded Docker stdout logs:** Added a default `json-file` (`10m` x `3`) logging limit to `deploy/docker-compose.yml`.
+- **Tests:** Expanded test suite to 31 unit & integration tests covering rotation caps, `changes` mode filtering, ambient/error telemetry, and scrubbed log summarization.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added

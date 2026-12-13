@@ -1,9 +1,12 @@
-use dell_multi_fan_controller::config::{load_config, FanBand, SecretString, ServerConfig};
+use dell_multi_fan_controller::config::{
+    load_config, load_config_metadata_only, FanBand, SecretString, ServerConfig,
+};
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety, control_server, initial_state, log_line, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
 use dell_multi_fan_controller::probe::run_probe;
+use dell_multi_fan_controller::summary::summarize_log_path;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -36,7 +39,8 @@ fn print_help() {
 Usage:\n  \
   {name} [--config <path>] [--check-config]\n  \
   {name} --probe [--config <path>] [--server <name>]\n  \
-  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]\n\n\
+  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]\n  \
+  {name} --summarize-log <path> [--config <path>]\n\n\
 Options:\n  \
   --config <path>          Path to servers.json (default: $CONFIG_PATH or /app/config/servers.json)\n  \
   --check-config           Validate configuration and exit without contacting iDRAC hosts\n  \
@@ -45,6 +49,7 @@ Options:\n  \
   --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
   --probe-user <user>      iDRAC username for --probe-host (default: root)\n  \
   --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
+  --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
   -V, --version            Print version and exit\n  \
   -h, --help               Print this help message"
     );
@@ -163,6 +168,35 @@ fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode
     ExitCode::SUCCESS
 }
 
+fn run_log_summary(log_path: &Path, config_path: Option<&Path>) -> ExitCode {
+    let summary = match summarize_log_path(log_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let servers = match config_path {
+        Some(cfg) => match load_config_metadata_only(cfg) {
+            Ok((_ctrl, servers)) => Some(servers),
+            Err(err) => {
+                eprintln!("Warning: unable to load curve profiles from config: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    print!("{}", summary.to_markdown(servers.as_deref()));
+    eprintln!(
+        "\nSummary complete ({} host(s), {} events). Please review before sharing publicly.",
+        summary.host_count(),
+        summary.parsed_events
+    );
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut check_only = false;
@@ -171,6 +205,7 @@ fn main() -> ExitCode {
     let mut probe_host: Option<String> = None;
     let mut probe_user = "root".to_string();
     let mut probe_timeout: u64 = 20;
+    let mut summarize_log: Option<PathBuf> = None;
     let mut cli_config_path: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -229,6 +264,15 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--summarize-log" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    summarize_log = Some(PathBuf::from(val));
+                } else {
+                    eprintln!("Fatal CLI error: --summarize-log requires a JSONL file path");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--config" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
@@ -244,6 +288,10 @@ fn main() -> ExitCode {
             }
         }
         i += 1;
+    }
+
+    if let Some(log_path) = summarize_log {
+        return run_log_summary(&log_path, cli_config_path.as_deref());
     }
 
     if let Some(host) = probe_host {
@@ -303,7 +351,12 @@ fn main() -> ExitCode {
         ));
     }
     if let Some(ref path) = controller_config.debug_log_path {
-        log_line(&format!("Debug log path: {path}"));
+        log_line(&format!(
+            "Debug log path: {path} (mode={}, max_mb={}, max_files={})",
+            controller_config.debug_log_mode.as_str(),
+            controller_config.debug_log_max_mb,
+            controller_config.debug_log_max_files
+        ));
     }
 
     let stop_requested = Arc::new(AtomicBool::new(false));
@@ -327,7 +380,12 @@ fn main() -> ExitCode {
     }
 
     let runner = IpmitoolRunner;
-    let mut debug_logger = DebugLogger::new(controller_config.debug_log_path.clone());
+    let mut debug_logger = DebugLogger::with_options(
+        controller_config.debug_log_path.clone(),
+        controller_config.debug_log_max_bytes(),
+        controller_config.debug_log_max_files,
+        controller_config.debug_log_mode,
+    );
     let start_instant = Instant::now();
     let max_runtime = if controller_config.max_runtime_minutes > 0 {
         Some(Duration::from_secs(
@@ -358,6 +416,7 @@ fn main() -> ExitCode {
                 }
                 Err(err) => {
                     log_line(&format!("[{}] error={err}", server.name));
+                    debug_logger.write_error_event(&server.name, &err);
                 }
             }
         }

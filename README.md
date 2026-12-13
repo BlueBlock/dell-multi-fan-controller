@@ -23,7 +23,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Anti-oscillation damping:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), configurable `shutdown_fan_pct`, optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleep wakes immediately on `SIGTERM`/`SIGINT` (no waiting out a 30s sleep and getting `SIGKILL`ed by Docker) and applies each host's shutdown safety profile cleanly.
-- **Real-world fleet resilience:** Skips powered-off hosts without error spam, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), and writes structured JSONL telemetry.
+- **Real-world fleet resilience:** Skips powered-off hosts without error spam, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
 ---
@@ -57,7 +57,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.1.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.2.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -68,6 +68,16 @@ docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller -
 # Optional: probe a single named entry
 docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller --probe --server compute-1u-01
 ```
+
+**Share a scrubbed tuning & history summary after a canary or soak run:**
+
+```bash
+docker compose -f deploy/docker-compose.yml run --rm dell-multi-fan-controller \
+  --summarize-log /logs/dell-multi-fan-controller.jsonl \
+  --config /app/config/servers.json
+```
+
+This automatically reads rotated backups (`.1`, `.2`, ...), anonymizes server names (`Host #1`, `Host #2`), omits all IPs/credentials, and reports CPU/inlet/exhaust temperature percentiles, fan % & RPM ranges, band residency, hunting rate, and sanitized curve profiles.
 
 > [!NOTE]
 > **Privacy & Safety Guarantees (`--probe` / `--probe-host`):**
@@ -111,7 +121,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.1.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.2.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -146,8 +156,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.1.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.1`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.2.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.2`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -158,6 +168,7 @@ When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-
 dell-multi-fan-controller [--config <path>] [--check-config]
 dell-multi-fan-controller --probe [--config <path>] [--server <name>]
 IPMI_PASSWORD='<password>' dell-multi-fan-controller --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]
+dell-multi-fan-controller --summarize-log <path> [--config <path>]
 ```
 
 | Flag | Description |
@@ -169,6 +180,7 @@ IPMI_PASSWORD='<password>' dell-multi-fan-controller --probe-host <host> [--prob
 | `--probe-host <host>` | Run a standalone read-only, scrubbed probe without a config file (reads password from `$IPMI_PASSWORD`) |
 | `--probe-user <user>` | iDRAC username for `--probe-host` (default: `root`) |
 | `--probe-timeout <sec>` | Per-command IPMI timeout in seconds for `--probe-host` (default: `20`) |
+| `--summarize-log <path>` | Summarize JSONL history (including rotated backups) into scrubbed Markdown; add `--config` to include sanitized curve profiles (no live passwords required) |
 | `-V`, `--version` | Print binary name and version and exit |
 | `-h`, `--help` | Print usage help and exit |
 
@@ -219,7 +231,7 @@ flowchart TD
 
 **JSONL (`debug_log_path`):**
 ```json
-{"band_floor_c":56,"band_index":1,"fan_pct":12,"max_fan_rpm":3720,"mode":"static","reason":"band up","server":"compute-1u-01","temp_c":58,"ts":"2026-12-13 12:00:31"}
+{"band_floor_c":56,"band_index":1,"exhaust_temp_c":31,"fan_pct":12,"inlet_temp_c":23,"max_fan_rpm":3720,"mode":"static","reason":"band up","server":"compute-1u-01","temp_c":58,"ts":"2026-12-13 12:00:31"}
 ```
 
 ---
@@ -236,6 +248,9 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `command_timeout_seconds` | integer | `20` | Default per-command `ipmitool` timeout in seconds (`>= 1`) |
 | `max_runtime_minutes` | integer | `0` | `0` = continuous; `> 0` = exit cleanly and apply shutdown safety after N minutes (canary mode) |
 | `debug_log_path` | string / null | `null` | Optional path to append structured JSONL telemetry (non-fatal warning if unwritable) |
+| `debug_log_max_mb` | integer | `10` | Max JSONL file size in MiB before rotating (`0` = unlimited for external `logrotate`) |
+| `debug_log_max_files` | integer | `3` | Number of rotated backups to keep (`.1`, `.2`, ...; `0` = truncate in place) |
+| `debug_log_mode` | string | `"all"` | `"all"` logs every loop tick; `"changes"` logs startup, band shifts, emergencies, reasserts, mode changes, and errors |
 | `servers` | array | *required* | List of server objects (at least one enabled server required) |
 
 ### Per-Server Settings

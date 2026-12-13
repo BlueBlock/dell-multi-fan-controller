@@ -8,6 +8,11 @@ services:
     restart: unless-stopped
     # Uncomment host networking if your Docker bridge cannot route UDP 623 to your iDRAC subnet.
     # network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       CONFIG_PATH: /app/config/servers.json
       # Recommended: pass iDRAC credentials via environment variables (referenced by idrac_password_env)

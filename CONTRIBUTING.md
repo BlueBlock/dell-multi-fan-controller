@@ -46,7 +46,8 @@ docker run --rm dell-multi-fan-controller:local --version
 | `src/ipmi.rs` | `IpmiRunner` trait, `IpmitoolRunner` subprocess execution (`-E` + `IPMI_PASSWORD`, timeout kill/reap), SDR temperature/RPM parsers, and raw fan writes. |
 | `src/controller.rs` | State machine (`ControlMode`, `ServerState`), hysteresis & dwell logic, emergency handling, RPM guard, JSONL `DebugLogger`, and shutdown safety profiles. |
 | `src/probe.rs` | Read-only hardware compatibility probe (`--probe` / `--probe-host`), allowlist FRU/BMC filtering, defense-in-depth PII/IP/MAC/Service-Tag scrubbing, and Markdown formatting. |
-| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--probe`, `--probe-host`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, canary runtime timer, and main entrypoint. |
+| `src/summary.rs` | Offline scrubbed JSONL history & curve profile summarizer (`--summarize-log`), supporting rotated backups, percentile stats, band residency, and hunting detection. |
+| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--probe`, `--probe-host`, `--summarize-log`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, canary runtime timer, and main entrypoint. |
 | `tests/controller_tests.rs` | Unit and integration tests using an in-memory `MockIpmi` runner (no live iDRAC required). |
 | `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.21` non-root (`appuser` UID 1000) image. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |

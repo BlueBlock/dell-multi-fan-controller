@@ -1,0 +1,404 @@
+use crate::config::ServerConfig;
+use crate::controller::rotated_log_path;
+use crate::probe::sanitize_command_error;
+use chrono::NaiveDateTime;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default)]
+struct HostStats {
+    first_ts: Option<NaiveDateTime>,
+    last_ts: Option<NaiveDateTime>,
+    total_events: usize,
+    active_ticks: usize,
+    skip_ticks: usize,
+    error_ticks: usize,
+    error_categories: BTreeMap<String, usize>,
+    cpu_temps: Vec<i32>,
+    inlet_temps: Vec<i32>,
+    exhaust_temps: Vec<i32>,
+    fan_pcts: Vec<u8>,
+    fan_rpms: Vec<u32>,
+    band_counts: BTreeMap<(usize, u8), usize>,
+    band_up_count: usize,
+    band_down_count: usize,
+    hold_down_count: usize,
+    rpm_guard_count: usize,
+    emergency_count: usize,
+}
+
+#[derive(Debug)]
+pub struct LogSummary {
+    pub controller_version: String,
+    pub files_read: usize,
+    pub parsed_events: usize,
+    pub malformed_lines: usize,
+    host_order: Vec<String>,
+    hosts: HashMap<String, HostStats>,
+}
+
+fn parse_ts(raw: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()
+}
+
+fn format_duration_secs(secs: i64) -> String {
+    if secs <= 0 {
+        return "<1m".to_string();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn percentile_i32(sorted: &[i32], pct: f64) -> i32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Discover rotated log files (`<base>.N ... <base>.1`) plus `<base>` in chronological order.
+pub fn discover_log_files(base_path: &Path) -> Vec<PathBuf> {
+    let mut backups: Vec<(u32, PathBuf)> = Vec::new();
+    for idx in 1..=99u32 {
+        let candidate = rotated_log_path(base_path, idx);
+        if candidate.is_file() {
+            backups.push((idx, candidate));
+        } else if idx > 10 {
+            break;
+        }
+    }
+    // Highest index is oldest, so read descending before current file.
+    backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut ordered: Vec<PathBuf> = backups.into_iter().map(|(_, p)| p).collect();
+    if base_path.is_file() {
+        ordered.push(base_path.to_path_buf());
+    }
+    ordered
+}
+
+pub fn summarize_log_path(base_path: &Path) -> Result<LogSummary, String> {
+    let files = discover_log_files(base_path);
+    if files.is_empty() {
+        return Err(format!("No log file found at '{}'", base_path.display()));
+    }
+
+    let mut summary = LogSummary {
+        controller_version: env!("CARGO_PKG_VERSION").to_string(),
+        files_read: 0,
+        parsed_events: 0,
+        malformed_lines: 0,
+        host_order: Vec::new(),
+        hosts: HashMap::new(),
+    };
+
+    for file_path in &files {
+        let content = fs::read_to_string(file_path)
+            .map_err(|e| format!("Failed to read '{}': {e}", file_path.display()))?;
+        summary.files_read += 1;
+        summary.ingest_jsonl(&content);
+    }
+
+    Ok(summary)
+}
+
+impl LogSummary {
+    pub fn from_jsonl(content: &str) -> Self {
+        let mut summary = Self {
+            controller_version: env!("CARGO_PKG_VERSION").to_string(),
+            files_read: 1,
+            parsed_events: 0,
+            malformed_lines: 0,
+            host_order: Vec::new(),
+            hosts: HashMap::new(),
+        };
+        summary.ingest_jsonl(content);
+        summary
+    }
+
+    fn ingest_jsonl(&mut self, content: &str) {
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+                self.malformed_lines += 1;
+                continue;
+            };
+            let Some(server_name) = obj.get("server").and_then(Value::as_str) else {
+                self.malformed_lines += 1;
+                continue;
+            };
+
+            self.parsed_events += 1;
+            if !self.hosts.contains_key(server_name) {
+                self.host_order.push(server_name.to_string());
+            }
+            let stats = self.hosts.entry(server_name.to_string()).or_default();
+            stats.total_events += 1;
+
+            if let Some(ts) = obj.get("ts").and_then(Value::as_str).and_then(parse_ts) {
+                stats.first_ts = Some(match stats.first_ts {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+                stats.last_ts = Some(match stats.last_ts {
+                    Some(prev) => prev.max(ts),
+                    None => ts,
+                });
+            }
+
+            let mode = obj.get("mode").and_then(Value::as_str).unwrap_or_default();
+            let reason = obj
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+
+            match mode {
+                "skip" => stats.skip_ticks += 1,
+                "error" => {
+                    stats.error_ticks += 1;
+                    let raw_err = obj
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("command failed");
+                    let category = sanitize_command_error(raw_err);
+                    *stats.error_categories.entry(category).or_insert(0) += 1;
+                }
+                "static" | "dell-dynamic" => {
+                    stats.active_ticks += 1;
+                }
+                _ => {}
+            }
+
+            if let Some(t) = obj.get("temp_c").and_then(Value::as_i64) {
+                stats.cpu_temps.push(t as i32);
+            }
+            if let Some(t) = obj.get("inlet_temp_c").and_then(Value::as_i64) {
+                stats.inlet_temps.push(t as i32);
+            }
+            if let Some(t) = obj.get("exhaust_temp_c").and_then(Value::as_i64) {
+                stats.exhaust_temps.push(t as i32);
+            }
+            if let Some(pct) = obj.get("fan_pct").and_then(Value::as_u64) {
+                if pct <= 100 {
+                    let pct_u8 = pct as u8;
+                    stats.fan_pcts.push(pct_u8);
+                    if let Some(band_idx) = obj.get("band_index").and_then(Value::as_u64) {
+                        *stats
+                            .band_counts
+                            .entry((band_idx as usize, pct_u8))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            if let Some(rpm) = obj.get("max_fan_rpm").and_then(Value::as_u64) {
+                stats.fan_rpms.push(rpm as u32);
+            }
+
+            if reason == "band up" {
+                stats.band_up_count += 1;
+            } else if reason == "band down" {
+                stats.band_down_count += 1;
+            } else if reason.starts_with("hold down") {
+                stats.hold_down_count += 1;
+            }
+
+            if reason.contains("rpm-guard-reassert") {
+                stats.rpm_guard_count += 1;
+            }
+            if reason == "emergency-enter" || reason == "emergency-static-hold" {
+                stats.emergency_count += 1;
+            }
+        }
+    }
+
+    pub fn host_count(&self) -> usize {
+        self.host_order.len()
+    }
+
+    /// Render a compact, scrubbed Markdown summary (real host names are anonymized to `Host #N`).
+    pub fn to_markdown(&self, servers: Option<&[ServerConfig]>) -> String {
+        let server_map: HashMap<&str, &ServerConfig> = servers
+            .map(|list| list.iter().map(|s| (s.name.as_str(), s)).collect())
+            .unwrap_or_default();
+
+        let mut out = String::new();
+        out.push_str("### Fan Telemetry & Tuning Summary\n\n");
+        out.push_str(&format!(
+            "- **Controller version:** `dell-multi-fan-controller {}`\n",
+            self.controller_version
+        ));
+        out.push_str(&format!(
+            "- **Log files analyzed:** {} (`{} events`, `{} malformed lines skipped`)\n",
+            self.files_read, self.parsed_events, self.malformed_lines
+        ));
+        out.push_str(
+            "- **Privacy:** Server labels anonymized (`Host #1`, `Host #2`, ...); no IPs, hostnames, credentials, or raw error stderr included.\n",
+        );
+
+        if self.host_order.is_empty() {
+            out.push_str("\n_No valid telemetry events found._\n");
+            return out;
+        }
+
+        for (idx, real_name) in self.host_order.iter().enumerate() {
+            let label = format!("Host #{}", idx + 1);
+            let stats = &self.hosts[real_name];
+
+            out.push_str(&format!("\n#### {label}\n\n"));
+
+            let duration_secs = match (stats.first_ts, stats.last_ts) {
+                (Some(first), Some(last)) => (last - first).num_seconds().max(0),
+                _ => 0,
+            };
+            let duration_str = match (stats.first_ts, stats.last_ts) {
+                (Some(_), Some(_)) => format_duration_secs(duration_secs),
+                _ => "unknown".to_string(),
+            };
+
+            out.push_str("| Metric | Value |\n| --- | --- |\n");
+            out.push_str(&format!(
+                "| Observation span | `{duration_str}` (`{} active`, `{} skipped`, `{} errors`) |\n",
+                stats.active_ticks, stats.skip_ticks, stats.error_ticks
+            ));
+
+            if !stats.cpu_temps.is_empty() {
+                let mut sorted = stats.cpu_temps.clone();
+                sorted.sort_unstable();
+                let min = sorted[0];
+                let p50 = percentile_i32(&sorted, 0.50);
+                let p95 = percentile_i32(&sorted, 0.95);
+                let max = sorted[sorted.len() - 1];
+                out.push_str(&format!(
+                    "| CPU temp (min / p50 / p95 / max) | `{min}C / {p50}C / {p95}C / {max}C` |\n"
+                ));
+            }
+
+            if !stats.inlet_temps.is_empty() {
+                let min = *stats.inlet_temps.iter().min().unwrap();
+                let max = *stats.inlet_temps.iter().max().unwrap();
+                out.push_str(&format!("| Inlet / ambient temp | `{min}C–{max}C` |\n"));
+            }
+
+            if !stats.exhaust_temps.is_empty() {
+                let min = *stats.exhaust_temps.iter().min().unwrap();
+                let max = *stats.exhaust_temps.iter().max().unwrap();
+                out.push_str(&format!("| Exhaust temp | `{min}C–{max}C` |\n"));
+            }
+
+            if !stats.fan_pcts.is_empty() {
+                let min = *stats.fan_pcts.iter().min().unwrap();
+                let max = *stats.fan_pcts.iter().max().unwrap();
+                let sum: u64 = stats.fan_pcts.iter().map(|&p| u64::from(p)).sum();
+                let avg = sum as f64 / stats.fan_pcts.len() as f64;
+                out.push_str(&format!(
+                    "| Fan duty (min / avg / max) | `{min}% / {avg:.1}% / {max}%` |\n"
+                ));
+            }
+
+            if !stats.fan_rpms.is_empty() {
+                let min = *stats.fan_rpms.iter().min().unwrap();
+                let max = *stats.fan_rpms.iter().max().unwrap();
+                let sum: u64 = stats.fan_rpms.iter().map(|&r| u64::from(r)).sum();
+                let avg = sum as f64 / stats.fan_rpms.len() as f64;
+                out.push_str(&format!(
+                    "| Max fan RPM (min / avg / max) | `{min} / {avg:.0} / {max} RPM` |\n"
+                ));
+            }
+
+            let transitions = stats.band_up_count + stats.band_down_count;
+            let rate_note = if duration_secs >= 900 {
+                let hours = duration_secs as f64 / 3600.0;
+                let per_hour = transitions as f64 / hours;
+                if per_hour > 6.0 {
+                    format!(" (`{per_hour:.1}/hr` — possible band hunting)")
+                } else {
+                    format!(" (`{per_hour:.1}/hr`)")
+                }
+            } else {
+                String::new()
+            };
+
+            out.push_str(&format!(
+                "| Band transitions | `{} up`, `{} down`, `{} hold-down saves`{rate_note} |\n",
+                stats.band_up_count, stats.band_down_count, stats.hold_down_count
+            ));
+            out.push_str(&format!(
+                "| Safety events | `{} emergency`, `{} RPM-guard reasserts` |\n",
+                stats.emergency_count, stats.rpm_guard_count
+            ));
+
+            if !stats.error_categories.is_empty() {
+                let summary_str: Vec<String> = stats
+                    .error_categories
+                    .iter()
+                    .map(|(cat, cnt)| format!("{cat}: {cnt}"))
+                    .collect();
+                out.push_str(&format!(
+                    "| IPMI error breakdown | `{}` |\n",
+                    summary_str.join(", ")
+                ));
+            }
+
+            if !stats.band_counts.is_empty() {
+                let total_band_ticks: usize = stats.band_counts.values().sum();
+                let parts: Vec<String> = stats
+                    .band_counts
+                    .iter()
+                    .map(|((band, pct), count)| {
+                        let share = (*count as f64 / total_band_ticks as f64) * 100.0;
+                        format!("Band {band} ({pct}%): {share:.1}%")
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "\n- **Band distribution:** {}\n",
+                    parts.join(" · ")
+                ));
+            }
+
+            if let Some(cfg) = server_map.get(real_name.as_str()) {
+                let curve: Vec<String> = cfg
+                    .fan_curve
+                    .iter()
+                    .map(|b| format!("{}C->{}%", b.temp_gte_c, b.fan_pct))
+                    .collect();
+                let shutdown_desc = if cfg.force_static_mode {
+                    format!(
+                        "{}% static",
+                        cfg.shutdown_fan_pct.unwrap_or(cfg.fan_curve[0].fan_pct)
+                    )
+                } else {
+                    "dell-dynamic".to_string()
+                };
+                out.push_str(&format!(
+                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={:?}` · `pre_static_cmds={}`\n",
+                    curve.join(", "),
+                    cfg.hysteresis_down_c,
+                    cfg.min_step_hold_seconds,
+                    cfg.reassert_static_every_loops,
+                    cfg.emergency_threshold_c,
+                    cfg.emergency_release_delta_c,
+                    cfg.force_static_mode,
+                    shutdown_desc,
+                    cfg.max_fan_rpm_guard,
+                    cfg.pre_static_raw_commands.len(),
+                ));
+            }
+        }
+
+        out
+    }
+}

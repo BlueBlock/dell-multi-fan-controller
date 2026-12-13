@@ -63,12 +63,37 @@ impl ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DebugLogMode {
+    #[default]
+    All,
+    Changes,
+}
+
+impl DebugLogMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DebugLogMode::All => "all",
+            DebugLogMode::Changes => "changes",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerConfig {
     pub loop_interval_seconds: u64,
     pub command_timeout_seconds: u64,
     pub max_runtime_minutes: u64,
     pub debug_log_path: Option<String>,
+    pub debug_log_max_mb: u64,
+    pub debug_log_max_files: u32,
+    pub debug_log_mode: DebugLogMode,
+}
+
+impl ControllerConfig {
+    pub fn debug_log_max_bytes(&self) -> u64 {
+        self.debug_log_max_mb.saturating_mul(1024 * 1024)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +106,12 @@ struct RawConfig {
     max_runtime_minutes: i64,
     #[serde(default)]
     debug_log_path: Option<String>,
+    #[serde(default = "default_debug_log_max_mb")]
+    debug_log_max_mb: i64,
+    #[serde(default = "default_debug_log_max_files")]
+    debug_log_max_files: i64,
+    #[serde(default)]
+    debug_log_mode: Option<String>,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -136,6 +167,14 @@ fn default_loop_interval() -> i64 {
 
 fn default_command_timeout() -> i64 {
     20
+}
+
+fn default_debug_log_max_mb() -> i64 {
+    10
+}
+
+fn default_debug_log_max_files() -> i64 {
+    3
 }
 
 fn default_true() -> bool {
@@ -287,9 +326,28 @@ pub fn load_config(config_path: &Path) -> Result<(ControllerConfig, Vec<ServerCo
     load_config_with_env(config_path, |key| std::env::var(key).ok())
 }
 
+/// Load config structure (fan curves, hysteresis, safety settings) without requiring live credentials.
+/// Used by offline tools like `--summarize-log --config <path>`.
+pub fn load_config_metadata_only(
+    config_path: &Path,
+) -> Result<(ControllerConfig, Vec<ServerConfig>), String> {
+    load_config_inner(config_path, |_| None, false)
+}
+
 pub fn load_config_with_env<F>(
     config_path: &Path,
     env_lookup: F,
+) -> Result<(ControllerConfig, Vec<ServerConfig>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    load_config_inner(config_path, env_lookup, true)
+}
+
+fn load_config_inner<F>(
+    config_path: &Path,
+    env_lookup: F,
+    require_credentials: bool,
 ) -> Result<(ControllerConfig, Vec<ServerConfig>), String>
 where
     F: Fn(&str) -> Option<String>,
@@ -308,6 +366,22 @@ where
     if raw.max_runtime_minutes < 0 {
         return Err("max_runtime_minutes must be >= 0".to_string());
     }
+    if raw.debug_log_max_mb < 0 {
+        return Err("debug_log_max_mb must be >= 0".to_string());
+    }
+    if raw.debug_log_max_files < 0 {
+        return Err("debug_log_max_files must be >= 0".to_string());
+    }
+
+    let debug_log_mode = match raw.debug_log_mode.as_deref().map(str::trim) {
+        None | Some("") | Some("all") => DebugLogMode::All,
+        Some("changes") => DebugLogMode::Changes,
+        Some(other) => {
+            return Err(format!(
+                "debug_log_mode must be 'all' or 'changes', got '{other}'"
+            ))
+        }
+    };
 
     let debug_log_path = raw
         .debug_log_path
@@ -319,6 +393,9 @@ where
         command_timeout_seconds: raw.command_timeout_seconds as u64,
         max_runtime_minutes: raw.max_runtime_minutes as u64,
         debug_log_path,
+        debug_log_max_mb: raw.debug_log_max_mb as u64,
+        debug_log_max_files: raw.debug_log_max_files as u32,
+        debug_log_mode,
     };
 
     if raw.servers.is_empty() {
@@ -376,7 +453,11 @@ where
             _ => None,
         };
 
-        let idrac_password = resolve_password(&item, &name, item.enabled, &env_lookup)?;
+        let idrac_password = if require_credentials {
+            resolve_password(&item, &name, item.enabled, &env_lookup)?
+        } else {
+            SecretString::new(String::new())
+        };
 
         servers.push(ServerConfig {
             name,

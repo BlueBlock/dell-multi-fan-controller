@@ -152,7 +152,7 @@ fn escape_md_cell(value: &str) -> String {
 }
 
 /// Sanitize raw command errors so target hostnames, IPs, usernames, or stderr banners never leak.
-fn sanitize_command_error(err: &str) -> String {
+pub fn sanitize_command_error(err: &str) -> String {
     if err.contains("timed out") {
         "timed out".to_string()
     } else if let Some(rest) = err.split("rc=").nth(1) {
