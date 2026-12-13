@@ -1,0 +1,139 @@
+name: dependabot-automerge
+
+on:
+  # Safe `workflow_run` usage: never checks out PR code or downloads artifacts; only calls GitHub
+  # REST APIs to squash-merge verified `dependabot[bot]` minor/patch PRs via `--match-head-commit`.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  automerge:
+    name: Auto-merge Dependabot PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Verify Dependabot PR eligibility and squash-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, time
+
+          repo = os.environ["REPO"]
+          head_sha = os.environ["HEAD_SHA"]
+          head_branch = os.environ["HEAD_BRANCH"]
+          owner = repo.split("/")[0]
+
+          def gh_json(args):
+              out = subprocess.check_output(["gh", *args], text=True)
+              return json.loads(out)
+
+          prs = gh_json([
+              "api",
+              f"repos/{repo}/pulls?state=open&base=main&head={owner}:{head_branch}",
+          ])
+          pr = next(
+              (
+                  p for p in prs
+                  if p["head"]["sha"] == head_sha
+                  and p["user"]["login"] == "dependabot[bot]"
+                  and not p["draft"]
+                  and p["head"]["repo"]
+                  and p["head"]["repo"]["full_name"] == repo
+              ),
+              None,
+          )
+          if not pr:
+              print("No matching open non-draft Dependabot PR for this commit; skipping.")
+              sys.exit(0)
+
+          num = pr["number"]
+          title = pr["title"]
+          print(f"Evaluating PR #{num}: {title} ({head_branch})")
+
+          # Ensure every commit on the PR was authored by dependabot[bot].
+          commits = gh_json(["api", f"repos/{repo}/pulls/{num}/commits"])
+          if not commits or any(
+              (c.get("author") or {}).get("login") != "dependabot[bot]"
+              for c in commits
+          ):
+              print("PR contains commits not authored by dependabot[bot]; skipping.")
+              sys.exit(0)
+
+          def parse_semver(s):
+              m = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$", s.strip())
+              if not m:
+                  return None
+              return tuple(int(x) if x is not None else 0 for x in m.groups())
+
+          eligible = False
+          if head_branch.startswith((
+              "dependabot/cargo/cargo-minor-patch-",
+              "dependabot/github_actions/github-actions-minor-patch-",
+              "dependabot/docker/deploy/docker-minor-patch-",
+          )):
+              eligible = True
+          else:
+              m = re.search(r"from\s+(v?\d+(?:\.\d+)*)\s+to\s+(v?\d+(?:\.\d+)*)", title, re.IGNORECASE)
+              if m:
+                  old_v = parse_semver(m.group(1))
+                  new_v = parse_semver(m.group(2))
+                  if old_v and new_v and old_v[0] == new_v[0]:
+                      # For Rust 0.x crates, 0.x -> 0.y can be breaking; require patch-only on 0.x.
+                      if old_v[0] > 0 or old_v[1] == new_v[1]:
+                          eligible = True
+
+          if not eligible:
+              print("PR is a major or uncategorized bump; leaving for manual review.")
+              sys.exit(0)
+
+          # Wait up to 180s for sibling check-runs (e.g. zizmor) on the same commit.
+          ok_conclusions = {"success", "skipped", "neutral"}
+          for attempt in range(12):
+              runs = gh_json(["api", f"repos/{repo}/commits/{head_sha}/check-runs"])["check_runs"]
+              others = [r for r in runs if r["name"] != "Auto-merge Dependabot PR"]
+              failed = [
+                  r["name"] for r in others
+                  if r["status"] == "completed" and r["conclusion"] not in ok_conclusions
+              ]
+              if failed:
+                  print(f"Failing checks on {head_sha}: {failed}; aborting auto-merge.")
+                  sys.exit(0)
+              pending = [r["name"] for r in others if r["status"] != "completed"]
+              if not pending:
+                  break
+              print(f"Waiting for checks ({attempt + 1}/12): {pending}")
+              time.sleep(15)
+          else:
+              print("Timed out waiting for sibling checks; leaving PR open.")
+              sys.exit(0)
+
+          print(f"All checks green on {head_sha}; squash-merging PR #{num}.")
+          subprocess.check_call([
+              "gh", "pr", "merge", str(num),
+              "--repo", repo,
+              "--squash",
+              "--delete-branch",
+              "--match-head-commit", head_sha,
+          ])
+          PY
