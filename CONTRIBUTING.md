@@ -18,7 +18,7 @@ Thanks for your interest in improving **dell-multi-fan-controller**! Whether you
 
 ## Getting Started
 
-You need **Rust 1.80+** (`rustup` / `cargo`). Docker is optional unless you are changing `deploy/Dockerfile` or `deploy/docker-compose.yml`.
+You need **Rust 1.85+** (`rustup` / `cargo`). Docker is optional unless you are changing `deploy/Dockerfile` or `deploy/docker-compose.yml`.
 
 ```bash
 git clone https://github.com/BlueBlock/dell-multi-fan-controller.git

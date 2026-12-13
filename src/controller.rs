@@ -4,7 +4,7 @@ use crate::ipmi::{
 };
 use crate::probe::sanitize_command_error;
 use crate::telemetry::{FanReading, HostTickSnapshot};
-use chrono::{Local, SecondsFormat};
+use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -37,12 +37,16 @@ pub struct ServerState {
 }
 
 pub fn timestamp_now() -> String {
-    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    ZonedDateTime::now()
+        .strftime("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 /// Timezone-aware RFC 3339 timestamp for JSONL telemetry (immune to TZ changes and DST shifts).
 pub fn timestamp_rfc3339_now() -> String {
-    Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
+    ZonedDateTime::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%:z")
+        .to_string()
 }
 
 pub fn log_line(msg: &str) {
@@ -110,7 +114,7 @@ impl DebugLogger {
         let mode_changed = self
             .last_mode_by_server
             .get(server)
-            .map_or(true, |prev| prev != mode);
+            .is_none_or(|prev| prev != mode);
         if !server.is_empty() && !mode.is_empty() {
             self.last_mode_by_server
                 .insert(server.to_string(), mode.to_string());

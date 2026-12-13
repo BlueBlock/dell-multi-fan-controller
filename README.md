@@ -3,7 +3,7 @@
   <p>
     <a href="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml/badge.svg"></a>
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
-    <img alt="Rust 1.80+" src="https://img.shields.io/badge/rust-1.80%2B-orange.svg">
+    <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
     <img alt="100% Safe Rust" src="https://img.shields.io/badge/unsafe-forbid-success.svg">
     <img alt="Docker Image ~25 MB" src="https://img.shields.io/badge/docker-~25%20MB%20Alpine-2496ED.svg">
     <img alt="Telemetry: None" src="https://img.shields.io/badge/telemetry-none-22C55E.svg">
@@ -342,7 +342,7 @@ IPMI_PASSWORD='<password>' ipmitool -I lanplus -H <idrac_host> -U <user> -E raw 
 
 ## Building & Running Tests
 
-Requires **Rust 1.80+** (`cargo`):
+Requires **Rust 1.85+** (`cargo`):
 
 ```bash
 cargo fmt --all -- --check
