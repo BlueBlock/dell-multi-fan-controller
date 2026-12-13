@@ -2,8 +2,9 @@ use crate::advisor::{
     compute_curve_advice, compute_thermal_health_hints, CurveAdvice, ThermalHealthHint,
     ThermalHealthSample, ThermalSample,
 };
-use crate::config::{ControllerConfig, HaRole, ServerConfig};
+use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
+use crate::external::ExternalSensorStatus;
 use crate::probe::sanitize_command_error;
 use crate::summary::{discover_log_files, LogSummary};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
@@ -30,6 +31,19 @@ pub fn compute_socket_skew_c(cpu_temps_c: &BTreeMap<String, i32>) -> Option<i32>
 pub struct FanReading {
     pub name: String,
     pub rpm: u32,
+    pub status: String,
+    pub degraded: bool,
+}
+
+impl FanReading {
+    pub fn ok(name: impl Into<String>, rpm: u32) -> Self {
+        Self {
+            name: name.into(),
+            rpm,
+            status: "ok".to_string(),
+            degraded: rpm == 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -59,6 +73,8 @@ pub struct HistoryPoint {
     pub fan_pct: Option<u8>,
     pub band_index: Option<usize>,
     pub max_fan_rpm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub power_watts: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,7 +90,7 @@ pub struct TimelineEvent {
 }
 
 /// Snapshot produced by a single `control_server` cycle.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HostTickSnapshot {
     pub mode: String,
     pub reason: String,
@@ -87,7 +103,9 @@ pub struct HostTickSnapshot {
     pub band_index: usize,
     pub band_floor_c: i32,
     pub fans: Vec<FanReading>,
+    pub failed_fans: Vec<String>,
     pub max_fan_rpm: Option<u32>,
+    pub power_watts: Option<u32>,
     pub last_change_epoch: f64,
     pub loops_since_reassert: u32,
     pub adaptive_damping_level: u8,
@@ -97,6 +115,12 @@ pub struct HostTickSnapshot {
     pub tuning_suggestion: Option<String>,
     pub temp_slope_c_per_min: f64,
     pub inlet_boost_active: bool,
+    pub exhaust_boost_active: bool,
+    pub extra_sdr_temps_c: BTreeMap<String, i32>,
+    pub external_sensors: Vec<ExternalSensorStatus>,
+    pub active_schedule: Option<String>,
+    pub active_override: Option<String>,
+    pub override_remaining_seconds: Option<u64>,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -118,7 +142,9 @@ pub struct LiveHostSnapshot {
     pub band_index: usize,
     pub band_floor_c: i32,
     pub fans: Vec<FanReading>,
+    pub failed_fans: Vec<String>,
     pub max_fan_rpm: Option<u32>,
+    pub power_watts: Option<u32>,
     pub last_change_epoch: f64,
     pub min_step_hold_seconds: u64,
     pub hysteresis_down_c: i32,
@@ -131,7 +157,18 @@ pub struct LiveHostSnapshot {
     pub tuning_suggestion: Option<String>,
     pub temp_slope_c_per_min: f64,
     pub inlet_boost_active: bool,
+    pub exhaust_boost_active: bool,
+    pub extra_sdr_temps_c: BTreeMap<String, i32>,
+    pub external_sensors: Vec<ExternalSensorStatus>,
+    pub active_schedule: Option<String>,
+    pub active_override: Option<String>,
+    pub override_remaining_seconds: Option<u64>,
+    pub curve_interpolation: String,
     pub control_strategy: String,
+    pub pid_target_temp_c: Option<i32>,
+    pub pid_deadband_c: Option<i32>,
+    pub pid_min_fan_pct: Option<u8>,
+    pub pid_max_fan_pct: Option<u8>,
     pub curve_advice: Option<CurveAdvice>,
     pub thermal_health_hints: Vec<ThermalHealthHint>,
     pub emergency_threshold_c: i32,
@@ -140,6 +177,7 @@ pub struct LiveHostSnapshot {
     pub force_static_mode: bool,
     pub shutdown_fan_pct: Option<u8>,
     pub max_fan_rpm_guard: Option<u32>,
+    pub min_fan_rpm_guard: Option<u32>,
     pub reassert_static_every_loops: u32,
     pub loops_since_reassert: u32,
     pub pre_static_raw_commands_count: usize,
@@ -154,6 +192,21 @@ pub struct LiveHostSnapshot {
     pub history: VecDeque<HistoryPoint>,
 }
 
+/// Match step-up transition reasons regardless of predictive prefix or `+inlet-boost` suffixes.
+pub fn is_step_up_reason(reason: &str) -> bool {
+    let base = reason.split('+').next().unwrap_or(reason);
+    matches!(
+        base,
+        "band up" | "predictive band up" | "pid-up" | "linear-up"
+    )
+}
+
+/// Match step-down transition reasons regardless of `+inlet-boost` suffixes.
+pub fn is_step_down_reason(reason: &str) -> bool {
+    let base = reason.split('+').next().unwrap_or(reason);
+    matches!(base, "band down" | "pid-down" | "linear-down")
+}
+
 impl LiveHostSnapshot {
     pub fn from_config(index: usize, server: &ServerConfig) -> Self {
         let floor = server.fan_curve.first().map_or(0, |b| b.temp_gte_c);
@@ -161,6 +214,15 @@ impl LiveHostSnapshot {
             0
         } else {
             server.fan_curve.first().map_or(20, |b| b.fan_pct)
+        };
+        let (pid_target, pid_db, pid_min, pid_max) = match &server.pid {
+            Some(p) if server.control_strategy == ControlStrategy::Pid => (
+                Some(p.target_temp_c),
+                Some(p.deadband_c),
+                Some(p.min_fan_pct),
+                Some(p.max_fan_pct),
+            ),
+            _ => (None, None, None, None),
         };
         Self {
             index,
@@ -179,7 +241,9 @@ impl LiveHostSnapshot {
             band_index: 0,
             band_floor_c: floor,
             fans: Vec::new(),
+            failed_fans: Vec::new(),
             max_fan_rpm: None,
+            power_watts: None,
             last_change_epoch: 0.0,
             min_step_hold_seconds: server.min_step_hold_seconds,
             hysteresis_down_c: server.hysteresis_down_c,
@@ -192,7 +256,18 @@ impl LiveHostSnapshot {
             tuning_suggestion: None,
             temp_slope_c_per_min: 0.0,
             inlet_boost_active: false,
+            exhaust_boost_active: false,
+            extra_sdr_temps_c: BTreeMap::new(),
+            external_sensors: Vec::new(),
+            active_schedule: None,
+            active_override: None,
+            override_remaining_seconds: None,
+            curve_interpolation: server.curve_interpolation.as_str().to_string(),
             control_strategy: server.control_strategy.as_str().to_string(),
+            pid_target_temp_c: pid_target,
+            pid_deadband_c: pid_db,
+            pid_min_fan_pct: pid_min,
+            pid_max_fan_pct: pid_max,
             curve_advice: None,
             thermal_health_hints: Vec::new(),
             emergency_threshold_c: server.emergency_threshold_c,
@@ -201,6 +276,7 @@ impl LiveHostSnapshot {
             force_static_mode: server.force_static_mode,
             shutdown_fan_pct: server.shutdown_fan_pct,
             max_fan_rpm_guard: server.max_fan_rpm_guard,
+            min_fan_rpm_guard: server.min_fan_rpm_guard,
             reassert_static_every_loops: server.reassert_static_every_loops,
             loops_since_reassert: 0,
             pre_static_raw_commands_count: server.pre_static_raw_commands.len(),
@@ -231,6 +307,17 @@ impl LiveHostSnapshot {
                 level: "crit".to_string(),
                 code: "ipmi-error".to_string(),
                 message: format!("IPMI communication failed ({detail})"),
+            });
+        }
+
+        if !self.failed_fans.is_empty() {
+            warnings.push(HostWarning {
+                level: "crit".to_string(),
+                code: "failed-fan".to_string(),
+                message: format!(
+                    "Failed or stalled fan detected ({}) — remaining fans boosted for thermal safety",
+                    self.failed_fans.join(", ")
+                ),
             });
         }
 
@@ -272,6 +359,23 @@ impl LiveHostSnapshot {
                     "Fan RPM exceeded guard ({} > {} RPM); static control reasserted",
                     self.max_fan_rpm.unwrap_or(0),
                     self.max_fan_rpm_guard.unwrap_or(0)
+                ),
+            });
+        }
+
+        let stale_ext: Vec<&str> = self
+            .external_sensors
+            .iter()
+            .filter(|s| s.stale)
+            .map(|s| s.name.as_str())
+            .collect();
+        if !stale_ext.is_empty() {
+            warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "external-sensor-stale".to_string(),
+                message: format!(
+                    "External sensor stale ({}) — applying safe fallback fan floor",
+                    stale_ext.join(", ")
                 ),
             });
         }
@@ -356,6 +460,8 @@ pub struct TelemetryState {
     pub debug_log_path: Option<String>,
     pub debug_log_writable: bool,
     pub demo_mode: bool,
+    pub web_ui_control_enabled: bool,
+    pub override_ttl_minutes: u64,
     pub ha_role: String,
     pub ha_active: bool,
     pub ha_primary_healthy: Option<bool>,
@@ -399,6 +505,8 @@ impl TelemetryState {
             debug_log_path: controller_config.debug_log_path.clone(),
             debug_log_writable: true,
             demo_mode,
+            web_ui_control_enabled: controller_config.web_ui_control_token.is_some(),
+            override_ttl_minutes: controller_config.override_ttl_minutes,
             ha_role: controller_config.ha.role.as_str().to_string(),
             ha_active,
             ha_primary_healthy: None,
@@ -485,6 +593,10 @@ impl TelemetryState {
                         .get("max_fan_rpm")
                         .and_then(Value::as_u64)
                         .map(|v| v as u32),
+                    power_watts: obj
+                        .get("power_watts")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
                 };
 
                 self.servers[idx].push_history(pt);
@@ -505,9 +617,9 @@ impl TelemetryState {
 
         {
             let host = &mut self.servers[idx];
-            if tick.reason == "band up" {
+            if is_step_up_reason(&tick.reason) {
                 host.band_ups_total += 1;
-            } else if tick.reason == "band down" {
+            } else if is_step_down_reason(&tick.reason) {
                 host.band_downs_total += 1;
             }
             if tick.reason.contains("rpm-guard-reassert") {
@@ -528,7 +640,9 @@ impl TelemetryState {
             host.band_index = tick.band_index;
             host.band_floor_c = tick.band_floor_c;
             host.fans = tick.fans;
+            host.failed_fans = tick.failed_fans;
             host.max_fan_rpm = tick.max_fan_rpm;
+            host.power_watts = tick.power_watts;
             host.last_change_epoch = tick.last_change_epoch;
             host.loops_since_reassert = tick.loops_since_reassert;
             host.adaptive_damping_level = tick.adaptive_damping_level;
@@ -538,6 +652,12 @@ impl TelemetryState {
             host.tuning_suggestion = tick.tuning_suggestion;
             host.temp_slope_c_per_min = (tick.temp_slope_c_per_min * 100.0).round() / 100.0;
             host.inlet_boost_active = tick.inlet_boost_active;
+            host.exhaust_boost_active = tick.exhaust_boost_active;
+            host.extra_sdr_temps_c = tick.extra_sdr_temps_c;
+            host.external_sensors = tick.external_sensors;
+            host.active_schedule = tick.active_schedule;
+            host.active_override = tick.active_override;
+            host.override_remaining_seconds = tick.override_remaining_seconds;
             host.last_error = None;
 
             host.push_history(HistoryPoint {
@@ -560,15 +680,19 @@ impl TelemetryState {
                     Some(tick.band_index)
                 },
                 max_fan_rpm: tick.max_fan_rpm,
+                power_watts: tick.power_watts,
             });
             host.recompute_warnings();
             host.recompute_thermal_health_hints();
         }
 
         if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
-            let level = if tick.reason.contains("emergency") || tick.mode == "dell-dynamic" {
+            let level = if tick.reason.contains("emergency")
+                || tick.reason.contains("failed-fan")
+                || tick.mode == "dell-dynamic"
+            {
                 "crit"
-            } else if tick.reason.contains("rpm-guard") || tick.reason == "band up" {
+            } else if tick.reason.contains("rpm-guard") || is_step_up_reason(&tick.reason) {
                 "warn"
             } else {
                 "info"
@@ -636,6 +760,7 @@ impl TelemetryState {
                 fan_pct: None,
                 band_index: None,
                 max_fan_rpm: None,
+                power_watts: None,
             });
             host.recompute_warnings();
         }
@@ -659,15 +784,13 @@ impl TelemetryState {
         self.events.push_front(event);
     }
 
-    /// Loop-liveness evaluation for `GET /healthz`.
-    /// Returns `(true, payload)` for `200 OK`, or `(false, payload)` for `503 Service Unavailable`.
     /// Refresh curve advice for a host from its in-memory history buffer.
     pub fn refresh_curve_advice(&mut self, server: &ServerConfig) {
         let Some(&idx) = self.name_to_index.get(&server.name) else {
             return;
         };
         let host = &mut self.servers[idx];
-        if server.monitor_only {
+        if server.monitor_only || server.control_strategy == ControlStrategy::Pid {
             host.curve_advice = None;
             return;
         }
@@ -698,15 +821,35 @@ impl TelemetryState {
                 host.emergency_threshold_c = srv.emergency_threshold_c;
                 host.emergency_release_delta_c = srv.emergency_release_delta_c;
                 host.monitor_only = srv.monitor_only;
-                if srv.monitor_only {
+                if srv.monitor_only || srv.control_strategy == ControlStrategy::Pid {
                     host.curve_advice = None;
                 }
                 host.force_static_mode = srv.force_static_mode;
                 host.shutdown_fan_pct = srv.shutdown_fan_pct;
                 host.max_fan_rpm_guard = srv.max_fan_rpm_guard;
+                host.min_fan_rpm_guard = srv.min_fan_rpm_guard;
                 host.reassert_static_every_loops = srv.reassert_static_every_loops;
                 host.pre_static_raw_commands_count = srv.pre_static_raw_commands.len();
+                host.curve_interpolation = srv.curve_interpolation.as_str().to_string();
                 host.control_strategy = srv.control_strategy.as_str().to_string();
+                if let Some(ref p) = srv.pid {
+                    if srv.control_strategy == ControlStrategy::Pid {
+                        host.pid_target_temp_c = Some(p.target_temp_c);
+                        host.pid_deadband_c = Some(p.deadband_c);
+                        host.pid_min_fan_pct = Some(p.min_fan_pct);
+                        host.pid_max_fan_pct = Some(p.max_fan_pct);
+                    } else {
+                        host.pid_target_temp_c = None;
+                        host.pid_deadband_c = None;
+                        host.pid_min_fan_pct = None;
+                        host.pid_max_fan_pct = None;
+                    }
+                } else {
+                    host.pid_target_temp_c = None;
+                    host.pid_deadband_c = None;
+                    host.pid_min_fan_pct = None;
+                    host.pid_max_fan_pct = None;
+                }
                 host.fan_curve = srv
                     .fan_curve
                     .iter()
@@ -963,6 +1106,17 @@ impl TelemetryState {
             }
         }
 
+        out.push_str("# HELP dmfc_server_power_watts Instantaneous system power consumption in Watts (when poll_power_watts is enabled).\n");
+        out.push_str("# TYPE dmfc_server_power_watts gauge\n");
+        for host in &self.servers {
+            if let Some(w) = host.power_watts {
+                out.push_str(&format!(
+                    "dmfc_server_power_watts{{server=\"{}\"}} {w}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
         out.push_str("# HELP dmfc_server_fan_duty_percent Target static fan duty percentage.\n");
         out.push_str("# TYPE dmfc_server_fan_duty_percent gauge\n");
         for host in &self.servers {
@@ -1007,6 +1161,43 @@ impl TelemetryState {
                     "dmfc_server_fan_rpm{{server=\"{srv_label}\",fan=\"{}\"}} {}\n",
                     prom_escape(&fan.name),
                     fan.rpm
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_failed_fans Number of failed, stalled (0 RPM), or degraded chassis fans detected.\n");
+        out.push_str("# TYPE dmfc_server_failed_fans gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_failed_fans{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                host.failed_fans.len()
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_external_temp_celsius External thermal sensor temperature (GPU/NVMe/HDD).\n");
+        out.push_str("# TYPE dmfc_server_external_temp_celsius gauge\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            for ext in &host.external_sensors {
+                if let Some(t) = ext.temp_c {
+                    out.push_str(&format!(
+                        "dmfc_server_external_temp_celsius{{server=\"{srv_label}\",sensor=\"{}\"}} {t}\n",
+                        prom_escape(&ext.name)
+                    ));
+                }
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_external_sensor_stale Whether an external thermal sensor is stale (1=stale, 0=fresh).\n");
+        out.push_str("# TYPE dmfc_server_external_sensor_stale gauge\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            for ext in &host.external_sensors {
+                out.push_str(&format!(
+                    "dmfc_server_external_sensor_stale{{server=\"{srv_label}\",sensor=\"{}\"}} {}\n",
+                    prom_escape(&ext.name),
+                    i32::from(ext.stale)
                 ));
             }
         }
@@ -1066,6 +1257,36 @@ impl TelemetryState {
             ));
         }
 
+        out.push_str("# HELP dmfc_server_exhaust_boost_active Whether exhaust temperature or delta fan boost is active (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_server_exhaust_boost_active gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_exhaust_boost_active{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(host.exhaust_boost_active)
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_schedule_active Whether a time-of-day schedule window is currently active (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_server_schedule_active gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_schedule_active{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(host.active_schedule.is_some())
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_override_active Whether a temporary fan profile override is currently active (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_server_override_active gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_override_active{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(host.active_override.is_some())
+            ));
+        }
+
         out.push_str(
             "# HELP dmfc_server_monitor_only Whether this server is configured in read-only monitor_only mode (1=yes, 0=no).\n",
         );
@@ -1090,6 +1311,7 @@ impl TelemetryState {
                 "dell-dynamic",
                 "monitor-only",
                 "skip",
+                "standby",
                 "error",
             ] {
                 out.push_str(&format!(
@@ -1171,6 +1393,9 @@ impl TelemetryState {
                 if let Some(v) = pt.max_fan_rpm {
                     rec.insert("max_fan_rpm".into(), json!(v));
                 }
+                if let Some(v) = pt.power_watts {
+                    rec.insert("power_watts".into(), json!(v));
+                }
                 if let Ok(line) = serde_json::to_string(&Value::Object(rec)) {
                     jsonl.push_str(&line);
                     jsonl.push('\n');
@@ -1213,6 +1438,14 @@ impl TelemetryState {
             .map(|(_, n)| n);
 
         let peak_fan_rpm = self.servers.iter().filter_map(|s| s.max_fan_rpm).max();
+        let total_power_watts: Option<u32> = {
+            let watts: Vec<u32> = self.servers.iter().filter_map(|s| s.power_watts).collect();
+            if watts.is_empty() {
+                None
+            } else {
+                Some(watts.into_iter().sum())
+            }
+        };
         let active_duties: Vec<u64> = self
             .servers
             .iter()
@@ -1268,6 +1501,12 @@ impl TelemetryState {
         }
 
         let uptime_seconds = (now_epoch - self.started_at_epoch).max(0.0) as u64;
+        let canary_remaining_seconds = if self.max_runtime_minutes > 0 {
+            let limit_secs = self.max_runtime_minutes.saturating_mul(60);
+            Some(limit_secs.saturating_sub(uptime_seconds))
+        } else {
+            None
+        };
 
         json!({
             "version": self.version,
@@ -1276,7 +1515,10 @@ impl TelemetryState {
             "uptime_seconds": uptime_seconds,
             "loop_interval_seconds": self.loop_interval_seconds,
             "max_runtime_minutes": self.max_runtime_minutes,
+            "canary_remaining_seconds": canary_remaining_seconds,
             "debug_log_writable": self.debug_log_writable,
+            "web_ui_control_enabled": self.web_ui_control_enabled,
+            "override_ttl_minutes": self.override_ttl_minutes,
             "ha": {
                 "role": self.ha_role,
                 "active": self.ha_active,
@@ -1295,6 +1537,7 @@ impl TelemetryState {
                 "peak_cpu_host": peak_cpu_host,
                 "peak_fan_rpm": peak_fan_rpm,
                 "avg_fan_pct": avg_fan_pct,
+                "total_power_watts": total_power_watts,
                 "warning_count": fleet_warnings.len(),
             },
             "warnings": fleet_warnings,
@@ -1303,6 +1546,18 @@ impl TelemetryState {
     }
 
     pub fn history_json(&self, server_index: usize, minutes: u64, now_epoch: f64) -> Option<Value> {
+        self.history_json_since(server_index, minutes, None, now_epoch)
+    }
+
+    /// Return history points within `minutes` window, optionally filtered to points strictly newer
+    /// than `since_epoch` for lightweight incremental UI updates.
+    pub fn history_json_since(
+        &self,
+        server_index: usize,
+        minutes: u64,
+        since_epoch: Option<f64>,
+        now_epoch: f64,
+    ) -> Option<Value> {
         let host = self.servers.get(server_index)?;
         let cutoff = if minutes == 0 {
             0.0
@@ -1313,12 +1568,14 @@ impl TelemetryState {
             .history
             .iter()
             .filter(|pt| pt.epoch == 0.0 || pt.epoch >= cutoff)
+            .filter(|pt| since_epoch.is_none_or(|se| pt.epoch > se))
             .collect();
 
         Some(json!({
             "server_index": host.index,
             "server": host.name,
             "minutes": minutes,
+            "incremental": since_epoch.is_some(),
             "points": points,
         }))
     }
@@ -1330,19 +1587,22 @@ fn prom_escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
+pub fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
+    let base = reason.split('+').next().unwrap_or(reason);
     prev_mode != mode
+        || is_step_up_reason(reason)
+        || is_step_down_reason(reason)
         || matches!(
-            reason,
+            base,
             "startup-init"
-                | "band up"
-                | "band down"
                 | "emergency-enter"
                 | "emergency-static-hold"
                 | "emergency-exit"
                 | "monitor-emergency"
+                | "override-dell-auto"
         )
         || reason.contains("rpm-guard-reassert")
+        || reason.contains("failed-fan")
 }
 
 fn parse_local_ts_to_epoch(raw: &str) -> Option<f64> {

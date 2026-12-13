@@ -1,9 +1,17 @@
-use crate::config::{ControlStrategy, DebugLogMode, FanBand, PidConfig, ServerConfig};
+use crate::config::{
+    ControlStrategy, CurveInterpolation, DebugLogMode, FanBand, PidConfig, ServerConfig,
+};
+use crate::external::{evaluate_external_sensors, ExternalSensorStatus, ExternalTempStore};
 use crate::ipmi::{
-    apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperature_sensors, IpmiRunner,
+    apply_dell_dynamic, apply_user_static, parse_fan_sensors, parse_power_watts,
+    parse_temperature_sensors_with_filter, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
-use crate::telemetry::{FanReading, HostTickSnapshot};
+use crate::schedule::{
+    active_schedule_at, apply_override_to_fan_pct, current_local_day_minute, OverrideMode,
+    OverrideStore,
+};
+use crate::telemetry::{is_step_down_reason, is_step_up_reason, FanReading, HostTickSnapshot};
 use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -14,6 +22,7 @@ use std::thread;
 
 const REVERSAL_WINDOW_SECONDS: f64 = 3600.0;
 const ADAPTIVE_DWELL_CAP_SECONDS: u64 = 600;
+const EXHAUST_BOOST_RELEASE_DELTA_C: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ControlMode {
@@ -55,6 +64,10 @@ pub struct ServerState {
     pub temp_slope_c_per_min: f64,
     /// Anti-windup integral accumulator for `ControlStrategy::Pid`.
     pub pid_integral: f64,
+    /// Latched ambient inlet boost state (prevents 1°C boundary pulsing via release hysteresis).
+    pub inlet_boost_active: bool,
+    /// Latched exhaust temp/delta boost state (prevents 1°C boundary pulsing).
+    pub exhaust_boost_active: bool,
 }
 
 /// Update exponentially smoothed CPU temperature velocity (`°C/min`, `alpha = 0.4`).
@@ -82,14 +95,22 @@ pub fn effective_predictive_temp(cpu_c: i32, slope_c_per_min: f64, lead_seconds:
     cpu_c + boost
 }
 
-/// Apply optional ambient inlet temperature fan boost (`+inlet_fan_offset_pct`, capped at 100%).
-pub fn apply_inlet_boost(
+/// Apply optional ambient inlet temperature fan boost (`+inlet_fan_offset_pct`, capped at 100%)
+/// with release hysteresis so 1°C ambient oscillation never pulses fans every loop tick.
+pub fn apply_inlet_boost_with_hysteresis(
     server: &ServerConfig,
     base_fan_pct: u8,
     inlet_temp_c: Option<i32>,
+    was_active: bool,
 ) -> (u8, bool) {
     if let (Some(thresh), Some(inlet)) = (server.inlet_temp_boost_threshold_c, inlet_temp_c) {
-        if inlet >= thresh {
+        let release_temp = thresh - server.inlet_boost_release_delta_c.max(0);
+        let active = if was_active {
+            inlet > release_temp
+        } else {
+            inlet >= thresh
+        };
+        if active {
             return (
                 base_fan_pct
                     .saturating_add(server.inlet_fan_offset_pct)
@@ -99,6 +120,81 @@ pub fn apply_inlet_boost(
         }
     }
     (base_fan_pct, false)
+}
+
+/// Stateless inlet boost evaluation helper (equivalent to `was_active = false`).
+pub fn apply_inlet_boost(
+    server: &ServerConfig,
+    base_fan_pct: u8,
+    inlet_temp_c: Option<i32>,
+) -> (u8, bool) {
+    apply_inlet_boost_with_hysteresis(server, base_fan_pct, inlet_temp_c, false)
+}
+
+/// Apply optional exhaust temperature or `(exhaust - inlet)` chassis delta boost with 2°C release hysteresis.
+pub fn apply_exhaust_boost(
+    server: &ServerConfig,
+    base_fan_pct: u8,
+    exhaust_temp_c: Option<i32>,
+    inlet_temp_c: Option<i32>,
+    was_active: bool,
+) -> (u8, bool) {
+    let Some(exhaust) = exhaust_temp_c else {
+        return (base_fan_pct, false);
+    };
+    let abs_triggered = server.exhaust_temp_boost_threshold_c.is_some_and(|t| {
+        if was_active {
+            exhaust > t - EXHAUST_BOOST_RELEASE_DELTA_C
+        } else {
+            exhaust >= t
+        }
+    });
+    let delta_triggered = match (server.exhaust_delta_boost_c, inlet_temp_c) {
+        (Some(dt), Some(inlet)) => {
+            let delta = exhaust - inlet;
+            if was_active {
+                delta > dt - EXHAUST_BOOST_RELEASE_DELTA_C
+            } else {
+                delta >= dt
+            }
+        }
+        _ => false,
+    };
+    if abs_triggered || delta_triggered {
+        (
+            base_fan_pct
+                .saturating_add(server.exhaust_fan_offset_pct)
+                .min(100),
+            true,
+        )
+    } else {
+        (base_fan_pct, false)
+    }
+}
+
+/// Smoothly linearly interpolate fan duty % between adjacent curve breakpoints.
+pub fn interpolate_curve_fan_pct(temp_c: i32, bands: &[FanBand]) -> u8 {
+    if bands.is_empty() {
+        return 20;
+    }
+    if bands.len() == 1 || temp_c <= bands[0].temp_gte_c {
+        return bands[0].fan_pct;
+    }
+    let last = bands.last().unwrap();
+    if temp_c >= last.temp_gte_c {
+        return last.fan_pct;
+    }
+    for pair in bands.windows(2) {
+        let lo = &pair[0];
+        let hi = &pair[1];
+        if temp_c >= lo.temp_gte_c && temp_c <= hi.temp_gte_c {
+            let span_t = (hi.temp_gte_c - lo.temp_gte_c).max(1) as f64;
+            let frac = f64::from(temp_c - lo.temp_gte_c) / span_t;
+            let pct = f64::from(lo.fan_pct) + frac * f64::from(hi.fan_pct - lo.fan_pct);
+            return pct.round().clamp(1.0, 100.0) as u8;
+        }
+    }
+    last.fan_pct
 }
 
 /// Bounded smooth PI+D fan controller for `ControlStrategy::Pid`.
@@ -362,17 +458,21 @@ impl DebugLogger {
             return true;
         }
 
-        matches!(
-            reason,
-            "startup-init"
-                | "band up"
-                | "band down"
-                | "emergency-enter"
-                | "emergency-static-hold"
-                | "emergency-exit"
-                | "monitor-emergency"
-                | "ipmi-error"
-        ) || reason.contains("reassert")
+        let base_reason = reason.split('+').next().unwrap_or(reason);
+        is_step_up_reason(reason)
+            || is_step_down_reason(reason)
+            || matches!(
+                base_reason,
+                "startup-init"
+                    | "emergency-enter"
+                    | "emergency-static-hold"
+                    | "emergency-exit"
+                    | "monitor-emergency"
+                    | "ipmi-error"
+                    | "override-dell-auto"
+            )
+            || reason.contains("reassert")
+            || reason.contains("failed-fan")
     }
 
     fn rotate_if_needed(path: &Path, max_bytes: u64, max_files: u32) -> io::Result<()> {
@@ -499,6 +599,8 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         last_sample_epoch: 0.0,
         temp_slope_c_per_min: 0.0,
         pid_integral: 0.0,
+        inlet_boost_active: false,
+        exhaust_boost_active: false,
     }
 }
 
@@ -604,6 +706,36 @@ fn insert_cpu_temps(payload: &mut Map<String, Value>, cpu_temps_c: &BTreeMap<Str
     }
 }
 
+fn evaluate_extra_sdr_sensors(
+    server: &ServerConfig,
+    all_temps: &[(String, i32)],
+) -> (BTreeMap<String, i32>, u8, bool) {
+    let mut readings = BTreeMap::new();
+    let mut max_fan: u8 = 0;
+    let mut any_emerg = false;
+
+    for cfg in &server.extra_sdr_sensors {
+        let pat = cfg.match_pattern.to_ascii_lowercase();
+        let matched_max = all_temps
+            .iter()
+            .filter(|(n, _)| n.to_ascii_lowercase().contains(&pat))
+            .map(|(_, t)| *t)
+            .max();
+        if let Some(temp) = matched_max {
+            readings.insert(cfg.name.clone(), temp);
+            if !cfg.fan_curve.is_empty() {
+                let idx = band_for_temp(temp, &cfg.fan_curve);
+                max_fan = max_fan.max(cfg.fan_curve[idx].fan_pct);
+            }
+            if cfg.emergency_threshold_c.is_some_and(|th| temp >= th) {
+                any_emerg = true;
+            }
+        }
+    }
+
+    (readings, max_fan, any_emerg)
+}
+
 pub fn control_server<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -631,18 +763,74 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     debug_logger: &mut DebugLogger,
     now_epoch: f64,
 ) -> Result<(ServerState, HostTickSnapshot), String> {
-    let sdr = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
-    let (cpu_sensors, all_temps) = parse_temperature_sensors(&sdr);
+    control_server_full(
+        runner,
+        server,
+        state,
+        timeout_seconds,
+        debug_logger,
+        now_epoch,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn control_server_full<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    state: &ServerState,
+    timeout_seconds: u64,
+    debug_logger: &mut DebugLogger,
+    now_epoch: f64,
+    external_store: Option<&ExternalTempStore>,
+    override_store: Option<&OverrideStore>,
+    local_day_min: Option<(u8, u16)>,
+) -> Result<(ServerState, HostTickSnapshot), String> {
+    // Poll SDR sensors (batched in one RMCP+ session when `ipmi_batch_mode: true`).
+    let (sdr, fan_sdr, power_watts) = if server.ipmi_batch_mode {
+        let mut cmds: Vec<&[&str]> = vec![&["sdr", "type", "temperature"], &["sdr", "type", "fan"]];
+        if server.poll_power_watts {
+            cmds.push(&["dcmi", "power", "reading"]);
+        }
+        let combined = runner.run_batch(server, &cmds, timeout_seconds)?;
+        let watts = if server.poll_power_watts {
+            parse_power_watts(&combined)
+        } else {
+            None
+        };
+        (combined.clone(), combined, watts)
+    } else {
+        let temp_out = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
+        let fan_out = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
+        let watts = if server.poll_power_watts {
+            runner
+                .run(server, &["dcmi", "power", "reading"], timeout_seconds)
+                .ok()
+                .and_then(|o| parse_power_watts(&o))
+        } else {
+            None
+        };
+        (temp_out, fan_out, watts)
+    };
+
+    let (cpu_sensors, all_temps) =
+        parse_temperature_sensors_with_filter(&sdr, &server.control_sensors);
     let cpu_temps: Vec<i32> = cpu_sensors.iter().map(|(_, t)| *t).collect();
     let cpu_temps_c: BTreeMap<String, i32> = cpu_sensors.into_iter().collect();
     let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
 
-    let fan_sdr = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
-    let fan_rpms = parse_fan_rpms(&fan_sdr);
-    let max_fan_rpm = fan_rpms.iter().map(|(_name, rpm)| *rpm).max();
-    let fan_readings: Vec<FanReading> = fan_rpms
-        .into_iter()
-        .map(|(name, rpm)| FanReading { name, rpm })
+    let parsed_fans = parse_fan_sensors(&fan_sdr);
+    let max_fan_rpm = parsed_fans.iter().map(|f| f.rpm).max();
+    let fan_readings: Vec<FanReading> = parsed_fans
+        .iter()
+        .map(|f| FanReading {
+            name: f.name.clone(),
+            rpm: f.rpm,
+            status: f.status.clone(),
+            degraded: f.degraded || server.min_fan_rpm_guard.is_some_and(|min_g| f.rpm < min_g),
+        })
         .collect();
 
     let mut reversals = state.recent_reversals.clone();
@@ -655,8 +843,6 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
 
     if cpu_temps.is_empty() {
-        // Common when host OS/CPUs are powered off but iDRAC remains reachable.
-        // Skip control writes instead of error-spamming every loop.
         let names = if all_temps.is_empty() {
             "none".to_string()
         } else {
@@ -677,15 +863,15 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         payload.insert("reason".into(), Value::from("no-cpu-sensors"));
         payload.insert("sensors".into(), Value::from(names));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
 
         let snap = HostTickSnapshot {
             mode: "skip".to_string(),
             reason: "no-cpu-sensors".to_string(),
-            cpu_temp_c: None,
-            cpu_temps: Vec::new(),
-            cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
@@ -696,6 +882,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
             max_fan_rpm,
+            power_watts,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
             adaptive_damping_level: damping_level,
@@ -703,12 +890,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             effective_dwell_seconds: eff_dwell,
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
-            temp_slope_c_per_min: 0.0,
-            inlet_boost_active: false,
+            ..HostTickSnapshot::default()
         };
-        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
-        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
-        // since iDRAC resets fans to Dell automatic mode across power cycles.
         let mut next_state = state.clone();
         mark_state_for_reinit(&mut next_state);
         next_state.last_cpu_temp_c = None;
@@ -724,10 +907,44 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         30.0
     };
 
+    // Detect failed / stalled / below-min-RPM fans only when host is powered on.
+    let failed_fans: Vec<String> = parsed_fans
+        .iter()
+        .filter(|f| {
+            (server.detect_failed_fans && f.degraded)
+                || server.min_fan_rpm_guard.is_some_and(|min_g| f.rpm < min_g)
+        })
+        .map(|f| format!("{} ({} RPM, {})", f.name, f.rpm, f.status))
+        .collect();
+
+    // Evaluate secondary iDRAC SDR sensors and external (GPU/NVMe/HDD) sensors.
+    let (extra_sdr_temps_c, extra_sdr_fan_pct, extra_sdr_emergency) =
+        evaluate_extra_sdr_sensors(server, &all_temps);
+    let (ext_statuses, ext_fan_pct, ext_emergency, _ext_stale): (
+        Vec<ExternalSensorStatus>,
+        u8,
+        bool,
+        bool,
+    ) = match external_store {
+        Some(store) if !server.external_sensors.is_empty() => {
+            evaluate_external_sensors(&server.name, &server.external_sensors, store, now_epoch)
+        }
+        _ => (Vec::new(), 0, false, false),
+    };
+    let exhaust_emergency = server
+        .exhaust_emergency_threshold_c
+        .zip(exhaust_temp)
+        .is_some_and(|(th, ex)| ex >= th);
+
     if server.monitor_only {
-        let is_emergency = max_cpu >= server.emergency_threshold_c;
+        let is_emergency = max_cpu >= server.emergency_threshold_c
+            || exhaust_emergency
+            || extra_sdr_emergency
+            || ext_emergency;
         let reason = if is_emergency {
             "monitor-emergency"
+        } else if !failed_fans.is_empty() {
+            "monitor-failed-fan"
         } else {
             "monitor-only"
         };
@@ -739,7 +956,7 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         } else {
             let rpm_desc = max_fan_rpm.map_or_else(|| "?".to_string(), |r| r.to_string());
             log_line(&format!(
-                "[{}] temp={}C mode=monitor-only rpm={rpm_desc} reason=monitor-only",
+                "[{}] temp={}C mode=monitor-only rpm={rpm_desc} reason={reason}",
                 server.name, max_cpu
             ));
         }
@@ -756,6 +973,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             );
         }
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
@@ -774,6 +994,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             last_sample_epoch: now_epoch,
             temp_slope_c_per_min: slope_c_per_min,
             pid_integral: 0.0,
+            inlet_boost_active: false,
+            exhaust_boost_active: false,
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -783,30 +1005,37 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             cpu_temps_c,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
-            fan_pct: 0,
-            band_index: 0,
-            band_floor_c: 0,
             fans: fan_readings,
+            failed_fans,
             max_fan_rpm,
+            power_watts,
             last_change_epoch: state.last_change_epoch,
-            loops_since_reassert: 0,
-            adaptive_damping_level: 0,
             effective_hysteresis_c: server.hysteresis_down_c,
             effective_dwell_seconds: server.min_step_hold_seconds,
-            reversals_1h: 0,
-            tuning_suggestion: None,
             temp_slope_c_per_min: slope_c_per_min,
-            inlet_boost_active: false,
+            extra_sdr_temps_c,
+            external_sensors: ext_statuses,
+            ..HostTickSnapshot::default()
         };
         return Ok((next, snap));
     }
 
     let emergency_release_temp = server.emergency_threshold_c - server.emergency_release_delta_c;
+    let any_emergency = max_cpu >= server.emergency_threshold_c
+        || exhaust_emergency
+        || extra_sdr_emergency
+        || ext_emergency;
 
-    if max_cpu >= server.emergency_threshold_c {
+    // Hard safety: thermal emergency OR failed fan when not force_static_mode.
+    if any_emergency || (!failed_fans.is_empty() && !server.force_static_mode) {
         if server.force_static_mode {
             let emergency_idx = server.fan_curve.len() - 1;
-            let emergency_fan = server.fan_curve[emergency_idx].fan_pct;
+            let mut emergency_fan = server.fan_curve[emergency_idx].fan_pct;
+            if !failed_fans.is_empty() {
+                emergency_fan = emergency_fan
+                    .saturating_add(server.failed_fan_boost_pct)
+                    .min(100);
+            }
             apply_user_static(runner, server, emergency_fan, timeout_seconds)?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-static-hold threshold={}C",
@@ -825,6 +1054,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(emergency_fan));
             payload.insert("band_index".into(), Value::from(emergency_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            if let Some(w) = power_watts {
+                payload.insert("power_watts".into(), Value::from(w));
+            }
             insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
@@ -843,6 +1075,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_sample_epoch: now_epoch,
                 temp_slope_c_per_min: slope_c_per_min,
                 pid_integral: state.pid_integral,
+                inlet_boost_active: state.inlet_boost_active,
+                exhaust_boost_active: state.exhaust_boost_active,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -856,24 +1090,32 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 band_index: emergency_idx,
                 band_floor_c: server.fan_curve[emergency_idx].temp_gte_c,
                 fans: fan_readings,
+                failed_fans,
                 max_fan_rpm,
+                power_watts,
                 last_change_epoch: now_epoch,
-                loops_since_reassert: 0,
                 adaptive_damping_level: damping_level,
                 effective_hysteresis_c: eff_hyst,
                 effective_dwell_seconds: eff_dwell,
                 reversals_1h: reversals.len(),
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
                 temp_slope_c_per_min: slope_c_per_min,
-                inlet_boost_active: false,
+                extra_sdr_temps_c,
+                external_sensors: ext_statuses,
+                ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
         }
 
+        let enter_reason = if !failed_fans.is_empty() && !any_emergency {
+            "failed-fan-emergency"
+        } else {
+            "emergency-enter"
+        };
         if state.mode != ControlMode::DellDynamic {
             apply_dell_dynamic(runner, server, timeout_seconds)?;
             log_line(&format!(
-                "[{}] temp={}C mode=dell-dynamic reason=emergency-enter threshold={}C",
+                "[{}] temp={}C mode=dell-dynamic reason={enter_reason} threshold={}C",
                 server.name, max_cpu, server.emergency_threshold_c
             ));
 
@@ -881,13 +1123,16 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             payload.insert("server".into(), Value::from(server.name.clone()));
             payload.insert("mode".into(), Value::from("dell-dynamic"));
             payload.insert("temp_c".into(), Value::from(max_cpu));
-            payload.insert("reason".into(), Value::from("emergency-enter"));
+            payload.insert("reason".into(), Value::from(enter_reason));
             payload.insert(
                 "threshold_c".into(),
                 Value::from(server.emergency_threshold_c),
             );
             payload.insert("fan_pct".into(), Value::from(state.fan_pct));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            if let Some(w) = power_watts {
+                payload.insert("power_watts".into(), Value::from(w));
+            }
             insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
@@ -906,10 +1151,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_sample_epoch: now_epoch,
                 temp_slope_c_per_min: slope_c_per_min,
                 pid_integral: 0.0,
+                inlet_boost_active: false,
+                exhaust_boost_active: false,
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
-                reason: "emergency-enter".to_string(),
+                reason: enter_reason.to_string(),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
                 cpu_temps_c,
@@ -919,16 +1166,19 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 band_index: state.band_index,
                 band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
                 fans: fan_readings,
+                failed_fans,
                 max_fan_rpm,
+                power_watts,
                 last_change_epoch: now_epoch,
-                loops_since_reassert: 0,
                 adaptive_damping_level: damping_level,
                 effective_hysteresis_c: eff_hyst,
                 effective_dwell_seconds: eff_dwell,
                 reversals_1h: reversals.len(),
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
                 temp_slope_c_per_min: slope_c_per_min,
-                inlet_boost_active: false,
+                extra_sdr_temps_c,
+                external_sensors: ext_statuses,
+                ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
         }
@@ -949,6 +1199,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         );
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
@@ -968,7 +1221,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 .get(state.band_index)
                 .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
+            failed_fans,
             max_fan_rpm,
+            power_watts,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
             adaptive_damping_level: damping_level,
@@ -977,7 +1232,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
             temp_slope_c_per_min: slope_c_per_min,
-            inlet_boost_active: false,
+            extra_sdr_temps_c,
+            external_sensors: ext_statuses,
+            ..HostTickSnapshot::default()
         };
         let mut next_state = state.clone();
         next_state.last_cpu_temp_c = Some(max_cpu);
@@ -986,11 +1243,76 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         return Ok((next_state, snap));
     }
 
+    // Check optional temporary override (`Dell Auto` mode hands off to iDRAC dynamic until TTL expires).
+    let active_override = override_store.and_then(|s| s.get_active(&server.name, now_epoch));
+    if let Some(ref ov) = active_override {
+        if ov.mode == OverrideMode::DellAuto && failed_fans.is_empty() {
+            if state.mode != ControlMode::DellDynamic {
+                apply_dell_dynamic(runner, server, timeout_seconds)?;
+            }
+            log_line(&format!(
+                "[{}] temp={}C mode=dell-dynamic reason=override-dell-auto ttl={}s",
+                server.name,
+                max_cpu,
+                ov.remaining_seconds(now_epoch)
+            ));
+            let mut next_state = state.clone();
+            next_state.mode = ControlMode::DellDynamic;
+            next_state.initialized = true;
+            next_state.last_cpu_temp_c = Some(max_cpu);
+            next_state.last_sample_epoch = now_epoch;
+            next_state.temp_slope_c_per_min = slope_c_per_min;
+            let snap = HostTickSnapshot {
+                mode: "dell-dynamic".to_string(),
+                reason: "override-dell-auto".to_string(),
+                cpu_temp_c: Some(max_cpu),
+                cpu_temps,
+                cpu_temps_c,
+                inlet_temp_c: inlet_temp,
+                exhaust_temp_c: exhaust_temp,
+                fan_pct: state.fan_pct,
+                band_index: state.band_index,
+                band_floor_c: server
+                    .fan_curve
+                    .get(state.band_index)
+                    .map_or(0, |b| b.temp_gte_c),
+                fans: fan_readings,
+                failed_fans,
+                max_fan_rpm,
+                power_watts,
+                last_change_epoch: state.last_change_epoch,
+                adaptive_damping_level: damping_level,
+                effective_hysteresis_c: eff_hyst,
+                effective_dwell_seconds: eff_dwell,
+                reversals_1h: reversals.len(),
+                tuning_suggestion: build_hunting_suggestion(server, &reversals),
+                temp_slope_c_per_min: slope_c_per_min,
+                extra_sdr_temps_c,
+                external_sensors: ext_statuses,
+                active_override: Some(ov.mode.as_label()),
+                override_remaining_seconds: Some(ov.remaining_seconds(now_epoch)),
+                ..HostTickSnapshot::default()
+            };
+            return Ok((next_state, snap));
+        }
+    }
+
     if state.mode == ControlMode::DellDynamic {
         if max_cpu <= emergency_release_temp {
             let desired_idx = band_for_temp(max_cpu, &server.fan_curve);
-            let (desired_fan, inlet_boost_active) =
-                apply_inlet_boost(server, server.fan_curve[desired_idx].fan_pct, inlet_temp);
+            let (after_inlet, inlet_boost_active) = apply_inlet_boost_with_hysteresis(
+                server,
+                server.fan_curve[desired_idx].fan_pct,
+                inlet_temp,
+                state.inlet_boost_active,
+            );
+            let (desired_fan, exhaust_boost_active) = apply_exhaust_boost(
+                server,
+                after_inlet,
+                exhaust_temp,
+                inlet_temp,
+                state.exhaust_boost_active,
+            );
             apply_user_static(runner, server, desired_fan, timeout_seconds)?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-exit release<={}C",
@@ -1010,6 +1332,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             payload.insert("fan_pct".into(), Value::from(desired_fan));
             payload.insert("band_index".into(), Value::from(desired_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+            if let Some(w) = power_watts {
+                payload.insert("power_watts".into(), Value::from(w));
+            }
             insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
             debug_logger.write_event(payload);
@@ -1028,6 +1353,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_sample_epoch: now_epoch,
                 temp_slope_c_per_min: slope_c_per_min,
                 pid_integral: 0.0,
+                inlet_boost_active,
+                exhaust_boost_active,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -1041,9 +1368,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 band_index: desired_idx,
                 band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
                 fans: fan_readings,
+                failed_fans,
                 max_fan_rpm,
+                power_watts,
                 last_change_epoch: now_epoch,
-                loops_since_reassert: 0,
                 adaptive_damping_level: damping_level,
                 effective_hysteresis_c: eff_hyst,
                 effective_dwell_seconds: eff_dwell,
@@ -1051,6 +1379,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
                 temp_slope_c_per_min: slope_c_per_min,
                 inlet_boost_active,
+                exhaust_boost_active,
+                extra_sdr_temps_c,
+                external_sensors: ext_statuses,
+                ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
         }
@@ -1072,6 +1404,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         payload.insert("release_c".into(), Value::from(emergency_release_temp));
         payload.insert("fan_pct".into(), Value::from(state.fan_pct));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
@@ -1091,7 +1426,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 .get(state.band_index)
                 .map_or(0, |b| b.temp_gte_c),
             fans: fan_readings,
+            failed_fans,
             max_fan_rpm,
+            power_watts,
             last_change_epoch: state.last_change_epoch,
             loops_since_reassert: state.loops_since_reassert,
             adaptive_damping_level: damping_level,
@@ -1100,7 +1437,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
             temp_slope_c_per_min: slope_c_per_min,
-            inlet_boost_active: false,
+            extra_sdr_temps_c,
+            external_sensors: ext_statuses,
+            ..HostTickSnapshot::default()
         };
         let mut next_state = state.clone();
         next_state.last_cpu_temp_c = Some(max_cpu);
@@ -1118,45 +1457,145 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     // Clamp band_index safely in case a hot-reload shortened `fan_curve`.
     eval_state.band_index = eval_state.band_index.min(server.fan_curve.len() - 1);
 
-    let (desired_idx, raw_fan_pct, base_reason, next_pid_integral) =
-        if server.control_strategy == ControlStrategy::Pid {
-            if let Some(ref pid) = server.pid {
-                let (pid_pct, next_int, pid_reason) =
-                    compute_pid_fan_pct(pid, &eval_state, max_cpu, slope_c_per_min, dt_secs);
-                let idx = band_for_temp(max_cpu, &server.fan_curve);
-                (idx, pid_pct, pid_reason, next_int)
+    let (desired_idx, raw_fan_pct, base_reason, next_pid_integral) = if server.control_strategy
+        == ControlStrategy::Pid
+    {
+        if let Some(ref pid) = server.pid {
+            let (pid_pct, next_int, pid_reason) =
+                compute_pid_fan_pct(pid, &eval_state, max_cpu, slope_c_per_min, dt_secs);
+            let idx = band_for_temp(max_cpu, &server.fan_curve);
+            (idx, pid_pct, pid_reason, next_int)
+        } else {
+            let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
+            (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+        }
+    } else if server.curve_interpolation == CurveInterpolation::Linear {
+        let pred_temp =
+            effective_predictive_temp(max_cpu, slope_c_per_min, server.predictive_lead_seconds);
+        let eval_temp = pred_temp.max(max_cpu);
+        let target_pct = interpolate_curve_fan_pct(eval_temp, &server.fan_curve);
+        let idx = band_for_temp(max_cpu, &server.fan_curve);
+        if !eval_state.initialized {
+            (idx, target_pct, "startup-init", 0.0)
+        } else if target_pct > eval_state.fan_pct {
+            if target_pct - eval_state.fan_pct >= server.min_fan_delta_pct
+                || target_pct == server.fan_curve.last().map_or(100, |b| b.fan_pct)
+            {
+                (idx, target_pct, "linear-up", 0.0)
             } else {
-                let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
-                (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+                (idx, eval_state.fan_pct, "linear-hold", 0.0)
+            }
+        } else if target_pct < eval_state.fan_pct {
+            let held_long_enough = (now_epoch - eval_state.last_change_epoch) >= eff_dwell as f64;
+            if held_long_enough
+                && (eval_state.fan_pct - target_pct >= server.min_fan_delta_pct
+                    || target_pct == server.fan_curve[0].fan_pct)
+            {
+                (idx, target_pct, "linear-down", 0.0)
+            } else {
+                (idx, eval_state.fan_pct, "hold down", 0.0)
             }
         } else {
-            let pred_temp =
-                effective_predictive_temp(max_cpu, slope_c_per_min, server.predictive_lead_seconds);
-            let pred_idx = band_for_temp(pred_temp, &server.fan_curve);
-            if eval_state.initialized && pred_temp > max_cpu && pred_idx > eval_state.band_index {
-                (
-                    pred_idx,
-                    server.fan_curve[pred_idx].fan_pct,
-                    "predictive band up",
-                    0.0,
-                )
-            } else {
-                let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
-                (idx, server.fan_curve[idx].fan_pct, r, 0.0)
-            }
-        };
-
-    let (desired_fan, inlet_boost_active) = apply_inlet_boost(server, raw_fan_pct, inlet_temp);
-    let reason_with_inlet = if inlet_boost_active && !base_reason.contains("inlet") {
-        format!("{base_reason}+inlet-boost")
+            (idx, eval_state.fan_pct, "linear-hold", 0.0)
+        }
     } else {
-        base_reason.to_string()
+        let pred_temp =
+            effective_predictive_temp(max_cpu, slope_c_per_min, server.predictive_lead_seconds);
+        let pred_idx = band_for_temp(pred_temp, &server.fan_curve);
+        if eval_state.initialized && pred_temp > max_cpu && pred_idx > eval_state.band_index {
+            (
+                pred_idx,
+                server.fan_curve[pred_idx].fan_pct,
+                "predictive band up",
+                0.0,
+            )
+        } else {
+            let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
+            (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+        }
     };
+
+    let (after_inlet, inlet_boost_active) = apply_inlet_boost_with_hysteresis(
+        server,
+        raw_fan_pct,
+        inlet_temp,
+        state.inlet_boost_active,
+    );
+    let (mut desired_fan, exhaust_boost_active) = apply_exhaust_boost(
+        server,
+        after_inlet,
+        exhaust_temp,
+        inlet_temp,
+        state.exhaust_boost_active,
+    );
+
+    let mut reason_parts: Vec<String> = vec![base_reason.to_string()];
+    if inlet_boost_active && !base_reason.contains("inlet") {
+        reason_parts.push("inlet-boost".to_string());
+    }
+    if exhaust_boost_active {
+        reason_parts.push("exhaust-boost".to_string());
+    }
+
+    // Max-duty arbitration across secondary iDRAC SDR sensors and external GPU/NVMe/HDD sensors.
+    if extra_sdr_fan_pct > desired_fan {
+        desired_fan = extra_sdr_fan_pct;
+        reason_parts.push("extra-sdr".to_string());
+    }
+    if ext_fan_pct > desired_fan {
+        desired_fan = ext_fan_pct;
+        reason_parts.push("external-sensor".to_string());
+    }
+
+    // Apply time-of-day quiet/boost schedule (unless a failed fan is active).
+    let mut active_schedule_name: Option<String> = None;
+    if !server.schedules.is_empty() && failed_fans.is_empty() {
+        let (day, min) = local_day_min.unwrap_or_else(current_local_day_minute);
+        if let Some(rule) = active_schedule_at(&server.schedules, day, min) {
+            active_schedule_name = Some(rule.name.clone());
+            let floor = server.fan_curve.first().map_or(10, |b| b.fan_pct);
+            let scheduled = rule.apply_to_fan_pct(desired_fan, floor);
+            if scheduled != desired_fan {
+                desired_fan = scheduled;
+                reason_parts.push(format!("schedule:{}", rule.name));
+            }
+        }
+    }
+
+    // Apply temporary profile/manual override (unless a failed fan is active).
+    let mut active_override_label: Option<String> = None;
+    let mut override_rem_secs: Option<u64> = None;
+    if let Some(ref ov) = active_override {
+        active_override_label = Some(ov.mode.as_label());
+        override_rem_secs = Some(ov.remaining_seconds(now_epoch));
+        if failed_fans.is_empty() {
+            let floor = server.fan_curve.first().map_or(10, |b| b.fan_pct);
+            let top = server.fan_curve.last().map_or(50, |b| b.fan_pct);
+            let (ov_pct, _) = apply_override_to_fan_pct(ov.mode, desired_fan, floor, top);
+            if ov_pct != desired_fan {
+                desired_fan = ov_pct;
+                reason_parts.push(format!("override:{}", ov.mode.as_label()));
+            }
+        }
+    }
+
+    // Hard safety: under force_static_mode, a failed/stalled fan ALWAYS boosts remaining fans.
+    if !failed_fans.is_empty() {
+        let top = server.fan_curve.last().map_or(50, |b| b.fan_pct);
+        desired_fan = desired_fan
+            .saturating_add(server.failed_fan_boost_pct)
+            .max(top)
+            .min(100);
+        reason_parts.push("failed-fan-boost".to_string());
+    }
+
+    let combined_reason = reason_parts.join("+");
 
     if !eval_state.initialized || desired_fan != eval_state.fan_pct {
         let mut next_dir = eval_state.last_step_direction;
         if eval_state.initialized
             && server.control_strategy == ControlStrategy::Curve
+            && server.curve_interpolation == CurveInterpolation::Step
             && desired_idx != eval_state.band_index
         {
             let new_dir: i8 = if desired_idx > eval_state.band_index {
@@ -1189,14 +1628,14 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         apply_user_static(runner, server, desired_fan, timeout_seconds)?;
         log_line(&format!(
             "[{}] temp={}C mode=static fan={}% reason={} band={}",
-            server.name, max_cpu, desired_fan, reason_with_inlet, desired_idx
+            server.name, max_cpu, desired_fan, combined_reason, desired_idx
         ));
 
         let mut payload = Map::new();
         payload.insert("server".into(), Value::from(server.name.clone()));
         payload.insert("mode".into(), Value::from("static"));
         payload.insert("temp_c".into(), Value::from(max_cpu));
-        payload.insert("reason".into(), Value::from(reason_with_inlet.clone()));
+        payload.insert("reason".into(), Value::from(combined_reason.clone()));
         payload.insert("fan_pct".into(), Value::from(desired_fan));
         payload.insert("band_index".into(), Value::from(desired_idx));
         payload.insert(
@@ -1204,11 +1643,17 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             Value::from(server.fan_curve[desired_idx].temp_gte_c),
         );
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
         if damping_level > 0 {
             payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
         }
         if inlet_boost_active {
             payload.insert("inlet_boost".into(), Value::from(true));
+        }
+        if exhaust_boost_active {
+            payload.insert("exhaust_boost".into(), Value::from(true));
         }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
@@ -1228,10 +1673,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             last_sample_epoch: now_epoch,
             temp_slope_c_per_min: slope_c_per_min,
             pid_integral: next_pid_integral,
+            inlet_boost_active,
+            exhaust_boost_active,
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
-            reason: reason_with_inlet,
+            reason: combined_reason,
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             cpu_temps_c,
@@ -1241,7 +1688,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             band_index: desired_idx,
             band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
             fans: fan_readings,
+            failed_fans,
             max_fan_rpm,
+            power_watts,
             last_change_epoch: now_epoch,
             loops_since_reassert: 0,
             adaptive_damping_level: damping_level,
@@ -1251,13 +1700,19 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
             temp_slope_c_per_min: slope_c_per_min,
             inlet_boost_active,
+            exhaust_boost_active,
+            extra_sdr_temps_c,
+            external_sensors: ext_statuses,
+            active_schedule: active_schedule_name,
+            active_override: active_override_label,
+            override_remaining_seconds: override_rem_secs,
         };
         return Ok((next, snap));
     }
 
     // Re-assert periodically to avoid drift while reducing unnecessary IPMI writes.
     let mut loops_since_reassert = state.loops_since_reassert + 1;
-    let mut reason = reason_with_inlet;
+    let mut reason = combined_reason;
 
     if let (Some(guard), Some(rpm)) = (server.max_fan_rpm_guard, max_fan_rpm) {
         if rpm > guard {
@@ -1290,11 +1745,17 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         Value::from(server.fan_curve[eval_state.band_index].temp_gte_c),
     );
     payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+    if let Some(w) = power_watts {
+        payload.insert("power_watts".into(), Value::from(w));
+    }
     if damping_level > 0 {
         payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
     }
     if inlet_boost_active {
         payload.insert("inlet_boost".into(), Value::from(true));
+    }
+    if exhaust_boost_active {
+        payload.insert("exhaust_boost".into(), Value::from(true));
     }
     insert_cpu_temps(&mut payload, &cpu_temps_c);
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
@@ -1314,6 +1775,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         last_sample_epoch: now_epoch,
         temp_slope_c_per_min: slope_c_per_min,
         pid_integral: next_pid_integral,
+        inlet_boost_active,
+        exhaust_boost_active,
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -1327,7 +1790,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         band_index: eval_state.band_index,
         band_floor_c: server.fan_curve[eval_state.band_index].temp_gte_c,
         fans: fan_readings,
+        failed_fans,
         max_fan_rpm,
+        power_watts,
         last_change_epoch: state.last_change_epoch,
         loops_since_reassert,
         adaptive_damping_level: damping_level,
@@ -1337,6 +1802,12 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         tuning_suggestion: build_hunting_suggestion(server, &reversals),
         temp_slope_c_per_min: slope_c_per_min,
         inlet_boost_active,
+        exhaust_boost_active,
+        extra_sdr_temps_c,
+        external_sensors: ext_statuses,
+        active_schedule: active_schedule_name,
+        active_override: active_override_label,
+        override_remaining_seconds: override_rem_secs,
     };
     Ok((next, snap))
 }

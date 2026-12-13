@@ -162,6 +162,88 @@ impl ProbeReport {
 
         out
     }
+
+    /// Generate a ready-to-paste `servers.json` starter server object tailored to the probed hardware.
+    /// Never embeds passwords (always emits `idrac_password_env`).
+    pub fn to_starter_config_json(&self, host_placeholder: &str, username: &str) -> String {
+        let model = self
+            .fru_info
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("product name"))
+            .or_else(|| {
+                self.fru_info
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("board product"))
+            })
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "poweredge-01".to_string());
+
+        let slug: String = model
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let server_name = if slug.is_empty() {
+            "poweredge-01".to_string()
+        } else {
+            slug
+        };
+
+        let monitor_only = self.manual_fan_support.starts_with("likely blocked");
+        let lower_model = model.to_ascii_lowercase();
+        let preset = if lower_model.contains("t3")
+            || lower_model.contains("t4")
+            || lower_model.contains("t6")
+        {
+            "tower-quiet"
+        } else if lower_model.contains("r7") || lower_model.contains("r5") {
+            "quiet-2u"
+        } else {
+            "balanced-1u"
+        };
+
+        let needs_pcie_pre = self.pcie_response_status.starts_with("enabled");
+
+        let obj = if monitor_only {
+            serde_json::json!({
+                "name": server_name,
+                "enabled": true,
+                "monitor_only": true,
+                "idrac_host": host_placeholder,
+                "idrac_username": username,
+                "idrac_password_env": "IDRAC_PW_HOST_01",
+                "emergency_threshold_c": 76
+            })
+        } else {
+            let mut map = serde_json::Map::new();
+            map.insert("name".into(), serde_json::json!(server_name));
+            map.insert("enabled".into(), serde_json::json!(true));
+            map.insert("preset".into(), serde_json::json!(preset));
+            map.insert("idrac_host".into(), serde_json::json!(host_placeholder));
+            map.insert("idrac_username".into(), serde_json::json!(username));
+            map.insert(
+                "idrac_password_env".into(),
+                serde_json::json!("IDRAC_PW_HOST_01"),
+            );
+            if needs_pcie_pre {
+                map.insert(
+                    "pre_static_raw_commands".into(),
+                    serde_json::json!([[
+                        "0x30", "0xce", "0x00", "0x16", "0x05", "0x00", "0x00", "0x00"
+                    ]]),
+                );
+            }
+            if let Some(max_rpm) = self.fan_rpm_max {
+                let guard = ((max_rpm as f64 * 1.4).round() as u32).max(9000);
+                map.insert("max_fan_rpm_guard".into(), serde_json::json!(guard));
+            }
+            serde_json::Value::Object(map)
+        };
+
+        serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string())
+    }
 }
 
 fn escape_md_cell(value: &str) -> String {

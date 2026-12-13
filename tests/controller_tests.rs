@@ -1,40 +1,53 @@
 use dell_multi_fan_controller::advisor::{
-    compute_curve_advice, compute_thermal_health_hints, estimate_cooling_gain_c_per_pct,
-    to_fan_bands, ThermalHealthSample, ThermalSample,
+    backtest_curve, compute_curve_advice, compute_thermal_health_hints, to_fan_bands,
+    ThermalHealthSample, ThermalSample,
 };
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControlStrategy,
-    ControllerConfig, DebugLogMode, FanBand, HaConfig, HaRole, MqttConfig, PidConfig, SecretString,
-    ServerConfig, WebhookConfig, WebhookFormat,
+    ControllerConfig, CurveInterpolation, DebugLogMode, ExternalSensorConfig, ExternalSensorFormat,
+    ExternalSensorSource, ExtraSdrSensorConfig, FanBand, FanZoneConfig, HaConfig, HaRole,
+    IpmiInterface, MqttConfig, PidConfig, SecretString, ServerConfig, WebhookConfig, WebhookFormat,
 };
 use dell_multi_fan_controller::controller::{
-    apply_inlet_boost, apply_shutdown_safety, apply_shutdown_safety_parallel,
-    apply_shutdown_safety_with_states, build_hunting_suggestion, compute_pid_fan_pct,
-    control_server, control_server_with_snapshot, effective_damping, effective_predictive_temp,
-    initial_state, mark_state_for_reinit, maybe_change_band, rotated_log_path, update_temp_slope,
-    ControlMode, DebugLogger, ServerState,
+    apply_inlet_boost, apply_inlet_boost_with_hysteresis, apply_shutdown_safety,
+    apply_shutdown_safety_parallel, apply_shutdown_safety_with_states, build_hunting_suggestion,
+    compute_pid_fan_pct, control_server, control_server_full, control_server_with_snapshot,
+    effective_damping, effective_predictive_temp, initial_state, interpolate_curve_fan_pct,
+    mark_state_for_reinit, maybe_change_band, rotated_log_path, update_temp_slope, ControlMode,
+    DebugLogger, ServerState,
+};
+use dell_multi_fan_controller::external::{
+    evaluate_external_sensors, parse_external_temp, ExternalTempStore,
 };
 use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, is_raw_fan_control_rejected, parse_fan_rpms, parse_temperature_sensors,
-    parse_temperatures, IpmiRunner,
+    build_ipmitool_args, is_raw_fan_control_rejected, parse_fan_rpms, parse_fan_sensors,
+    parse_power_watts, parse_temperature_sensors, parse_temperatures, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
-    build_connect_packet, build_fan_discovery_message, build_server_discovery_messages,
-    encode_remaining_length, parse_connack, server_state_topic, slugify, spawn_mqtt_publisher,
+    build_connect_packet, build_fan_discovery_message, build_publish_packet,
+    build_server_discovery_messages, build_server_discovery_messages_for_server,
+    build_subscribe_packet, drain_incoming_mqtt_publishes, encode_remaining_length, parse_connack,
+    server_state_topic, slugify, spawn_mqtt_publisher,
 };
 use dell_multi_fan_controller::probe::{
     assess_manual_fan_support, parse_pcie_response_status, run_probe, sanitize_command_error,
     scrub_text,
 };
+use dell_multi_fan_controller::schedule::{
+    active_schedule_at, parse_hhmm, OverrideMode, OverrideStore, ScheduleRule,
+};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
-    build_demo_fixture, route_request, spawn_web_server, WebContext,
+    build_demo_fixture, route_request, route_request_with_body, spawn_web_server, WebContext,
 };
-use dell_multi_fan_controller::webhooks::{post_webhook, spawn_webhook_dispatcher, AlertEvent};
+use dell_multi_fan_controller::webhooks::{
+    build_curl_stdin_config, build_webhook_payload, post_webhook, spawn_webhook_dispatcher,
+    AlertEvent,
+};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -134,19 +147,10 @@ fn make_server() -> ServerConfig {
         emergency_threshold_c: 72,
         emergency_release_delta_c: 4,
         reassert_static_every_loops: 3,
-        pre_static_raw_commands: Vec::new(),
-        pre_static_raw_required: false,
         force_static_mode: true,
         shutdown_fan_pct: Some(25),
         max_fan_rpm_guard: Some(9000),
-        command_timeout_seconds: None,
-        max_step_down_bands: None,
         auto_damp_hunting: true,
-        predictive_lead_seconds: 0,
-        inlet_temp_boost_threshold_c: None,
-        inlet_fan_offset_pct: 5,
-        control_strategy: ControlStrategy::Curve,
-        pid: None,
         fan_curve: vec![
             FanBand {
                 temp_gte_c: 0,
@@ -161,6 +165,7 @@ fn make_server() -> ServerConfig {
                 fan_pct: 25,
             },
         ],
+        ..ServerConfig::default()
     }
 }
 
@@ -399,14 +404,13 @@ fn test_example_config_is_valid() {
     .unwrap();
 
     assert_eq!(ctrl.loop_interval_seconds, 30);
-    assert_eq!(servers.len(), 4);
+    assert_eq!(servers.len(), 3);
     assert!(servers[0].enabled);
     assert!(!servers[0].monitor_only);
     assert!(!servers[1].enabled);
     assert!(!servers[2].enabled);
-    assert!(!servers[3].enabled);
-    assert!(servers[3].monitor_only);
-    assert!(servers[3].fan_curve.is_empty());
+    assert!(servers[2].monitor_only);
+    assert!(servers[2].fan_curve.is_empty());
 }
 
 #[test]
@@ -1061,7 +1065,7 @@ fn test_config_debug_log_options_and_metadata_only_loader() {
     assert_eq!(ctrl.debug_log_max_mb, 10);
     assert_eq!(ctrl.debug_log_max_files, 3);
     assert_eq!(ctrl.debug_log_mode, DebugLogMode::All);
-    assert_eq!(servers.len(), 4);
+    assert_eq!(servers.len(), 3);
 
     // Invalid debug_log_mode fails clearly
     let tmp = TempDir::new().unwrap();
@@ -1087,19 +1091,9 @@ fn test_config_debug_log_options_and_metadata_only_loader() {
 
 fn make_controller_config() -> ControllerConfig {
     ControllerConfig {
-        loop_interval_seconds: 30,
-        command_timeout_seconds: 20,
-        max_runtime_minutes: 0,
-        debug_log_path: None,
-        debug_log_max_mb: 10,
-        debug_log_max_files: 3,
-        debug_log_mode: DebugLogMode::All,
-        web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:0".to_string(),
         config_watch_seconds: 0,
-        mqtt: None,
-        ha: HaConfig::default(),
-        webhooks: Vec::new(),
+        ..ControllerConfig::default()
     }
 }
 
@@ -1127,12 +1121,12 @@ fn test_web_ui_routes_are_read_only_and_never_expose_secrets() {
     .unwrap();
     telemetry.record_tick(&srv.name, snap, 1000.0);
 
-    let ctx = WebContext {
-        telemetry: Arc::new(RwLock::new(telemetry)),
-        servers: Arc::new(vec![srv]),
-        default_timeout_seconds: 20,
-        demo_mode: false,
-    };
+    let ctx = WebContext::read_only(
+        Arc::new(RwLock::new(telemetry)),
+        Arc::new(vec![srv]),
+        20,
+        false,
+    );
     let noop_runner = MockIpmi::from_outputs(&[]);
 
     // Root HTML serves dark-mode-by-default UI with light mode toggle & GitHub modal
@@ -1143,7 +1137,8 @@ fn test_web_ui_routes_are_read_only_and_never_expose_secrets() {
     assert!(html.contains("id=\"btn-animations\""));
     assert!(html.contains("dmfc-animations"));
     assert!(html.contains("Light Mode"));
-    assert!(html.contains("Contribute Report"));
+    assert!(html.contains("id=\"btn-contribute\""));
+    assert!(html.contains("Diagnostics"));
 
     // Strictly read-only: POST must be rejected with 405
     let post = route_request("POST", "/api/status", &ctx, &noop_runner);
@@ -1207,12 +1202,12 @@ fn test_web_ui_probe_and_summary_endpoints_return_scrubbed_markdown() {
     .unwrap();
     telemetry.record_tick(&srv.name, snap, 1000.0);
 
-    let ctx = WebContext {
-        telemetry: Arc::new(RwLock::new(telemetry)),
-        servers: Arc::new(vec![srv]),
-        default_timeout_seconds: 20,
-        demo_mode: false,
-    };
+    let ctx = WebContext::read_only(
+        Arc::new(RwLock::new(telemetry)),
+        Arc::new(vec![srv]),
+        20,
+        false,
+    );
 
     let probe_mock = MockIpmi::from_outputs(&[
         SAMPLE_MC_INFO,
@@ -1248,12 +1243,12 @@ fn test_web_ui_probe_and_summary_endpoints_return_scrubbed_markdown() {
 #[test]
 fn test_web_ui_live_tcp_server_serves_and_stops_cleanly() {
     let (_ctrl, servers, state) = build_demo_fixture();
-    let ctx = Arc::new(WebContext {
-        telemetry: Arc::new(RwLock::new(state)),
-        servers: Arc::new(servers),
-        default_timeout_seconds: 20,
-        demo_mode: true,
-    });
+    let ctx = Arc::new(WebContext::read_only(
+        Arc::new(RwLock::new(state)),
+        Arc::new(servers),
+        20,
+        true,
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let (addr, handle) = spawn_web_server("127.0.0.1:0", ctx, Arc::clone(&stop)).unwrap();
 
@@ -1762,12 +1757,7 @@ fn test_prometheus_metrics_endpoint_is_valid_and_credential_free() {
             .unwrap();
     state.record_tick(&srv.name, snap, 1010.0);
 
-    let ctx = WebContext {
-        telemetry: Arc::new(RwLock::new(state)),
-        servers: Arc::new(vec![srv]),
-        default_timeout_seconds: 20,
-        demo_mode: false,
-    };
+    let ctx = WebContext::read_only(Arc::new(RwLock::new(state)), Arc::new(vec![srv]), 20, false);
 
     let noop = MockIpmi::from_outputs(&[]);
     let resp = route_request("GET", "/metrics", &ctx, &noop);
@@ -1815,12 +1805,12 @@ fn test_healthz_reports_200_active_and_503_stale() {
 
     // Verify HTTP route returns 503 when TelemetryState is stale
     let stale_state = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1.0, false);
-    let ctx = WebContext {
-        telemetry: Arc::new(RwLock::new(stale_state)),
-        servers: Arc::new(vec![srv]),
-        default_timeout_seconds: 20,
-        demo_mode: false,
-    };
+    let ctx = WebContext::read_only(
+        Arc::new(RwLock::new(stale_state)),
+        Arc::new(vec![srv]),
+        20,
+        false,
+    );
     let noop = MockIpmi::from_outputs(&[]);
     let resp = route_request("GET", "/healthz", &ctx, &noop);
     assert_eq!(resp.status_code, 503);
@@ -2079,10 +2069,11 @@ fn test_mqtt_discovery_payloads_are_valid_ha_schema_and_credential_free() {
         topic_prefix: "dell_fan_controller".to_string(),
         client_id: "dmfc-test".to_string(),
         publish_individual_fans: true,
+        allow_control: false,
     };
 
     let msgs = build_server_discovery_messages(&mqtt_cfg, "compute-1u-01");
-    assert_eq!(msgs.len(), 10);
+    assert_eq!(msgs.len(), 13);
 
     for (topic, body) in &msgs {
         assert!(topic.starts_with("homeassistant/"));
@@ -2201,6 +2192,7 @@ fn test_mqtt_live_mock_broker_connect_discovery_state_and_clean_disconnect() {
         topic_prefix: "dell_fan_controller".to_string(),
         client_id: "dmfc-integration-test".to_string(),
         publish_individual_fans: true,
+        allow_control: false,
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -2445,12 +2437,12 @@ fn test_ha_standby_healthz_metrics_and_status_never_leak_primary_url() {
     telemetry.update_ha_status(false, Some(true), 0, 5000.0);
 
     // Even long after startup with 0 IPMI ticks, hot-standby /healthz MUST return 200 ("standby")
-    let ctx = WebContext {
-        telemetry: Arc::new(RwLock::new(telemetry)),
-        servers: Arc::new(vec![srv]),
-        default_timeout_seconds: 20,
-        demo_mode: false,
-    };
+    let ctx = WebContext::read_only(
+        Arc::new(RwLock::new(telemetry)),
+        Arc::new(vec![srv]),
+        20,
+        false,
+    );
     let noop = MockIpmi::from_outputs(&[]);
 
     let health = route_request("GET", "/healthz", &ctx, &noop);
@@ -2694,14 +2686,13 @@ fn test_curve_advisor_learns_cooling_gain_and_emits_safe_5_band_curve() {
         });
     }
 
-    let gain = estimate_cooling_gain_c_per_pct(&samples).expect("expected cooling gain estimate");
-    assert!(gain > 0.2 && gain < 1.5, "unexpected gain: {gain}");
-
     let advice = compute_curve_advice(&srv, &samples).expect("expected curve advice");
     assert_eq!(advice.suggested_curve.len(), 5);
     assert_eq!(advice.suggested_curve[0].temp_gte_c, 0);
     // Must never lower the user's configured floor (10%)
     assert_eq!(advice.suggested_curve[0].fan_pct, 10);
+    assert!(advice.summary.contains("Replay:"));
+    assert!(advice.suggested_backtest.avg_fan_pct >= 10.0);
     // Must be strictly ascending temperatures and duties
     let bands = to_fan_bands(&advice);
     for pair in bands.windows(2) {
@@ -2774,6 +2765,8 @@ fn test_webhook_live_http_post_formats_cooldown_and_token_header() {
         timeout_seconds: 3,
         auth_header: None,
         token: Some(SecretString::new("gotify-secret-tok")),
+        user_key: None,
+        chat_id: None,
     };
 
     // Direct synchronous POST check
@@ -2947,19 +2940,9 @@ Temp             | 0Fh | ok  |  3.2 | 59 degrees C
 
     // Verify TelemetryState (/api/status & /metrics)
     let ctrl = ControllerConfig {
-        loop_interval_seconds: 30,
-        command_timeout_seconds: 20,
-        max_runtime_minutes: 0,
-        debug_log_path: None,
-        debug_log_max_mb: 10,
-        debug_log_max_files: 3,
-        debug_log_mode: DebugLogMode::All,
-        web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         config_watch_seconds: 0,
-        mqtt: None,
-        ha: HaConfig::default(),
-        webhooks: Vec::new(),
+        ..ControllerConfig::default()
     };
     let mut telemetry =
         TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1_699_999_900.0, false);
@@ -3049,19 +3032,9 @@ fn test_thermal_health_hint_sustained_socket_skew_thresholds() {
 
     let srv = make_server();
     let ctrl = ControllerConfig {
-        loop_interval_seconds: 30,
-        command_timeout_seconds: 20,
-        max_runtime_minutes: 0,
-        debug_log_path: None,
-        debug_log_max_mb: 10,
-        debug_log_max_files: 3,
-        debug_log_mode: DebugLogMode::All,
-        web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         config_watch_seconds: 0,
-        mqtt: None,
-        ha: HaConfig::default(),
-        webhooks: Vec::new(),
+        ..ControllerConfig::default()
     };
     let mut telemetry =
         TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1_700_000_000.0, false);
@@ -3293,19 +3266,9 @@ fn test_monitor_only_telemetry_prometheus_and_summary() {
     mon.emergency_threshold_c = 75;
 
     let ctrl = ControllerConfig {
-        loop_interval_seconds: 30,
-        command_timeout_seconds: 20,
-        max_runtime_minutes: 0,
-        debug_log_path: None,
-        debug_log_max_mb: 10,
-        debug_log_max_files: 3,
-        debug_log_mode: DebugLogMode::All,
-        web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         config_watch_seconds: 0,
-        mqtt: None,
-        ha: HaConfig::default(),
-        webhooks: Vec::new(),
+        ..ControllerConfig::default()
     };
 
     let mut telemetry = TelemetryState::new(&ctrl, std::slice::from_ref(&mon), 900.0, false);
@@ -3440,4 +3403,1246 @@ Product Name              : Unknown (0x100)
     assert!(md.contains("likely blocked (iDRAC9 firmware 7.00"));
     assert!(md.contains("\"monitor_only\": true"));
     assert!(md.contains("COMPATIBILITY.md"));
+}
+
+// ---------------------------------------------------------------------------
+// Regression & Homelab Enhancement Tests (bug-class guards + all new features)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_inlet_boost_hysteresis_prevents_1c_boundary_oscillation() {
+    // Regression guard: previously inlet boost toggled on/off on every 1C jitter at threshold.
+    let mut srv = make_server();
+    srv.inlet_temp_boost_threshold_c = Some(30);
+    srv.inlet_boost_release_delta_c = 2;
+    srv.inlet_fan_offset_pct = 5;
+
+    // Below threshold while inactive -> stays inactive
+    let (pct, active) = apply_inlet_boost_with_hysteresis(&srv, 15, Some(29), false);
+    assert_eq!(pct, 15);
+    assert!(!active);
+
+    // Hits 30C -> activates boost (+5%)
+    let (pct, active) = apply_inlet_boost_with_hysteresis(&srv, 15, Some(30), false);
+    assert_eq!(pct, 20);
+    assert!(active);
+
+    // Drops 1C to 29C -> MUST remain latched active until <= 28C (30 - 2)
+    let (pct, active) = apply_inlet_boost_with_hysteresis(&srv, 15, Some(29), true);
+    assert_eq!(pct, 20);
+    assert!(active);
+
+    // Drops to 28C -> releases cleanly
+    let (pct, active) = apply_inlet_boost_with_hysteresis(&srv, 15, Some(28), true);
+    assert_eq!(pct, 15);
+    assert!(!active);
+
+    // Verify end-to-end latching inside control_server across 30C -> 29C -> 28C ticks
+    let sdr_30 = "\
+Inlet Temp       | 04h | ok  |  7.1 | 30 degrees C
+Temp             | 0Eh | ok  |  3.1 | 58 degrees C
+";
+    let sdr_29 = "\
+Inlet Temp       | 04h | ok  |  7.1 | 29 degrees C
+Temp             | 0Eh | ok  |  3.1 | 58 degrees C
+";
+    let sdr_28 = "\
+Inlet Temp       | 04h | ok  |  7.1 | 28 degrees C
+Temp             | 0Eh | ok  |  3.1 | 58 degrees C
+";
+    let mock = MockIpmi::from_outputs(&[
+        sdr_30,
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+        sdr_29,
+        SAMPLE_FAN_SDR,
+        sdr_28,
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let mut logger = DebugLogger::new(None);
+    let st0 = initial_state(&srv);
+    let st1 = control_server(&mock, &srv, &st0, 20, &mut logger, 1000.0).unwrap();
+    assert!(st1.inlet_boost_active);
+    assert_eq!(st1.fan_pct, 20);
+
+    // 29C tick: stays latched at 20%, zero extra IPMI write needed!
+    let st2 = control_server(&mock, &srv, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert!(st2.inlet_boost_active);
+    assert_eq!(st2.fan_pct, 20);
+
+    // 28C tick: releases boost cleanly back to 15%
+    let st3 = control_server(&mock, &srv, &st2, 20, &mut logger, 1060.0).unwrap();
+    assert!(!st3.inlet_boost_active);
+    assert_eq!(st3.fan_pct, 15);
+}
+
+#[test]
+fn test_reason_matching_captures_predictive_pid_linear_and_inlet_boost_across_logs_metrics_and_summary(
+) {
+    // Regression guard: previously DebugLogMode::Changes, TelemetryState, and summary.rs
+    // only matched exact "step-up" / "step-down", silently dropping "predictive-step-up",
+    // "pid-up", "pid-down", "linear-up", "linear-down", and "step-up+inlet-boost".
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("changes.jsonl");
+    let mut logger = DebugLogger::with_options(
+        Some(log_path.to_string_lossy().to_string()),
+        10 * 1024 * 1024,
+        3,
+        DebugLogMode::Changes,
+    );
+
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1700000000.0, false);
+
+    let reasons = [
+        ("predictive band up", 25u8, 2usize, 62),
+        ("band up+inlet-boost", 30u8, 2usize, 63),
+        ("pid-up", 35u8, 2usize, 66),
+        ("linear-up", 38u8, 2usize, 67),
+        ("band down+inlet-boost", 20u8, 1usize, 58),
+        ("pid-down", 18u8, 1usize, 56),
+        ("linear-down", 15u8, 1usize, 54),
+        ("hold band", 15u8, 1usize, 54), // should NOT be logged in Changes mode
+    ];
+
+    for (i, (reason, fan_pct, band_index, temp)) in reasons.iter().enumerate() {
+        let rec = json!({
+            "ts": format!("2026-04-01T12:00:{:02}Z", i * 5),
+            "server": srv.name,
+            "mode": "static",
+            "reason": reason,
+            "fan_pct": fan_pct,
+            "band_index": band_index,
+            "temp_c": temp,
+            "cpu_temps_c": {"CPU 1": temp},
+            "inlet_temp_c": 24,
+            "exhaust_temp_c": 34,
+            "rpm_min": 3600,
+            "rpm_max": 3720,
+        });
+        logger.write_event(rec.as_object().unwrap().clone());
+
+        let snap = dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: (*reason).to_string(),
+            cpu_temp_c: Some(*temp),
+            inlet_temp_c: Some(24),
+            exhaust_temp_c: Some(34),
+            fan_pct: *fan_pct,
+            band_index: *band_index,
+            ..Default::default()
+        };
+        tel.record_tick(&srv.name, snap, 1700000000.0 + (i as f64) * 30.0);
+    }
+
+    // 1) DebugLogMode::Changes must have logged all 7 non-hold transitions and skipped "hold band"
+    let log_content = fs::read_to_string(&log_path).unwrap();
+    let lines: Vec<&str> = log_content.lines().collect();
+    assert_eq!(
+        lines.len(),
+        7,
+        "expected 7 transition rows in Changes mode, got:\n{log_content}"
+    );
+    assert!(!log_content.contains("\"hold band\""));
+    assert!(log_content.contains("\"predictive band up\""));
+    assert!(log_content.contains("\"pid-up\""));
+    assert!(log_content.contains("\"linear-down\""));
+
+    // 2) Prometheus metrics must count all 4 ups and 3 downs
+    let prom = tel.prometheus_metrics(1700000300.0);
+    assert!(
+        prom.contains(
+            "dmfc_server_band_transitions_total{server=\"test-server\",direction=\"up\"} 4"
+        ),
+        "expected 4 ups in Prometheus:\n{prom}"
+    );
+    assert!(
+        prom.contains(
+            "dmfc_server_band_transitions_total{server=\"test-server\",direction=\"down\"} 3"
+        ),
+        "expected 3 downs in Prometheus:\n{prom}"
+    );
+
+    // 3) Summary report must count all 4 ups and 3 downs as real transitions
+    let summary_md = summarize_log_path(&log_path)
+        .unwrap()
+        .to_markdown(Some(&[srv]));
+    assert!(
+        summary_md.contains("`4 up`, `3 down`"),
+        "expected '`4 up`, `3 down`' in summary:\n{summary_md}"
+    );
+}
+
+#[test]
+fn test_config_rejects_duplicate_server_names_inverted_curves_and_unsafe_pid_target() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1) Duplicate server names
+    let dup_path = tmp.path().join("dup.json");
+    fs::write(
+        &dup_path,
+        json!({
+            "servers": [
+                {
+                    "name": "node-01",
+                    "idrac_host": "192.0.2.10",
+                    "idrac_username": "root",
+                    "idrac_password": "pw",
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+                },
+                {
+                    "name": "node-01",
+                    "idrac_host": "192.0.2.11",
+                    "idrac_username": "root",
+                    "idrac_password": "pw",
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&dup_path, |_| None).unwrap_err();
+    assert!(
+        err.to_ascii_lowercase().contains("duplicate"),
+        "unexpected error: {err}"
+    );
+
+    // 2) Duplicate temp_gte_c threshold
+    let dup_band = tmp.path().join("dup_band.json");
+    fs::write(
+        &dup_band,
+        json!({
+            "servers": [{
+                "name": "node-01",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [
+                    {"temp_gte_c": 0, "fan_pct": 10},
+                    {"temp_gte_c": 60, "fan_pct": 20},
+                    {"temp_gte_c": 60, "fan_pct": 30}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&dup_band, |_| None).unwrap_err();
+    assert!(
+        err.contains("duplicate temp_gte_c"),
+        "unexpected error: {err}"
+    );
+
+    // 3) Decreasing fan_pct on a hotter band
+    let inverted = tmp.path().join("inverted.json");
+    fs::write(
+        &inverted,
+        json!({
+            "servers": [{
+                "name": "node-01",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [
+                    {"temp_gte_c": 0, "fan_pct": 25},
+                    {"temp_gte_c": 65, "fan_pct": 15}
+                ]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&inverted, |_| None).unwrap_err();
+    assert!(err.contains("non-decreasing"), "unexpected error: {err}");
+
+    // 4) PID target_temp_c >= emergency_threshold_c
+    let bad_pid = tmp.path().join("bad_pid.json");
+    fs::write(
+        &bad_pid,
+        json!({
+            "servers": [{
+                "name": "node-01",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "control_strategy": "pid",
+                "emergency_threshold_c": 75,
+                "pid": { "target_temp_c": 75, "min_fan_pct": 10, "max_fan_pct": 60 }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_pid, |_| None).unwrap_err();
+    assert!(err.contains("target_temp_c"), "unexpected error: {err}");
+
+    // 5) Webhook URL validation must report webhooks[...].url, NEVER "ha.primary_url"!
+    let bad_hook = tmp.path().join("bad_hook.json");
+    fs::write(
+        &bad_hook,
+        json!({
+            "webhooks": [{
+                "name": "alerts",
+                "enabled": true,
+                "url": "ftp://192.0.2.50/notify"
+            }],
+            "servers": [{
+                "name": "node-01",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let err = load_config_with_env(&bad_hook, |_| None).unwrap_err();
+    assert!(
+        err.contains("webhooks[alerts].url"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !err.contains("ha.primary_url"),
+        "leaked ha.primary_url: {err}"
+    );
+}
+
+#[test]
+fn test_hot_reload_updates_web_context_summary_and_pid_metadata() {
+    // Regression guard: previously WebContext held a startup-only snapshot of servers,
+    // causing /api/summary and /api/probe to serve stale curves after config hot-reload.
+    let mut srv_v1 = make_server();
+    srv_v1.name = "node-01".to_string();
+    let ctrl = ControllerConfig::default();
+
+    let mut live_map = HashMap::new();
+    live_map.insert(srv_v1.name.clone(), srv_v1.clone());
+    let live_configs = Arc::new(RwLock::new(live_map));
+
+    let mut tel = TelemetryState::new(&ctrl, &[srv_v1.clone()], 1000.0, false);
+    tel.record_tick(
+        &srv_v1.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "startup-init".to_string(),
+            cpu_temp_c: Some(50),
+            inlet_temp_c: Some(22),
+            exhaust_temp_c: Some(30),
+            fan_pct: 12,
+            band_index: 0,
+            max_fan_rpm: Some(3600),
+            ..Default::default()
+        },
+        1030.0,
+    );
+    let telemetry = Arc::new(RwLock::new(tel));
+
+    let mut ctx = WebContext::read_only(
+        Arc::clone(&telemetry),
+        Arc::new(vec![srv_v1.clone()]),
+        20,
+        false,
+    );
+    ctx.live_configs = Some(Arc::clone(&live_configs));
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // Before hot-reload: stepped curve profile appears in /api/summary
+    let resp1 = route_request("GET", "/api/summary", &ctx, &mock);
+    assert_eq!(resp1.status_code, 200);
+    let body1 = String::from_utf8(resp1.body).unwrap();
+    assert!(body1.contains("0C->10%, 55C->15%"));
+
+    // Simulate config hot-reload switching node-01 to PID control
+    let mut srv_v2 = srv_v1;
+    srv_v2.control_strategy = ControlStrategy::Pid;
+    srv_v2.pid = Some(PidConfig {
+        target_temp_c: 64,
+        deadband_c: 2,
+        kp: 1.0,
+        ki: 0.02,
+        kd: 0.5,
+        min_fan_pct: 12,
+        max_fan_pct: 55,
+        max_step_up_pct: 8,
+        max_step_down_pct: 2,
+    });
+    live_configs
+        .write()
+        .unwrap()
+        .insert(srv_v2.name.clone(), srv_v2.clone());
+    telemetry
+        .write()
+        .unwrap()
+        .apply_hot_reload_configs(&[srv_v2], 1060.0);
+
+    // After hot-reload: /api/summary reflects live PID config and /api/status exposes PID metadata
+    let resp2 = route_request("GET", "/api/summary", &ctx, &mock);
+    assert_eq!(resp2.status_code, 200);
+    let body2 = String::from_utf8(resp2.body).unwrap();
+    assert!(
+        body2.contains("Sanitized PID profile:") && body2.contains("target=64C"),
+        "expected updated PID profile in /api/summary:\n{body2}"
+    );
+    assert!(!body2.contains("Curve Advisor"));
+
+    let status_resp = route_request("GET", "/api/status", &ctx, &mock);
+    let status_json: serde_json::Value = serde_json::from_slice(&status_resp.body).unwrap();
+    assert_eq!(status_json["servers"][0]["control_strategy"], "pid");
+    assert_eq!(status_json["servers"][0]["pid_target_temp_c"], 64);
+    assert_eq!(status_json["servers"][0]["pid_min_fan_pct"], 12);
+    assert_eq!(status_json["servers"][0]["pid_max_fan_pct"], 55);
+}
+
+#[test]
+fn test_prometheus_exposes_standby_mode_and_new_homelab_metrics() {
+    // Regression guard: previously dmfc_server_mode omitted mode="standby", so Grafana/Prom
+    // showed 0 across all mode series for powered-off hosts.
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+
+    // Powered-off standby tick
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "standby".to_string(),
+            reason: "no-cpu-sensors".to_string(),
+            ..Default::default()
+        },
+        1010.0,
+    );
+    let prom_standby = tel.prometheus_metrics(1015.0);
+    assert!(
+        prom_standby.contains("dmfc_server_mode{server=\"test-server\",mode=\"standby\"} 1"),
+        "missing mode=standby=1:\n{prom_standby}"
+    );
+
+    // Active tick with new homelab metrics (power, failed fans, exhaust boost, schedule, override, external sensor)
+    tel.record_tick(
+        &srv.name,
+        dell_multi_fan_controller::telemetry::HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(61),
+            fan_pct: 25,
+            failed_fans: vec!["Fan2".to_string()],
+            power_watts: Some(184),
+            exhaust_boost_active: true,
+            active_schedule: Some("quiet-night".to_string()),
+            active_override: Some("turbo".to_string()),
+            external_sensors: vec![
+                dell_multi_fan_controller::external::ExternalSensorStatus {
+                    name: "gpu0".to_string(),
+                    temp_c: Some(68),
+                    stale: false,
+                    required_fan_pct: 30,
+                    emergency: false,
+                },
+                dell_multi_fan_controller::external::ExternalSensorStatus {
+                    name: "nvme".to_string(),
+                    temp_c: None,
+                    stale: true,
+                    required_fan_pct: 35,
+                    emergency: false,
+                },
+            ],
+            ..Default::default()
+        },
+        1030.0,
+    );
+
+    let prom = tel.prometheus_metrics(1035.0);
+    assert!(prom.contains("dmfc_server_mode{server=\"test-server\",mode=\"standby\"} 0"));
+    assert!(prom.contains("dmfc_server_failed_fans{server=\"test-server\"} 1"));
+    assert!(prom.contains("dmfc_server_power_watts{server=\"test-server\"} 184"));
+    assert!(prom.contains("dmfc_server_exhaust_boost_active{server=\"test-server\"} 1"));
+    assert!(prom.contains("dmfc_server_schedule_active{server=\"test-server\"} 1"));
+    assert!(prom.contains("dmfc_server_override_active{server=\"test-server\"} 1"));
+    assert!(prom
+        .contains("dmfc_server_external_temp_celsius{server=\"test-server\",sensor=\"gpu0\"} 68"));
+    assert!(prom
+        .contains("dmfc_server_external_sensor_stale{server=\"test-server\",sensor=\"nvme\"} 1"));
+}
+
+#[test]
+fn test_mqtt_discovery_omits_control_entities_for_monitor_only_and_adds_skew_power_profile() {
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: None,
+        password: None,
+        client_id: "dmfc-test".to_string(),
+        topic_prefix: "dmfc".to_string(),
+        discovery_prefix: "homeassistant".to_string(),
+        publish_individual_fans: true,
+        allow_control: true,
+    };
+
+    let ro_msgs = build_server_discovery_messages_for_server(
+        &mqtt_cfg, "r740-ro",
+        true, // monitor_only -> even if allow_control is true, no select control!
+        true, // poll_power_watts
+    );
+    let ro_topics: Vec<&str> = ro_msgs.iter().map(|(t, _)| t.as_str()).collect();
+    assert!(!ro_topics.iter().any(|t| t.contains("/fan_pct/")));
+    assert!(!ro_topics.iter().any(|t| t.contains("/band/")));
+    assert!(!ro_topics.iter().any(|t| t.contains("/hunting/")));
+    assert!(!ro_topics.iter().any(|t| t.contains("/select/")));
+    assert!(ro_topics.iter().any(|t| t.contains("/cpu_socket_skew/")));
+    assert!(ro_topics.iter().any(|t| t.contains("/failed_fans/")));
+    assert!(ro_topics.iter().any(|t| t.contains("/power_watts/")));
+
+    let active_msgs =
+        build_server_discovery_messages_for_server(&mqtt_cfg, "r730-active", false, false);
+    let active_topics: Vec<&str> = active_msgs.iter().map(|(t, _)| t.as_str()).collect();
+    assert!(active_topics.iter().any(|t| t.contains("/fan_duty/")));
+    assert!(active_topics.iter().any(|t| t.contains("/inlet_boost/")));
+    assert!(active_topics
+        .iter()
+        .any(|t| t.contains("/select/") && t.contains("/profile/")));
+    assert!(!active_topics.iter().any(|t| t.contains("/power_watts/")));
+}
+
+#[test]
+fn test_web_ui_html_avoids_5s_innerhtml_card_wipe_and_uses_incremental_history() {
+    let html_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("web")
+        .join("index.html");
+    let html = fs::read_to_string(&html_path).unwrap();
+
+    // Non-destructive keyed patching (never wiping .grid innerHTML on every poll)
+    assert!(html.contains("function patchServerCard("));
+    assert!(html.contains("function patchFanTile("));
+    assert!(html.contains("function createServerCardSkeleton("));
+
+    // Incremental history polling + new homelab dashboard features
+    assert!(html.contains("since_epoch="));
+    assert!(html.contains("btn-unit"));
+    assert!(html.contains("applyViewMode"));
+    assert!(html.contains("canary_remaining_seconds"));
+    assert!(html.contains("pid_target_temp_c"));
+    assert!(html.contains("openSandboxModal"));
+    assert!(html.contains("openOverrideModal"));
+    assert!(html.contains("Diagnostics"));
+    assert!(html.contains("exhaust_temp_c"));
+}
+
+#[test]
+fn test_failed_fan_zero_rpm_and_degraded_sdr_triggers_boost_and_dell_fallback() {
+    let degraded_fan_sdr = "\
+Fan1             | 30h | ok  |  7.1 | 3600 RPM
+Fan2             | 31h | cr  |  7.1 | 0 RPM
+Fan3             | 32h | ok  |  7.1 | 3540 RPM
+";
+    let parsed = parse_fan_sensors(degraded_fan_sdr);
+    assert_eq!(parsed.len(), 3);
+    assert!(!parsed[0].degraded);
+    assert!(parsed[1].degraded);
+    assert_eq!(parsed[1].status, "cr");
+    assert_eq!(parsed[1].rpm, 0);
+
+    // Case A: force_static_mode = true -> boosts remaining fans to failed_fan_boost_pct (60%)
+    let mut srv_static = make_server();
+    srv_static.force_static_mode = true;
+    srv_static.detect_failed_fans = true;
+    srv_static.failed_fan_boost_pct = 60;
+    let mock_a = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, degraded_fan_sdr, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (st_a, snap_a) = control_server_with_snapshot(
+        &mock_a,
+        &srv_static,
+        &initial_state(&srv_static),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    assert_eq!(st_a.mode, ControlMode::Static);
+    assert_eq!(st_a.fan_pct, 75); // 15% base + 60% additive failed-fan safety boost
+    assert!(snap_a.reason.contains("failed-fan-boost"));
+    assert!(snap_a.failed_fans.len() == 1 && snap_a.failed_fans[0].starts_with("Fan2"));
+
+    // Case B: force_static_mode = false -> hands control back to Dell dynamic safety
+    let mut srv_dyn = srv_static.clone();
+    srv_dyn.force_static_mode = false;
+    let mock_b = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, degraded_fan_sdr, ""]);
+    let (st_b, snap_b) = control_server_with_snapshot(
+        &mock_b,
+        &srv_dyn,
+        &initial_state(&srv_dyn),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    assert_eq!(st_b.mode, ControlMode::DellDynamic);
+    assert_eq!(snap_b.reason, "failed-fan-emergency");
+
+    // Case C: min_fan_rpm_guard flags a slow/stalling fan even when SDR status is "ok"
+    let slow_fan_sdr = "Fan1 | 30h | ok | 7.1 | 900 RPM\nFan2 | 31h | ok | 7.1 | 3600 RPM\n";
+    let mut srv_min = srv_static;
+    srv_min.min_fan_rpm_guard = Some(1200);
+    let mock_c = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, slow_fan_sdr, "", ""]);
+    let (st_c, snap_c) = control_server_with_snapshot(
+        &mock_c,
+        &srv_min,
+        &initial_state(&srv_min),
+        20,
+        &mut logger,
+        1000.0,
+    )
+    .unwrap();
+    assert_eq!(st_c.fan_pct, 75);
+    assert!(snap_c.failed_fans.len() == 1 && snap_c.failed_fans[0].starts_with("Fan1"));
+}
+
+#[test]
+fn test_exhaust_boost_delta_and_emergency_plus_extra_sdr_and_idrac6_control_sensors() {
+    // 1) Custom control_sensors unlocks iDRAC6 ("Ambient Temp", "CPU1 Temp")
+    let idrac6_sdr = "\
+Ambient Temp     | 04h | ok  |  7.1 | 24 degrees C
+CPU1 Temp        | 0Eh | ok  |  3.1 | 63 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 49 degrees C
+PCIe Riser Temp  | 22h | ok  |  7.1 | 66 degrees C
+";
+    let mut srv = make_server();
+    srv.control_sensors = vec!["CPU1 Temp".to_string()];
+    srv.exhaust_temp_boost_threshold_c = Some(48);
+    srv.exhaust_fan_offset_pct = 10;
+    srv.extra_sdr_sensors = vec![ExtraSdrSensorConfig {
+        name: "PCIe Riser".to_string(),
+        match_pattern: "pcie riser".to_string(),
+        fan_curve: vec![
+            FanBand {
+                temp_gte_c: 0,
+                fan_pct: 10,
+            },
+            FanBand {
+                temp_gte_c: 65,
+                fan_pct: 40,
+            },
+        ],
+        emergency_threshold_c: Some(80),
+    }];
+
+    let mock = MockIpmi::from_outputs(&[idrac6_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (st, snap) =
+        control_server_with_snapshot(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1000.0)
+            .unwrap();
+    assert_eq!(snap.cpu_temp_c, Some(63));
+    assert!(st.exhaust_boost_active);
+    // CPU 63C = 15% + exhaust boost 10% = 25%; extra SDR PCIe Riser 66C demands 40% -> max wins (40%)
+    assert_eq!(st.fan_pct, 40);
+    assert_eq!(snap.extra_sdr_temps_c.get("PCIe Riser"), Some(&66));
+
+    // 2) Exhaust emergency threshold triggers emergency fallback even when CPU is cool
+    let hot_exhaust_sdr = "\
+Inlet Temp       | 04h | ok  |  7.1 | 24 degrees C
+Exhaust Temp     | 01h | ok  |  7.1 | 62 degrees C
+CPU1 Temp        | 0Eh | ok  |  3.1 | 50 degrees C
+";
+    srv.exhaust_emergency_threshold_c = Some(60);
+    srv.force_static_mode = false;
+    let mock_emerg = MockIpmi::from_outputs(&[hot_exhaust_sdr, SAMPLE_FAN_SDR, ""]);
+    let (st_e, snap_e) = control_server_with_snapshot(
+        &mock_emerg,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1030.0,
+    )
+    .unwrap();
+    assert_eq!(st_e.mode, ControlMode::DellDynamic);
+    assert_eq!(snap_e.reason, "emergency-enter");
+}
+
+#[test]
+fn test_linear_curve_interpolation_and_min_delta_throttling() {
+    let curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 10,
+        },
+        FanBand {
+            temp_gte_c: 50,
+            fan_pct: 10,
+        },
+        FanBand {
+            temp_gte_c: 70,
+            fan_pct: 50,
+        },
+    ];
+    // Midpoint between 50C (10%) and 70C (50%) -> 60C should interpolate to 30%
+    assert_eq!(interpolate_curve_fan_pct(60, &curve), 30);
+    assert_eq!(interpolate_curve_fan_pct(55, &curve), 20);
+    assert_eq!(interpolate_curve_fan_pct(75, &curve), 50);
+
+    // min_fan_delta_pct = 3 suppresses a tiny 2% step (e.g., 61C -> 32% when currently 30%)
+    let mut srv = make_server();
+    srv.fan_curve = curve;
+    srv.curve_interpolation = CurveInterpolation::Linear;
+    srv.min_fan_delta_pct = 3;
+
+    let sdr_60 = "Temp | 0Eh | ok | 3.1 | 60 degrees C\n";
+    let sdr_61 = "Temp | 0Eh | ok | 3.1 | 61 degrees C\n";
+    let sdr_62 = "Temp | 0Eh | ok | 3.1 | 62 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[
+        sdr_60,
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+        sdr_61,
+        SAMPLE_FAN_SDR,
+        sdr_62,
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+    ]);
+    let mut logger = DebugLogger::new(None);
+    let st1 = control_server(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1000.0).unwrap();
+    assert_eq!(st1.fan_pct, 30);
+
+    // 61C -> target 32% (delta 2 < min_fan_delta_pct 3) -> holds 30% with zero IPMI writes
+    let (st2, snap2) =
+        control_server_with_snapshot(&mock, &srv, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert_eq!(st2.fan_pct, 30);
+    assert_eq!(snap2.reason, "linear-hold");
+
+    // 62C -> target 34% (delta 4 >= 3) -> updates to 34% with linear-up
+    let (st3, snap3) =
+        control_server_with_snapshot(&mock, &srv, &st2, 20, &mut logger, 1060.0).unwrap();
+    assert_eq!(st3.fan_pct, 34);
+    assert_eq!(snap3.reason, "linear-up");
+}
+
+#[test]
+fn test_external_sensors_mqtt_http_prometheus_json_and_stale_failsafe() {
+    // 1) Parsers: Plain, JSON dot-path, Prometheus multi-label max
+    assert_eq!(
+        parse_external_temp(" 67.6 \n", ExternalSensorFormat::Plain, None, None).unwrap(),
+        68
+    );
+    assert_eq!(
+        parse_external_temp(
+            r#"{"gpu":{"hotspot_c":74.2}}"#,
+            ExternalSensorFormat::Json,
+            None,
+            Some("gpu.hotspot_c"),
+        )
+        .unwrap(),
+        74
+    );
+    let prom_body = "\
+# HELP nvidia_smi_temperature_gpu GPU temp
+nvidia_smi_temperature_gpu{gpu=\"0\"} 61
+nvidia_smi_temperature_gpu{gpu=\"1\"} 72.4
+other_metric 99
+";
+    assert_eq!(
+        parse_external_temp(
+            prom_body,
+            ExternalSensorFormat::Prometheus,
+            Some("nvidia_smi_temperature_gpu"),
+            None,
+        )
+        .unwrap(),
+        72
+    );
+
+    // 2) Stale-sensor failsafe vs live curve arbitration
+    let cfg = ExternalSensorConfig {
+        name: "gpu0".to_string(),
+        source: ExternalSensorSource::Mqtt {
+            topic: "homelab/gpu0/temp".to_string(),
+            json_path: None,
+        },
+        stale_after_seconds: 120,
+        stale_fan_pct: 35,
+        fan_curve: vec![
+            FanBand {
+                temp_gte_c: 0,
+                fan_pct: 10,
+            },
+            FanBand {
+                temp_gte_c: 70,
+                fan_pct: 45,
+            },
+        ],
+        emergency_threshold_c: Some(85),
+    };
+    let store = ExternalTempStore::new();
+    store.record("test-server", "gpu0", 72, 1000.0);
+
+    // Fresh reading (1050s <= 1000 + 120): demands 45%
+    let (statuses, req, emerg, any_stale) =
+        evaluate_external_sensors("test-server", std::slice::from_ref(&cfg), &store, 1050.0);
+    assert_eq!(req, 45);
+    assert!(!emerg);
+    assert!(!any_stale);
+    assert!(!statuses[0].stale);
+
+    // Stale reading (1200s > 1000 + 120): engages stale_fan_pct failsafe (35%)
+    let (statuses_stale, req_stale, _, any_stale2) =
+        evaluate_external_sensors("test-server", std::slice::from_ref(&cfg), &store, 1200.0);
+    assert!(any_stale2);
+    assert!(statuses_stale[0].stale);
+    assert_eq!(req_stale, 35);
+
+    // End-to-end inside control_server_full: hot GPU raises duty above cool CPU
+    let mut srv = make_server();
+    srv.external_sensors = vec![cfg];
+    let cool_cpu = "Temp | 0Eh | ok | 3.1 | 48 degrees C\n";
+    let mock = MockIpmi::from_outputs(&[cool_cpu, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (st, snap) = control_server_full(
+        &mock,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1050.0,
+        Some(&store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st.fan_pct, 45);
+    assert!(snap.reason.contains("external-sensor"));
+}
+
+#[test]
+fn test_quiet_hours_schedule_overnight_wrap_and_emergency_override() {
+    let quiet = ScheduleRule {
+        name: "quiet-night".to_string(),
+        days: vec![0, 1, 2, 3, 4], // Mon..Fri nights
+        start_minute: parse_hhmm("22:00").unwrap(),
+        end_minute: parse_hhmm("07:00").unwrap(),
+        fan_offset_pct: -5,
+        min_fan_pct: Some(10),
+        max_fan_pct: Some(18),
+    };
+
+    // Monday 23:00 -> active
+    assert!(active_schedule_at(std::slice::from_ref(&quiet), 0, 23 * 60).is_some());
+    // Tuesday 03:00 (overnight wrap from Monday) -> active
+    assert!(active_schedule_at(std::slice::from_ref(&quiet), 1, 3 * 60).is_some());
+    // Saturday 03:00 (overnight wrap from Friday night!) -> active
+    assert!(active_schedule_at(std::slice::from_ref(&quiet), 5, 3 * 60).is_some());
+    // Sunday 03:00 (Saturday was not in days) -> inactive
+    assert!(active_schedule_at(std::slice::from_ref(&quiet), 6, 3 * 60).is_none());
+
+    // End-to-end: during quiet hours, 67C band (25%) is capped to 18%
+    let mut srv = make_server();
+    srv.schedules = vec![quiet];
+    let warm_sdr = "Temp | 0Eh | ok | 3.1 | 67 degrees C\n";
+    let mock_quiet = MockIpmi::from_outputs(&[warm_sdr, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (st_q, snap_q) = control_server_full(
+        &mock_quiet,
+        &srv,
+        &initial_state(&srv),
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        None,
+        Some((0, 23 * 60)),
+    )
+    .unwrap();
+    assert_eq!(st_q.fan_pct, 18);
+    assert_eq!(snap_q.active_schedule.as_deref(), Some("quiet-night"));
+
+    // Safety invariant: emergency temp (80C >= 75C) ALWAYS bypasses quiet-hours cap!
+    srv.force_static_mode = false;
+    let hot_sdr = "Temp | 0Eh | ok | 3.1 | 80 degrees C\n";
+    let mock_emerg = MockIpmi::from_outputs(&[hot_sdr, SAMPLE_FAN_SDR, ""]);
+    let (st_e, snap_e) = control_server_full(
+        &mock_emerg,
+        &srv,
+        &st_q,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        None,
+        Some((0, 23 * 60)),
+    )
+    .unwrap();
+    assert_eq!(st_e.mode, ControlMode::DellDynamic);
+    assert_eq!(snap_e.reason, "emergency-enter");
+}
+
+#[test]
+fn test_per_fan_zone_offsets_and_local_open_ipmi_cipher_port_and_batch_mode() {
+    // 1) Local -I open IPMI args omit -H/-U/-E; lanplus supports -C cipher and -p port
+    let mut local_srv = make_server();
+    local_srv.ipmi_interface = IpmiInterface::Open;
+    local_srv.idrac_host = "local".to_string();
+    let local_args = build_ipmitool_args(&local_srv, &["sdr", "type", "temperature"]);
+    assert_eq!(local_args, vec!["-I", "open", "sdr", "type", "temperature"]);
+
+    let mut lan_srv = make_server();
+    lan_srv.ipmi_cipher_suite = Some(3);
+    lan_srv.ipmi_port = Some(6230);
+    let lan_args = build_ipmitool_args(&lan_srv, &["sdr", "type", "temperature"]);
+    assert!(lan_args.windows(2).any(|w| w == ["-C", "3"]));
+    assert!(lan_args.windows(2).any(|w| w == ["-p", "6230"]));
+
+    // 2) Power parser handles both DCMI power reading and SDR Pwr Consumption
+    let dcmi_out = "    Instantaneous power reading:                   196 Watts\n";
+    assert_eq!(parse_power_watts(dcmi_out), Some(196));
+    let sdr_pwr = "Pwr Consumption  | 77h | ok  |  7.1 | 154 Watts\n";
+    assert_eq!(parse_power_watts(sdr_pwr), Some(154));
+
+    // 3) Per-fan zones + batch mode + poll_power_watts inside control_server_full
+    let mut zone_srv = make_server();
+    zone_srv.ipmi_batch_mode = true;
+    zone_srv.poll_power_watts = true;
+    zone_srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0x04,
+            offset_pct: 10,
+            min_pct: Some(20),
+            max_pct: None,
+        },
+        FanZoneConfig {
+            fan_id: 0x05,
+            offset_pct: 10,
+            min_pct: Some(20),
+            max_pct: None,
+        },
+    ];
+    let mock = MockIpmi::from_outputs(&[
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        dcmi_out,
+        "", // manual mode enable
+        "", // 0xff base duty
+        "", // zone fan 0x04
+        "", // zone fan 0x05
+    ]);
+    let mut logger = DebugLogger::new(None);
+    let (st, snap) = control_server_full(
+        &mock,
+        &zone_srv,
+        &initial_state(&zone_srv),
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st.fan_pct, 15);
+    assert_eq!(snap.power_watts, Some(196));
+    let calls = mock.recorded_args();
+    // Base fan write (0xff -> 15% = 0x0f), then zone writes (0x04 & 0x05 -> 25% = 0x19)
+    assert!(calls
+        .iter()
+        .any(|c| c == &["raw", "0x30", "0x30", "0x02", "0xff", "0x0f"]));
+    assert!(calls
+        .iter()
+        .any(|c| c == &["raw", "0x30", "0x30", "0x02", "0x04", "0x19"]));
+    assert!(calls
+        .iter()
+        .any(|c| c == &["raw", "0x30", "0x30", "0x02", "0x05", "0x19"]));
+}
+
+#[test]
+fn test_https_webhooks_formats_and_zero_argv_token_hygiene() {
+    let event = AlertEvent {
+        event_key: "emergency".to_string(),
+        level: "crit".to_string(),
+        server: "r730-lab".to_string(),
+        title: "Thermal Emergency".to_string(),
+        message: "CPU reached 79C".to_string(),
+        bypass_cooldown: false,
+    };
+
+    // Discord, Pushover, Slack, Telegram, Apprise payload formatting
+    for (fmt, expected_key) in [
+        (WebhookFormat::Discord, "\"embeds\""),
+        (WebhookFormat::Pushover, "\"token\""),
+        (WebhookFormat::Slack, "\"text\""),
+        (WebhookFormat::Telegram, "\"chat_id\""),
+        (WebhookFormat::Apprise, "\"body\""),
+    ] {
+        let cfg = WebhookConfig {
+            name: "test-hook".to_string(),
+            enabled: true,
+            url: "https://hooks.example.test/secret-path".to_string(),
+            format: fmt,
+            token: Some(SecretString::new("top-secret-token")),
+            auth_header: None,
+            user_key: Some(SecretString::new("pushover-user-key")),
+            chat_id: Some("123456789".to_string()),
+            cooldown_seconds: 300,
+            timeout_seconds: 5,
+        };
+        let (ct, headers, body) = build_webhook_payload(&cfg, &event);
+        assert_eq!(ct, "application/json");
+        assert!(
+            body.contains(expected_key),
+            "format {:?} missing {expected_key}: {body}",
+            cfg.format
+        );
+
+        // curl stdin config carries URL, headers, and body strictly on stdin (never argv)
+        let stdin_cfg = build_curl_stdin_config(&cfg, ct, &headers, &body);
+        assert!(stdin_cfg.contains("url = \"https://hooks.example.test/secret-path\""));
+        assert!(stdin_cfg.contains("data-raw = "));
+        assert!(stdin_cfg.contains("write-out"));
+    }
+}
+
+#[test]
+fn test_opt_in_token_gated_web_override_and_mqtt_subscribe_roundtrip() {
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let telemetry = Arc::new(RwLock::new(TelemetryState::new(
+        &ctrl,
+        std::slice::from_ref(&srv),
+        1000.0,
+        false,
+    )));
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // 1) Default strictly read-only WebContext rejects POST /api/override with 405
+    let ro_ctx = WebContext::read_only(
+        Arc::clone(&telemetry),
+        Arc::new(vec![srv.clone()]),
+        20,
+        false,
+    );
+    let r_ro = route_request_with_body(
+        "POST",
+        "/api/override",
+        None,
+        Some(r#"{"server":"test-server","profile":"turbo"}"#),
+        &ro_ctx,
+        &mock,
+    );
+    assert_eq!(r_ro.status_code, 405);
+
+    // 2) Token-gated WebContext rejects wrong token (401) and accepts Bearer token (200)
+    let overrides = OverrideStore::new();
+    let mut rw_ctx = WebContext::read_only(
+        Arc::clone(&telemetry),
+        Arc::new(vec![srv.clone()]),
+        20,
+        false,
+    );
+    rw_ctx.control_token = Some(SecretString::new("my-control-token"));
+    rw_ctx.override_store = Some(overrides.clone());
+    rw_ctx.override_ttl_minutes = 30;
+
+    let r_unauth = route_request_with_body(
+        "POST",
+        "/api/override",
+        Some("Bearer wrong-token"),
+        Some(r#"{"server":"test-server","profile":"turbo"}"#),
+        &rw_ctx,
+        &mock,
+    );
+    assert_eq!(r_unauth.status_code, 401);
+
+    let r_ok = route_request_with_body(
+        "POST",
+        "/api/override",
+        Some("Bearer my-control-token"),
+        Some(r#"{"server":"test-server","profile":"fixed:42","ttl_minutes":15}"#),
+        &rw_ctx,
+        &mock,
+    );
+    assert_eq!(r_ok.status_code, 200);
+    let active = overrides.get_active("test-server", 1.0).unwrap();
+    assert_eq!(active.mode, OverrideMode::FixedPct(42));
+    // Expires automatically after TTL
+    assert!(overrides
+        .get_active("test-server", active.expires_at_epoch + 1.0)
+        .is_none());
+
+    // 3) MQTT SUBSCRIBE packet builder + incoming PUBLISH parser round-trip
+    let sub_pkt = build_subscribe_packet(42, &["homelab/gpu0/temp"]).unwrap();
+    assert_eq!(sub_pkt[0], 0x82); // SUBSCRIBE QoS 1
+    let mut pub_pkt = build_publish_packet("homelab/gpu0/temp", b"68.5", false).unwrap();
+    let parsed = drain_incoming_mqtt_publishes(&mut pub_pkt);
+    assert_eq!(
+        parsed,
+        vec![("homelab/gpu0/temp".to_string(), "68.5".to_string())]
+    );
+}
+
+#[test]
+fn test_incremental_history_since_epoch_and_probe_serialization() {
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let telemetry = Arc::new(RwLock::new(TelemetryState::new(
+        &ctrl,
+        std::slice::from_ref(&srv),
+        1000.0,
+        false,
+    )));
+
+    for epoch in [1000.0, 1030.0, 1060.0] {
+        telemetry.write().unwrap().record_tick(
+            &srv.name,
+            dell_multi_fan_controller::telemetry::HostTickSnapshot {
+                mode: "static".to_string(),
+                reason: "hold band".to_string(),
+                cpu_temp_c: Some(55),
+                fan_pct: 15,
+                ..Default::default()
+            },
+            epoch,
+        );
+    }
+
+    let ctx = WebContext::read_only(
+        Arc::clone(&telemetry),
+        Arc::new(vec![srv.clone()]),
+        20,
+        false,
+    );
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // Full history (minutes=0) has 3 points; ?since_epoch=1030 returns strictly newer 1 point (1060)
+    let full_resp = route_request("GET", "/api/history?server=0&minutes=0", &ctx, &mock);
+    assert_eq!(full_resp.status_code, 200);
+    let full_json: serde_json::Value = serde_json::from_slice(&full_resp.body).unwrap();
+    assert_eq!(full_json["points"].as_array().unwrap().len(), 3);
+
+    let delta_resp = route_request(
+        "GET",
+        "/api/history?server=0&minutes=0&since_epoch=1030",
+        &ctx,
+        &mock,
+    );
+    assert_eq!(delta_resp.status_code, 200);
+    let delta_json: serde_json::Value = serde_json::from_slice(&delta_resp.body).unwrap();
+    let delta_pts = delta_json["points"].as_array().unwrap();
+    assert_eq!(delta_pts.len(), 1);
+    assert_eq!(delta_pts[0]["epoch"], 1060.0);
+    assert_eq!(delta_json["incremental"], true);
+
+    // Concurrent probe lock returns 429 Too Many Requests for duplicate in-flight probe
+    ctx.active_probes.lock().unwrap().insert(0, ());
+    let dup_probe = route_request("GET", "/api/probe/0", &ctx, &mock);
+    assert_eq!(dup_probe.status_code, 429);
+    ctx.active_probes.lock().unwrap().remove(&0);
+}
+
+#[test]
+fn test_advisor_24h_backtest_replaces_ols_and_skips_pid_hosts() {
+    // 1) Deterministic 24h backtest counts transitions/reversals and avg duty
+    let curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 10,
+        },
+        FanBand {
+            temp_gte_c: 60,
+            fan_pct: 20,
+        },
+    ];
+    let mut samples = Vec::new();
+    for i in 0..80 {
+        let t = if i % 4 < 2 { 61 } else { 57 }; // crosses 60C / 58C boundary repeatedly
+        samples.push(ThermalSample {
+            cpu_temp_c: t,
+            inlet_temp_c: Some(23),
+            fan_pct: if t >= 60 { 20 } else { 10 },
+        });
+    }
+    let stats_tight = backtest_curve(&curve, &samples, 2, 60, Some(1), 60);
+    let stats_damped = backtest_curve(&curve, &samples, 4, 300, Some(1), 60);
+    assert!(stats_tight.transitions > stats_damped.transitions);
+
+    // 2) Curve Advisor must return None for PID and monitor_only servers
+    let mut pid_srv = make_server();
+    pid_srv.control_strategy = ControlStrategy::Pid;
+    assert!(compute_curve_advice(&pid_srv, &samples).is_none());
+
+    let mut ro_srv = make_server();
+    ro_srv.monitor_only = true;
+    assert!(compute_curve_advice(&ro_srv, &samples).is_none());
+}
+
+#[test]
+fn test_presets_defaults_inheritance_probe_generate_config_and_full_example_config() {
+    // 1) Full example config must parse and validate cleanly
+    let full_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("config")
+        .join("servers.full.example.json");
+    let (_ctrl, full_servers) = load_config_metadata_only(&full_path).unwrap();
+    assert_eq!(full_servers.len(), 4);
+    assert_eq!(
+        full_servers[0].curve_interpolation,
+        CurveInterpolation::Linear
+    );
+    assert!(!full_servers[0].schedules.is_empty());
+    assert!(!full_servers[1].fan_zones.is_empty());
+    assert!(!full_servers[1].external_sensors.is_empty());
+    assert_eq!(full_servers[2].control_strategy, ControlStrategy::Pid);
+    assert_eq!(full_servers[2].ipmi_interface, IpmiInterface::Open);
+    assert!(full_servers[3].monitor_only);
+
+    // 2) Preset + top-level defaults inheritance (server override wins over defaults, defaults win over preset)
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("presets.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "defaults": {
+                "hysteresis_down_c": 3,
+                "poll_power_watts": true
+            },
+            "servers": [{
+                "name": "nvme-box",
+                "preset": "nvme-storage",
+                "idrac_host": "192.0.2.25",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_c, srvs) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(srvs[0].hysteresis_down_c, 3);
+    assert!(srvs[0].poll_power_watts);
+    assert_eq!(srvs[0].fan_curve.first().unwrap().fan_pct, 25); // from nvme-storage preset
+
+    // 3) ProbeReport::to_starter_config_json produces valid server block parseable inside servers.json
+    let srv = make_server();
+    let mc_out =
+        "Device ID : 32\nFirmware Revision : 2.86\nIPMI Version : 2.0\nManufacturer Name : DELL Inc\n";
+    let fru_out = " Product Manufacturer : DELL\n Product Name : PowerEdge R730xd\n";
+    let mock = MockIpmi::from_results(vec![
+        Ok(mc_out),
+        Ok(fru_out),
+        Ok(SAMPLE_TEMP_SDR),
+        Ok(SAMPLE_FAN_SDR),
+        Ok(" 16 05 00 00 00 05 00 01 00 00\n"),
+    ]);
+    let report = run_probe(&mock, &srv, 20);
+    let generated_server_block = report.to_starter_config_json("192.0.2.30", "root");
+    let wrapped = format!(r#"{{"servers": [{generated_server_block}]}}"#);
+    let gen_path = tmp.path().join("generated.json");
+    fs::write(&gen_path, &wrapped).unwrap();
+    let (_gc, gsrvs) = load_config_metadata_only(&gen_path).unwrap();
+    assert_eq!(gsrvs.len(), 1);
+    assert_eq!(gsrvs[0].name, "poweredge-r730xd");
+    assert_eq!(gsrvs[0].idrac_host, "192.0.2.30");
+    assert!(!gsrvs[0].monitor_only);
 }

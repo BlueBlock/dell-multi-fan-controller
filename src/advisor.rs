@@ -1,12 +1,14 @@
-//! Self-learning Optimal Curve Advisor (pure math, zero external dependencies).
+//! Self-learning Optimal Curve Advisor with deterministic 24h replay backtesting (pure Rust, zero dependencies).
 //!
 //! Analyzes observed `(cpu_temp_c, inlet_temp_c, fan_pct)` telemetry samples for a server:
 //! - Estimates thermal operating envelope (`p10`, `p50`, `p90`, `max`)
-//! - Estimates cooling efficiency (`cooling_c_per_pct`) via simple OLS on fan-change response pairs
 //! - Generates a conservative, copy-pasteable 5-band `fan_curve` JSON tailored to the host's
-//!   real workload while NEVER suggesting an idle floor lower than the host's current `fan_curve[0]`.
+//!   real workload while NEVER suggesting an idle floor lower than the host's current `fan_curve[0]`
+//! - Deterministically replays the observed temperature trace through both the active curve and
+//!   the suggested curve (with the host's hysteresis & dwell settings) to report verifiable
+//!   transition counts, direction reversals, and average fan duty %.
 
-use crate::config::{FanBand, ServerConfig};
+use crate::config::{ControlStrategy, FanBand, ServerConfig};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,6 +26,13 @@ pub struct ThermalSample {
     pub fan_pct: u8,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+pub struct CurveBacktestStats {
+    pub transitions: usize,
+    pub reversals: usize,
+    pub avg_fan_pct: f64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CurveAdvice {
     pub samples: usize,
@@ -31,7 +40,8 @@ pub struct CurveAdvice {
     pub median_p50_c: i32,
     pub load_p90_c: i32,
     pub peak_max_c: i32,
-    pub cooling_c_per_pct: Option<f64>,
+    pub current_backtest: CurveBacktestStats,
+    pub suggested_backtest: CurveBacktestStats,
     pub summary: String,
     pub suggested_curve: Vec<SuggestedBand>,
     pub suggested_json: String,
@@ -51,44 +61,99 @@ fn percentile_sorted(sorted: &[i32], pct: f64) -> i32 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// Estimate cooling gain (`°C` reduction per `+1%` fan duty) from consecutive step changes
-/// where fan duty moved by at least `2%`. Returns `Some(gain)` when >= 4 informative pairs exist.
-pub fn estimate_cooling_gain_c_per_pct(samples: &[ThermalSample]) -> Option<f64> {
-    // Compare sample i to sample i+2 (allowing ~60s thermal lag after a fan shift).
-    if samples.len() < 6 {
-        return None;
-    }
-    let mut pairs: Vec<(f64, f64)> = Vec::new();
-    for i in 0..(samples.len() - 2) {
-        let df = f64::from(samples[i + 1].fan_pct) - f64::from(samples[i].fan_pct);
-        if df.abs() >= 2.0 {
-            let dt = f64::from(samples[i + 2].cpu_temp_c) - f64::from(samples[i].cpu_temp_c);
-            // Positive gain means +fan -> -temp, so cooling = -dt / df.
-            pairs.push((df, -dt));
+fn band_idx_for_temp(temp_c: i32, bands: &[FanBand]) -> usize {
+    let mut index = 0;
+    for (i, band) in bands.iter().enumerate() {
+        if temp_c >= band.temp_gte_c {
+            index = i;
+        } else {
+            break;
         }
     }
-    if pairs.len() < 4 {
-        return None;
+    index
+}
+
+/// Deterministically replay a sequence of temperature samples through a fan curve using the
+/// controller's exact immediate step-up + hysteresis/dwell step-down rules.
+/// Assumes `sample_interval_secs` between adjacent samples (default `30s`).
+pub fn backtest_curve(
+    bands: &[FanBand],
+    samples: &[ThermalSample],
+    hysteresis_down_c: i32,
+    min_step_hold_seconds: u64,
+    max_step_down_bands: Option<usize>,
+    sample_interval_secs: u64,
+) -> CurveBacktestStats {
+    if bands.is_empty() || samples.is_empty() {
+        return CurveBacktestStats {
+            transitions: 0,
+            reversals: 0,
+            avg_fan_pct: 0.0,
+        };
     }
-    let sum_x2: f64 = pairs.iter().map(|(x, _)| x * x).sum();
-    if sum_x2 < 1e-6 {
-        return None;
+
+    let step_secs = sample_interval_secs.max(1);
+    let mut cur_band = band_idx_for_temp(samples[0].cpu_temp_c, bands);
+    let mut last_change_sec: u64 = 0;
+    let mut last_dir: i8 = 0;
+    let mut transitions = 0usize;
+    let mut reversals = 0usize;
+    let mut duty_sum: u64 = u64::from(bands[cur_band].fan_pct);
+
+    for (idx, sample) in samples.iter().enumerate().skip(1) {
+        let now_sec = (idx as u64).saturating_mul(step_secs);
+        let desired = band_idx_for_temp(sample.cpu_temp_c, bands);
+        let mut next_band = cur_band;
+
+        if desired > cur_band {
+            next_band = desired;
+        } else if desired < cur_band {
+            let floor = bands[cur_band].temp_gte_c;
+            if sample.cpu_temp_c <= floor - hysteresis_down_c
+                && now_sec.saturating_sub(last_change_sec) >= min_step_hold_seconds
+            {
+                next_band = match max_step_down_bands {
+                    Some(max_step) if max_step >= 1 => {
+                        desired.max(cur_band.saturating_sub(max_step))
+                    }
+                    _ => desired,
+                };
+            }
+        }
+
+        if next_band != cur_band {
+            let new_dir: i8 = if next_band > cur_band { 1 } else { -1 };
+            transitions += 1;
+            if last_dir != 0 && new_dir != last_dir {
+                reversals += 1;
+            }
+            last_dir = new_dir;
+            cur_band = next_band;
+            last_change_sec = now_sec;
+        }
+
+        duty_sum += u64::from(bands[cur_band].fan_pct);
     }
-    let sum_xy: f64 = pairs.iter().map(|(x, y)| x * y).sum();
-    let slope = sum_xy / sum_x2;
-    if slope.is_finite() && slope > 0.05 && slope < 5.0 {
-        Some((slope * 100.0).round() / 100.0)
-    } else {
-        None
+
+    let avg = ((duty_sum as f64 / samples.len() as f64) * 10.0).round() / 10.0;
+    CurveBacktestStats {
+        transitions,
+        reversals,
+        avg_fan_pct: avg,
     }
 }
 
-/// Compute a concrete, safe 5-band curve recommendation from observed server telemetry.
+/// Compute a concrete, safe 5-band curve recommendation from observed server telemetry,
+/// backed by deterministic replay comparison against the host's active curve.
+/// Returns `None` for `monitor_only` or `pid` hosts (which do not use stepped fan curves).
 pub fn compute_curve_advice(
     server: &ServerConfig,
     samples: &[ThermalSample],
 ) -> Option<CurveAdvice> {
-    if samples.len() < MIN_ADVISOR_SAMPLES {
+    if server.monitor_only || server.control_strategy == ControlStrategy::Pid {
+        return None;
+    }
+    if samples.len() < MIN_ADVISOR_SAMPLES || server.fan_curve.is_empty() {
         return None;
     }
 
@@ -100,10 +165,8 @@ pub fn compute_curve_advice(
     let load_p90 = percentile_sorted(&cpu_sorted, 0.90);
     let peak_max = *cpu_sorted.last()?;
 
-    let cooling_c_per_pct = estimate_cooling_gain_c_per_pct(samples);
-
     // Keep the user's configured idle floor intact (protects NVMe/HBA/PCIe thermal floors)
-    // and keep top duty >= current top curve band (or sensible 45% ceiling).
+    // and keep top duty >= current top curve band (or sensible ceiling).
     let floor_pct = server.fan_curve.first().map_or(10, |b| b.fan_pct);
     let current_top_pct = server
         .fan_curve
@@ -114,7 +177,7 @@ pub fn compute_curve_advice(
 
     let emerg = server.emergency_threshold_c;
     // Place Band 1 comfortably above median idle (+3C) so normal idle never hunts across Band 0<->1.
-    let t1 = (median_p50 + 3).clamp(idle_p10 + 4, emerg - 10);
+    let t1 = (median_p50 + 3).clamp(idle_p10 + 4, (emerg - 10).max(idle_p10 + 4));
     let t4 = (emerg - 2).max(t1 + 9);
     let span = (t4 - t1).max(6);
     let t2 = (t1 + span / 3).max(t1 + 2);
@@ -149,6 +212,31 @@ pub fn compute_curve_advice(
         },
     ];
 
+    let suggested_fan_bands: Vec<FanBand> = bands
+        .iter()
+        .map(|b| FanBand {
+            temp_gte_c: b.temp_gte_c,
+            fan_pct: b.fan_pct,
+        })
+        .collect();
+
+    let current_backtest = backtest_curve(
+        &server.fan_curve,
+        samples,
+        server.hysteresis_down_c,
+        server.min_step_hold_seconds,
+        server.max_step_down_bands,
+        30,
+    );
+    let suggested_backtest = backtest_curve(
+        &suggested_fan_bands,
+        samples,
+        server.hysteresis_down_c,
+        server.min_step_hold_seconds,
+        server.max_step_down_bands,
+        30,
+    );
+
     let json_items: Vec<String> = bands
         .iter()
         .map(|b| {
@@ -160,13 +248,15 @@ pub fn compute_curve_advice(
         .collect();
     let suggested_json = format!("[{}]", json_items.join(", "));
 
-    let gain_note = match cooling_c_per_pct {
-        Some(g) => format!(", est. cooling gain ~{g:.2}C per +1% fan"),
-        None => String::new(),
-    };
     let summary = format!(
-        "Learned from {} samples (p10={idle_p10}C, p50={median_p50}C, p90={load_p90}C, max={peak_max}C{gain_note}): places Band 1 at {t1}C above median idle to prevent hunting while preserving {floor_pct}% floor.",
-        samples.len()
+        "Learned from {} samples (p10={idle_p10}C, p50={median_p50}C, p90={load_p90}C, max={peak_max}C): places Band 1 at {t1}C above median idle while preserving {floor_pct}% floor. Replay: current {} shifts ({} rev, avg {:.1}%) -> suggested {} shifts ({} rev, avg {:.1}%).",
+        samples.len(),
+        current_backtest.transitions,
+        current_backtest.reversals,
+        current_backtest.avg_fan_pct,
+        suggested_backtest.transitions,
+        suggested_backtest.reversals,
+        suggested_backtest.avg_fan_pct,
     );
 
     Some(CurveAdvice {
@@ -175,7 +265,8 @@ pub fn compute_curve_advice(
         median_p50_c: median_p50,
         load_p90_c: load_p90,
         peak_max_c: peak_max,
-        cooling_c_per_pct,
+        current_backtest,
+        suggested_backtest,
         summary,
         suggested_curve: bands,
         suggested_json,

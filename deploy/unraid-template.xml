@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>dell-multi-fan-controller</Name>
+  <Repository>ghcr.io/blueblock/dell-multi-fan-controller:latest</Repository>
+  <Registry>https://ghcr.io/blueblock/dell-multi-fan-controller</Registry>
+  <Network>bridge</Network>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/BlueBlock/dell-multi-fan-controller/issues</Support>
+  <Project>https://github.com/BlueBlock/dell-multi-fan-controller</Project>
+  <Overview>Lightweight single-container Rust + ipmitool fan controller for Dell PowerEdge iDRAC fleets (supports remote IPMI lanplus and local /dev/ipmi0 open interface, embedded Web UI, Prometheus, Home Assistant MQTT Auto-Discovery, schedules, and external GPU/NVMe/HDD sensors).</Overview>
+  <Category>Tools:System Status:Stable</Category>
+  <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <Config Name="Web UI Port" Target="8080" Default="8080" Mode="tcp" Description="Built-in Web UI, Prometheus /metrics, and /healthz port" Type="Port" Display="always" Required="false" Mask="false">8080</Config>
+  <Config Name="Config Directory" Target="/app/config" Default="/mnt/user/appdata/dell-multi-fan-controller/config" Mode="ro" Description="Directory containing servers.json" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/config</Config>
+  <Config Name="Logs Directory" Target="/logs" Default="/mnt/user/appdata/dell-multi-fan-controller/logs" Mode="rw" Description="Rotating JSONL telemetry log directory (chown 1000:1000)" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/logs</Config>
+  <Config Name="CONFIG_PATH" Target="CONFIG_PATH" Default="/app/config/servers.json" Mode="" Description="Path to servers.json inside container" Type="Variable" Display="advanced" Required="true" Mask="false">/app/config/servers.json</Config>
+  <Config Name="IDRAC_PW_COMPUTE_01" Target="IDRAC_PW_COMPUTE_01" Default="" Mode="" Description="Example iDRAC password env var referenced by servers.json" Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Local IPMI Device (optional)" Target="/dev/ipmi0" Default="/dev/ipmi0" Mode="" Description="Pass through /dev/ipmi0 when using ipmi_interface: open (local PowerEdge Unraid host)" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
+</Container>

@@ -1,29 +1,40 @@
-//! Zero-dependency MQTT v3.1.1 publisher & Home Assistant Auto-Discovery integration.
+//! Zero-dependency MQTT v3.1.1 client & Home Assistant Auto-Discovery integration.
 //!
-//! Design invariants:
-//! - 100% safe Rust using `std::net::TcpStream` (no extra crate bloat).
+//! Features:
+//! - Pure-Rust, 100% safe MQTT v3.1.1 over `std::net::TcpStream` (no extra crate bloat).
 //! - Non-blocking `try_send` from IPMI worker threads so broker outages never stall fan control.
 //! - Strictly credential-free payloads: never publishes iDRAC IPs, usernames, or passwords.
-//! - Uses MQTT Last Will & Testament (`offline` retained) + clean shutdown `offline` + `DISCONNECT`.
+//! - MQTT Last Will & Testament (`offline` retained) + clean shutdown `offline` + `DISCONNECT`.
+//! - MQTT `SUBSCRIBE` support for:
+//!   1. External thermal sensors (GPU/NVMe/HDD/HBA temps published to broker topics).
+//!   2. Opt-in Home Assistant bi-directional profile `select` (`mqtt.allow_control: true`).
 
-use crate::config::{MqttConfig, ServerConfig};
+use crate::config::{ExternalSensorFormat, ExternalSensorSource, MqttConfig, ServerConfig};
 use crate::controller::log_line;
+use crate::external::{parse_external_temp, ExternalTempStore};
+use crate::schedule::{OverrideMode, OverrideStore};
 use crate::telemetry::{compute_socket_skew_c, HostTickSnapshot};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MQTT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MQTT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MQTT_KEEPALIVE_SECS: u16 = 60;
 const MQTT_PING_INTERVAL: Duration = Duration::from_secs(25);
 const MQTT_CHANNEL_CAPACITY: usize = 128;
+
+fn now_epoch_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
 
 /// Convert a server or fan sensor name into a Home Assistant-safe lowercase slug (`[a-z0-9_]`).
 pub fn slugify(input: &str) -> String {
@@ -152,6 +163,77 @@ pub fn build_publish_packet(topic: &str, payload: &[u8], retain: bool) -> Result
     Ok(packet)
 }
 
+/// Build an MQTT v3.1.1 `SUBSCRIBE` (QoS 0) packet for one or more topic filters.
+pub fn build_subscribe_packet(packet_id: u16, topics: &[&str]) -> Result<Vec<u8>, String> {
+    let mut body = Vec::with_capacity(64);
+    body.extend_from_slice(&packet_id.to_be_bytes());
+    for topic in topics {
+        encode_utf8_field(topic, &mut body)?;
+        body.push(0x00); // QoS 0
+    }
+    let mut packet = Vec::with_capacity(body.len() + 5);
+    packet.push(0x82); // SUBSCRIBE with required fixed flags 0b0010
+    encode_remaining_length(body.len(), &mut packet)?;
+    packet.extend_from_slice(&body);
+    Ok(packet)
+}
+
+/// Decode complete MQTT packets from `buf`, returning any `(topic, payload)` PUBLISH messages
+/// and draining consumed bytes from `buf`.
+pub fn drain_incoming_mqtt_publishes(buf: &mut Vec<u8>) -> Vec<(String, String)> {
+    let mut publishes = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor + 2 <= buf.len() {
+        let header = buf[cursor];
+        let mut mult = 1usize;
+        let mut rem_len = 0usize;
+        let mut idx = cursor + 1;
+        let mut complete_len = false;
+        while idx < buf.len() && idx <= cursor + 4 {
+            let byte = buf[idx];
+            rem_len += usize::from(byte & 0x7F) * mult;
+            idx += 1;
+            if (byte & 0x80) == 0 {
+                complete_len = true;
+                break;
+            }
+            mult *= 128;
+        }
+        if !complete_len {
+            break;
+        }
+        let packet_end = idx + rem_len;
+        if packet_end > buf.len() {
+            break;
+        }
+
+        let pkt_type = header & 0xF0;
+        if pkt_type == 0x30 && rem_len >= 2 {
+            let topic_len = usize::from(u16::from_be_bytes([buf[idx], buf[idx + 1]]));
+            let topic_start = idx + 2;
+            let topic_end = topic_start + topic_len;
+            if topic_end <= packet_end {
+                let qos = (header & 0x06) >> 1;
+                let payload_start = if qos > 0 { topic_end + 2 } else { topic_end };
+                if payload_start <= packet_end {
+                    let topic = String::from_utf8_lossy(&buf[topic_start..topic_end]).into_owned();
+                    let payload =
+                        String::from_utf8_lossy(&buf[payload_start..packet_end]).into_owned();
+                    publishes.push((topic, payload));
+                }
+            }
+        }
+
+        cursor = packet_end;
+    }
+
+    if cursor > 0 {
+        buf.drain(..cursor);
+    }
+    publishes
+}
+
 fn availability_topic(cfg: &MqttConfig) -> String {
     format!("{}/status", cfg.topic_prefix)
 }
@@ -159,6 +241,14 @@ fn availability_topic(cfg: &MqttConfig) -> String {
 pub fn server_state_topic(cfg: &MqttConfig, server_name: &str) -> String {
     format!(
         "{}/servers/{}/state",
+        cfg.topic_prefix,
+        slugify(server_name)
+    )
+}
+
+pub fn server_profile_command_topic(cfg: &MqttConfig, server_name: &str) -> String {
+    format!(
+        "{}/servers/{}/profile/set",
         cfg.topic_prefix,
         slugify(server_name)
     )
@@ -180,6 +270,16 @@ pub fn build_server_discovery_messages(
     cfg: &MqttConfig,
     server_name: &str,
 ) -> Vec<(String, String)> {
+    build_server_discovery_messages_for_server(cfg, server_name, false, false)
+}
+
+/// Build HA discovery messages tailored to `monitor_only`, `poll_power_watts`, and `cfg.allow_control`.
+pub fn build_server_discovery_messages_for_server(
+    cfg: &MqttConfig,
+    server_name: &str,
+    monitor_only: bool,
+    poll_power_watts: bool,
+) -> Vec<(String, String)> {
     let slug = slugify(server_name);
     let node_id = format!("dmfc_{slug}");
     let state_topic = server_state_topic(cfg, server_name);
@@ -196,6 +296,7 @@ pub fn build_server_discovery_messages(
         state_class: Option<&'static str>,
         icon: Option<&'static str>,
         entity_category: Option<&'static str>,
+        active_control_only: bool,
     }
 
     let specs = [
@@ -209,6 +310,19 @@ pub fn build_server_discovery_messages(
             state_class: Some("measurement"),
             icon: None,
             entity_category: None,
+            active_control_only: false,
+        },
+        EntitySpec {
+            component: "sensor",
+            object_id: "cpu_socket_skew",
+            name: "CPU Socket Skew",
+            value_template: "{{ value_json.cpu_socket_skew_c }}",
+            unit: Some("°C"),
+            device_class: Some("temperature"),
+            state_class: Some("measurement"),
+            icon: Some("mdi:thermometer-lines"),
+            entity_category: Some("diagnostic"),
+            active_control_only: false,
         },
         EntitySpec {
             component: "sensor",
@@ -220,6 +334,7 @@ pub fn build_server_discovery_messages(
             state_class: Some("measurement"),
             icon: None,
             entity_category: None,
+            active_control_only: false,
         },
         EntitySpec {
             component: "sensor",
@@ -231,6 +346,7 @@ pub fn build_server_discovery_messages(
             state_class: Some("measurement"),
             icon: None,
             entity_category: None,
+            active_control_only: false,
         },
         EntitySpec {
             component: "sensor",
@@ -242,6 +358,7 @@ pub fn build_server_discovery_messages(
             state_class: Some("measurement"),
             icon: Some("mdi:fan"),
             entity_category: None,
+            active_control_only: true,
         },
         EntitySpec {
             component: "sensor",
@@ -253,6 +370,19 @@ pub fn build_server_discovery_messages(
             state_class: Some("measurement"),
             icon: Some("mdi:fan"),
             entity_category: None,
+            active_control_only: false,
+        },
+        EntitySpec {
+            component: "sensor",
+            object_id: "failed_fans",
+            name: "Failed Fans",
+            value_template: "{{ value_json.failed_fans_count }}",
+            unit: None,
+            device_class: None,
+            state_class: Some("measurement"),
+            icon: Some("mdi:fan-alert"),
+            entity_category: Some("diagnostic"),
+            active_control_only: false,
         },
         EntitySpec {
             component: "sensor",
@@ -264,6 +394,7 @@ pub fn build_server_discovery_messages(
             state_class: None,
             icon: Some("mdi:stairs"),
             entity_category: Some("diagnostic"),
+            active_control_only: true,
         },
         EntitySpec {
             component: "sensor",
@@ -275,6 +406,7 @@ pub fn build_server_discovery_messages(
             state_class: None,
             icon: Some("mdi:tune"),
             entity_category: Some("diagnostic"),
+            active_control_only: false,
         },
         EntitySpec {
             component: "sensor",
@@ -286,6 +418,19 @@ pub fn build_server_discovery_messages(
             state_class: None,
             icon: Some("mdi:sine-wave"),
             entity_category: Some("diagnostic"),
+            active_control_only: true,
+        },
+        EntitySpec {
+            component: "binary_sensor",
+            object_id: "inlet_boost",
+            name: "Inlet Boost Active",
+            value_template: "{{ value_json.inlet_boost }}",
+            unit: None,
+            device_class: None,
+            state_class: None,
+            icon: Some("mdi:weather-sunny-alert"),
+            entity_category: Some("diagnostic"),
+            active_control_only: true,
         },
         EntitySpec {
             component: "binary_sensor",
@@ -297,6 +442,7 @@ pub fn build_server_discovery_messages(
             state_class: None,
             icon: None,
             entity_category: None,
+            active_control_only: false,
         },
         EntitySpec {
             component: "binary_sensor",
@@ -308,11 +454,15 @@ pub fn build_server_discovery_messages(
             state_class: None,
             icon: None,
             entity_category: Some("diagnostic"),
+            active_control_only: false,
         },
     ];
 
-    let mut messages = Vec::with_capacity(specs.len());
+    let mut messages = Vec::with_capacity(specs.len() + 2);
     for spec in specs {
+        if monitor_only && spec.active_control_only {
+            continue;
+        }
         let topic = format!(
             "{}/{}/{}/{}/config",
             cfg.discovery_prefix, spec.component, node_id, spec.object_id
@@ -353,6 +503,47 @@ pub fn build_server_discovery_messages(
         payload.insert("device".into(), device.clone());
         messages.push((topic, Value::Object(payload).to_string()));
     }
+
+    if poll_power_watts {
+        let topic = format!(
+            "{}/sensor/{}/power_watts/config",
+            cfg.discovery_prefix, node_id
+        );
+        let payload = json!({
+            "name": "Power Consumption",
+            "unique_id": format!("{node_id}_power_watts"),
+            "state_topic": state_topic,
+            "value_template": "{{ value_json.power_watts }}",
+            "unit_of_measurement": "W",
+            "device_class": "power",
+            "state_class": "measurement",
+            "availability_topic": avail_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device,
+        });
+        messages.push((topic, payload.to_string()));
+    }
+
+    if cfg.allow_control && !monitor_only {
+        let topic = format!("{}/select/{}/profile/config", cfg.discovery_prefix, node_id);
+        let cmd_topic = server_profile_command_topic(cfg, server_name);
+        let payload = json!({
+            "name": "Fan Profile",
+            "unique_id": format!("{node_id}_profile"),
+            "state_topic": state_topic,
+            "value_template": "{{ value_json.profile }}",
+            "command_topic": cmd_topic,
+            "options": ["Normal", "Quiet", "Turbo", "Dell Auto"],
+            "icon": "mdi:fan-auto",
+            "availability_topic": avail_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device,
+        });
+        messages.push((topic, payload.to_string()));
+    }
+
     messages
 }
 
@@ -425,19 +616,28 @@ impl MqttPublisher {
             fan_names.push(fan.name.clone());
         }
 
+        let profile = snapshot
+            .active_override
+            .clone()
+            .unwrap_or_else(|| "Normal".to_string());
+
         let payload = json!({
             "cpu_temp_c": snapshot.cpu_temp_c,
             "cpu_temps_c": snapshot.cpu_temps_c,
             "cpu_socket_skew_c": compute_socket_skew_c(&snapshot.cpu_temps_c),
             "inlet_temp_c": snapshot.inlet_temp_c,
             "exhaust_temp_c": snapshot.exhaust_temp_c,
+            "power_watts": snapshot.power_watts,
             "fan_pct": if is_active { Some(snapshot.fan_pct) } else { None },
             "max_fan_rpm": snapshot.max_fan_rpm,
+            "failed_fans_count": snapshot.failed_fans.len(),
             "band_index": if is_active { Some(snapshot.band_index) } else { None },
             "mode": snapshot.mode,
             "reason": snapshot.reason,
+            "profile": profile,
             "adaptive_damping_level": snapshot.adaptive_damping_level,
             "reversals_1h": snapshot.reversals_1h,
+            "inlet_boost": if snapshot.inlet_boost_active { "ON" } else { "OFF" },
             "emergency": if emergency { "ON" } else { "OFF" },
             "online": "ON",
             "fans": fans_map,
@@ -461,6 +661,8 @@ impl MqttPublisher {
 struct MqttSession {
     stream: TcpStream,
     last_tx: Instant,
+    rx_buf: Vec<u8>,
+    next_pkt_id: u16,
 }
 
 impl MqttSession {
@@ -514,6 +716,8 @@ impl MqttSession {
         Ok(Self {
             stream,
             last_tx: Instant::now(),
+            rx_buf: Vec::new(),
+            next_pkt_id: 1,
         })
     }
 
@@ -526,17 +730,55 @@ impl MqttSession {
         Ok(())
     }
 
+    fn subscribe(&mut self, topics: &[&str]) -> Result<(), String> {
+        if topics.is_empty() {
+            return Ok(());
+        }
+        let pkt_id = self.next_pkt_id;
+        self.next_pkt_id = self.next_pkt_id.wrapping_add(1).max(1);
+        let pkt = build_subscribe_packet(pkt_id, topics)?;
+        self.stream
+            .write_all(&pkt)
+            .map_err(|e| format!("MQTT SUBSCRIBE failed: {e}"))?;
+        self.last_tx = Instant::now();
+        Ok(())
+    }
+
+    /// Non-blocking read of any pending incoming MQTT broker frames (PUBLISH / PINGRESP / SUBACK).
+    fn poll_incoming(&mut self) -> Result<Vec<(String, String)>, String> {
+        let _ = self.stream.set_nonblocking(true);
+        let mut chunk = [0u8; 1024];
+        let mut closed = false;
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.rx_buf.extend_from_slice(&chunk[..n]);
+                    if self.rx_buf.len() > 65_536 {
+                        self.rx_buf.clear();
+                        break;
+                    }
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        let _ = self.stream.set_nonblocking(false);
+        let _ = self.stream.set_read_timeout(Some(MQTT_IO_TIMEOUT));
+        if closed {
+            return Err("MQTT broker closed connection".to_string());
+        }
+        Ok(drain_incoming_mqtt_publishes(&mut self.rx_buf))
+    }
+
     fn ping(&mut self) -> Result<(), String> {
         self.stream
             .write_all(&[0xC0, 0x00])
             .map_err(|e| format!("MQTT PINGREQ failed: {e}"))?;
         self.last_tx = Instant::now();
-        // Best-effort non-blocking drain of any pending PINGRESP bytes so socket buffer stays clear.
-        let _ = self.stream.set_nonblocking(true);
-        let mut sink = [0u8; 32];
-        let _ = self.stream.read(&mut sink);
-        let _ = self.stream.set_nonblocking(false);
-        let _ = self.stream.set_read_timeout(Some(MQTT_IO_TIMEOUT));
         Ok(())
     }
 
@@ -559,16 +801,86 @@ pub fn spawn_mqtt_publisher(
 }
 
 /// Spawn the background MQTT publisher with explicit control over whether shutdown publishes
-/// a retained `offline` availability status (set to `false` during HA failback so a demoting
-/// standby does not overwrite the recovering primary's `online` availability).
+/// a retained `offline` availability status.
 pub fn spawn_mqtt_publisher_with_offline_flag(
     cfg: MqttConfig,
     servers: Vec<ServerConfig>,
     stop_flag: Arc<AtomicBool>,
     publish_offline_on_stop: Arc<AtomicBool>,
 ) -> (MqttPublisher, JoinHandle<()>) {
+    spawn_mqtt_client_full(
+        cfg,
+        servers,
+        stop_flag,
+        publish_offline_on_stop,
+        None,
+        None,
+        120,
+    )
+}
+
+/// Spawn full MQTT publisher + subscriber (external sensor topics & optional HA profile control).
+pub fn spawn_mqtt_client_full(
+    cfg: MqttConfig,
+    servers: Vec<ServerConfig>,
+    stop_flag: Arc<AtomicBool>,
+    publish_offline_on_stop: Arc<AtomicBool>,
+    external_store: Option<ExternalTempStore>,
+    override_store: Option<OverrideStore>,
+    override_ttl_minutes: u64,
+) -> (MqttPublisher, JoinHandle<()>) {
     let (tx, rx) = mpsc::sync_channel::<MqttUpdate>(MQTT_CHANNEL_CAPACITY);
-    let server_names: Vec<String> = servers.into_iter().map(|s| s.name).collect();
+
+    struct ServerMeta {
+        name: String,
+        monitor_only: bool,
+        poll_power_watts: bool,
+    }
+    let server_metas: Vec<ServerMeta> = servers
+        .iter()
+        .map(|s| ServerMeta {
+            name: s.name.clone(),
+            monitor_only: s.monitor_only,
+            poll_power_watts: s.poll_power_watts,
+        })
+        .collect();
+
+    // Map subscribed MQTT topics -> (server_name, sensor_name, optional json_path).
+    let mut ext_topic_map: HashMap<String, Vec<(String, String, Option<String>)>> = HashMap::new();
+    for srv in &servers {
+        for ext in &srv.external_sensors {
+            if let ExternalSensorSource::Mqtt {
+                ref topic,
+                ref json_path,
+            } = ext.source
+            {
+                ext_topic_map.entry(topic.clone()).or_default().push((
+                    srv.name.clone(),
+                    ext.name.clone(),
+                    json_path.clone(),
+                ));
+            }
+        }
+    }
+
+    // Map HA profile command topics -> server_name (only when opt-in `allow_control: true`).
+    let mut cmd_topic_map: HashMap<String, String> = HashMap::new();
+    if cfg.allow_control {
+        for srv in &servers {
+            if !srv.monitor_only {
+                cmd_topic_map.insert(
+                    server_profile_command_topic(&cfg, &srv.name),
+                    srv.name.clone(),
+                );
+            }
+        }
+    }
+
+    let sub_topics: Vec<String> = ext_topic_map
+        .keys()
+        .chain(cmd_topic_map.keys())
+        .cloned()
+        .collect();
 
     let handle = thread::spawn(move || {
         let mut session: Option<MqttSession> = None;
@@ -594,10 +906,21 @@ pub fn spawn_mqtt_publisher_with_offline_flag(
                             .publish(&availability_topic(&cfg), "online", true)
                             .is_ok();
 
+                        if init_ok && !sub_topics.is_empty() {
+                            let refs: Vec<&str> = sub_topics.iter().map(String::as_str).collect();
+                            if sess.subscribe(&refs).is_err() {
+                                init_ok = false;
+                            }
+                        }
+
                         if init_ok {
-                            for name in &server_names {
-                                for (topic, payload) in build_server_discovery_messages(&cfg, name)
-                                {
+                            for meta in &server_metas {
+                                for (topic, payload) in build_server_discovery_messages_for_server(
+                                    &cfg,
+                                    &meta.name,
+                                    meta.monitor_only,
+                                    meta.poll_power_watts,
+                                ) {
                                     if sess.publish(&topic, &payload, true).is_err() {
                                         init_ok = false;
                                         break;
@@ -607,10 +930,11 @@ pub fn spawn_mqtt_publisher_with_offline_flag(
                                     break;
                                 }
                                 if cfg.publish_individual_fans {
-                                    if let Some(fans) = discovered_fans.get(name) {
+                                    if let Some(fans) = discovered_fans.get(&meta.name) {
                                         for fan_name in fans {
-                                            let (topic, payload) =
-                                                build_fan_discovery_message(&cfg, name, fan_name);
+                                            let (topic, payload) = build_fan_discovery_message(
+                                                &cfg, &meta.name, fan_name,
+                                            );
                                             if sess.publish(&topic, &payload, true).is_err() {
                                                 init_ok = false;
                                                 break;
@@ -619,10 +943,11 @@ pub fn spawn_mqtt_publisher_with_offline_flag(
                                     }
                                 }
                                 if init_ok {
-                                    if let Some(state_json) = latest_state_by_server.get(name) {
+                                    if let Some(state_json) = latest_state_by_server.get(&meta.name)
+                                    {
                                         if sess
                                             .publish(
-                                                &server_state_topic(&cfg, name),
+                                                &server_state_topic(&cfg, &meta.name),
                                                 state_json,
                                                 true,
                                             )
@@ -656,6 +981,74 @@ pub fn spawn_mqtt_publisher_with_offline_flag(
                             ));
                             disconnect_logged = true;
                         }
+                        next_retry = Instant::now() + Duration::from_secs(backoff_secs);
+                        backoff_secs = (backoff_secs * 2).min(30);
+                    }
+                }
+            }
+
+            // Poll incoming subscribed MQTT messages (external sensors + HA profile commands).
+            if let Some(ref mut sess) = session {
+                match sess.poll_incoming() {
+                    Ok(messages) => {
+                        let now = now_epoch_seconds();
+                        for (topic, payload) in messages {
+                            if let Some(bindings) = ext_topic_map.get(&topic) {
+                                if let Some(ref store) = external_store {
+                                    for (srv_name, sensor_name, json_path) in bindings {
+                                        let fmt = if json_path.is_some()
+                                            || payload.trim_start().starts_with('{')
+                                        {
+                                            ExternalSensorFormat::Json
+                                        } else {
+                                            ExternalSensorFormat::Plain
+                                        };
+                                        if let Ok(temp_c) = parse_external_temp(
+                                            &payload,
+                                            fmt,
+                                            None,
+                                            json_path.as_deref(),
+                                        ) {
+                                            store.record(srv_name, sensor_name, temp_c, now);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(srv_name) = cmd_topic_map.get(&topic) {
+                                if let Some(ref ov_store) = override_store {
+                                    match OverrideMode::parse_profile(&payload) {
+                                        Ok(mode) => {
+                                            ov_store.set(
+                                                srv_name,
+                                                mode,
+                                                override_ttl_minutes.saturating_mul(60),
+                                                now,
+                                                "mqtt-ha",
+                                            );
+                                            log_line(&format!(
+                                                "[{srv_name}] MQTT profile override set to '{}' (TTL {}m)",
+                                                mode.as_label(),
+                                                override_ttl_minutes
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            log_line(&format!(
+                                                "Warning: [{srv_name}] ignored invalid MQTT profile command ({err})"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        if !disconnect_logged {
+                            log_line(
+                                "Warning: MQTT broker disconnected; reconnecting in background.",
+                            );
+                            disconnect_logged = true;
+                        }
+                        session = None;
                         next_retry = Instant::now() + Duration::from_secs(backoff_secs);
                         backoff_secs = (backoff_secs * 2).min(30);
                     }

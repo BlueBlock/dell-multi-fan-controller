@@ -50,15 +50,17 @@ docker run --rm dell-multi-fan-controller:local --version
 |---|---|
 | `src/config.rs` | JSON config schema, validation, `SecretString` redaction, credential precedence (`env` > `file` > inline), and hex raw-command validation. |
 | `src/ipmi.rs` | `IpmiRunner` trait, `IpmitoolRunner` subprocess execution (`-E` + `IPMI_PASSWORD`, timeout kill/reap), SDR temperature/RPM parsers, and raw fan writes. |
-| `src/controller.rs` | State machine (`ControlMode`, `ServerState`), hysteresis & dwell logic, emergency handling, RPM guard, JSONL `DebugLogger`, and shutdown safety profiles. |
-| `src/probe.rs` | Read-only hardware compatibility probe (`--probe` / `--probe-host`), allowlist FRU/BMC filtering, defense-in-depth PII/IP/MAC/Service-Tag scrubbing, and Markdown formatting. |
+| `src/controller.rs` | State machine (`ControlMode`, `ServerState`), hysteresis & dwell logic, linear curves, failed-fan guard, exhaust/inlet boosts, emergency handling, RPM guard, JSONL `DebugLogger`, and shutdown safety profiles. |
+| `src/external.rs` | External thermal sensor ingestion (GPU/NVMe/HDD via MQTT subscribe or HTTP/Prometheus/JSON pull) with stale-sensor failsafe evaluation. |
+| `src/schedule.rs` | Time-of-day quiet/boost schedule evaluator and TTL-bounded temporary fan profile override store. |
+| `src/probe.rs` | Read-only hardware compatibility probe (`--probe` / `--probe-host` / `--generate-config`), allowlist FRU/BMC filtering, defense-in-depth PII/IP/MAC/Service-Tag scrubbing, and Markdown formatting. |
 | `src/summary.rs` | Offline scrubbed JSONL history & curve profile summarizer (`--summarize-log`), supporting rotated backups, percentile stats, band residency, and hunting detection. |
-| `src/telemetry.rs` | Live in-memory telemetry ring buffer (24h per host), warning evaluator (emergency, RPM guard, band hunting, IPMI errors), and screenshot-safe JSON DTOs. |
-| `src/web.rs` | Embedded pure-Rust HTTP/1.1 read-only server (`std::net::TcpListener`), `/api/*` endpoints, security headers, and `--demo-ui` simulator. |
-| `web/index.html` | Self-contained offline Dark/Light Web UI SPA (animated SVG fans, curve plot, history charts, and Review & Submit to GitHub modal). |
-| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--no-web-ui`, `--web-ui-bind`, `--demo-ui`, `--probe`, `--probe-host`, `--summarize-log`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, and entrypoint. |
+| `src/telemetry.rs` | Live in-memory telemetry ring buffer (24h per host), warning evaluator (emergency, failed fan, RPM guard, band hunting, IPMI errors), Prometheus `/metrics`, and screenshot-safe JSON DTOs. |
+| `src/web.rs` | Embedded pure-Rust HTTP/1.1 server (`std::net::TcpListener`), bounded concurrency, `/api/*` endpoints, opt-in token-gated `/api/override`, security headers, and `--demo-ui` simulator. |
+| `web/index.html` | Self-contained offline Dark/Light Web UI SPA (keyed DOM patching, animated SVG fans, curve/PID plot, Curve Sandbox, history charts, and Diagnostics modal). |
+| `src/main.rs` | CLI flags (`--config`, `--check-config`, `--healthcheck`, `--test-webhooks`, `--no-web-ui`, `--web-ui-bind`, `--demo-ui`, `--probe`, `--probe-host`, `--generate-config`, `--summarize-log`, `--version`), `SIGTERM`/`SIGINT` interruptible wait loop, and entrypoint. |
 | `tests/controller_tests.rs` | Unit and integration tests using an in-memory `MockIpmi` runner (no live iDRAC required). |
-| `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.21` non-root (`appuser` UID 1000) image. |
+| `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.25` non-root (`appuser` UID 1000) multi-arch (`amd64`/`arm64`) image with `--healthcheck`. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |
 | `config/servers.example.json` | Sanitized RFC 5737 multi-host example config (validated in CI by `test_example_config_is_valid`). |
 | `COMPATIBILITY.md` | Community-tested PowerEdge / iDRAC matrix and third-party PCIe, NVMe, HBA, NIC, and GPU thermal notes. |

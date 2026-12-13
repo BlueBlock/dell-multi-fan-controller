@@ -1,0 +1,100 @@
+{
+  "title": "Dell Multi-Fan Controller (PowerEdge Fleet)",
+  "uid": "dmfc-homelab-fleet",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "tags": ["dell", "idrac", "ipmi", "homelab"],
+  "templating": {
+    "list": [
+      {
+        "name": "server",
+        "type": "query",
+        "query": "label_values(dmfc_server_cpu_temp_celsius, server)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 1
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Controller Up & HA Active",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "dmfc_up", "legendFormat": "Loop Healthy" },
+        { "expr": "dmfc_ha_active", "legendFormat": "HA Active" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Peak CPU Temperature (°C)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "max(dmfc_server_cpu_temp_celsius{server=~\"$server\"})", "legendFormat": "Peak CPU" }],
+      "fieldConfig": { "defaults": { "unit": "celsius" } }
+    },
+    {
+      "id": 3,
+      "title": "Failed Fans / Emergencies",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(dmfc_server_failed_fans{server=~\"$server\"})", "legendFormat": "Failed Fans" },
+        { "expr": "sum(dmfc_server_emergency_active{server=~\"$server\"})", "legendFormat": "Emergencies" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Total Fleet Power (W)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "sum(dmfc_server_power_watts{server=~\"$server\"})", "legendFormat": "Fleet Watts" }],
+      "fieldConfig": { "defaults": { "unit": "watt" } }
+    },
+    {
+      "id": 5,
+      "title": "CPU, Inlet & Exhaust Temperatures (°C)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [
+        { "expr": "dmfc_server_cpu_sensor_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} {{sensor}}" },
+        { "expr": "dmfc_server_inlet_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} Inlet" },
+        { "expr": "dmfc_server_exhaust_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} Exhaust" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "celsius" } }
+    },
+    {
+      "id": 6,
+      "title": "Fan Duty (%) & Max Fan RPM",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "dmfc_server_fan_duty_percent{server=~\"$server\"}", "legendFormat": "{{server}} Duty %" },
+        { "expr": "dmfc_server_max_fan_rpm{server=~\"$server\"}", "legendFormat": "{{server}} Max RPM" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Individual Chassis Fan RPMs",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "dmfc_server_fan_rpm{server=~\"$server\"}", "legendFormat": "{{server}} {{fan}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "rotrpm" } }
+    },
+    {
+      "id": 8,
+      "title": "External Thermal Sensors & Power Draw",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "dmfc_server_external_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} {{sensor}} (°C)" },
+        { "expr": "dmfc_server_power_watts{server=~\"$server\"}", "legendFormat": "{{server}} Power (W)" }
+      ]
+    }
+  ]
+}

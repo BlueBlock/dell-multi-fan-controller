@@ -1,0 +1,157 @@
+{
+  "$schema": "./servers.schema.json",
+  "loop_interval_seconds": 30,
+  "command_timeout_seconds": 20,
+  "max_runtime_minutes": 0,
+  "debug_log_path": "/logs/dell-multi-fan-controller.jsonl",
+  "debug_log_max_mb": 10,
+  "debug_log_max_files": 3,
+  "debug_log_mode": "all",
+  "web_ui_enabled": true,
+  "web_ui_bind": "0.0.0.0:8080",
+  "override_ttl_minutes": 120,
+  "config_watch_seconds": 15,
+  "defaults": {
+    "hysteresis_down_c": 2,
+    "min_step_hold_seconds": 180,
+    "max_step_down_bands": 1,
+    "auto_damp_hunting": true,
+    "detect_failed_fans": true,
+    "failed_fan_boost_pct": 20,
+    "inlet_temp_boost_threshold_c": 30,
+    "inlet_boost_release_delta_c": 2,
+    "inlet_fan_offset_pct": 5,
+    "poll_power_watts": true
+  },
+  "webhooks": [
+    {
+      "name": "homelab-ntfy",
+      "enabled": false,
+      "url": "https://ntfy.example.com/dell-fans",
+      "format": "ntfy",
+      "cooldown_seconds": 300
+    },
+    {
+      "name": "homelab-discord",
+      "enabled": false,
+      "url": "https://discord.com/api/webhooks/000000000000000000/replace-me",
+      "format": "discord",
+      "cooldown_seconds": 300
+    }
+  ],
+  "mqtt": {
+    "enabled": false,
+    "host": "192.0.2.50",
+    "port": 1883,
+    "username": "homeassistant",
+    "password_env": "MQTT_PASSWORD",
+    "discovery_prefix": "homeassistant",
+    "topic_prefix": "dell_fan_controller",
+    "client_id": "dell-multi-fan-controller",
+    "publish_individual_fans": true,
+    "allow_control": false
+  },
+  "ha": {
+    "role": "standalone",
+    "check_interval_seconds": 15,
+    "failover_after_seconds": 90,
+    "failback_delay_seconds": 60,
+    "primary_timeout_seconds": 5
+  },
+  "servers": [
+    {
+      "name": "compute-1u-01",
+      "enabled": true,
+      "idrac_host": "192.0.2.10",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_COMPUTE_01",
+      "ipmi_batch_mode": true,
+      "curve_interpolation": "linear",
+      "min_fan_delta_pct": 2,
+      "predictive_lead_seconds": 30,
+      "exhaust_temp_boost_threshold_c": 46,
+      "exhaust_delta_boost_c": 22,
+      "exhaust_emergency_threshold_c": 60,
+      "force_static_mode": true,
+      "shutdown_fan_pct": 25,
+      "max_fan_rpm_guard": 9500,
+      "min_fan_rpm_guard": 1200,
+      "schedules": [
+        {
+          "name": "quiet-night",
+          "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+          "start": "22:00",
+          "end": "07:00",
+          "fan_offset_pct": -3,
+          "min_fan_pct": 10,
+          "max_fan_pct": 35
+        }
+      ],
+      "fan_curve": [
+        { "temp_gte_c": 0,  "fan_pct": 10 },
+        { "temp_gte_c": 52, "fan_pct": 14 },
+        { "temp_gte_c": 60, "fan_pct": 22 },
+        { "temp_gte_c": 68, "fan_pct": 34 },
+        { "temp_gte_c": 74, "fan_pct": 50 }
+      ]
+    },
+    {
+      "name": "gpu-2u-r730xd",
+      "enabled": false,
+      "idrac_host": "192.0.2.11",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_STORAGE_01",
+      "ipmi_cipher_suite": 3,
+      "force_static_mode": true,
+      "pre_static_raw_commands": [
+        ["0x30", "0xce", "0x00", "0x16", "0x05", "0x00", "0x00", "0x00"]
+      ],
+      "fan_zones": [
+        { "fan_id": "0x00", "offset_pct": 10, "min_pct": 25 },
+        { "fan_id": "0x01", "offset_pct": 10, "min_pct": 25 }
+      ],
+      "external_sensors": [
+        {
+          "name": "tesla-gpu",
+          "url": "http://192.0.2.11:9400/metrics",
+          "format": "prometheus",
+          "metric": "DCGM_FI_DEV_GPU_TEMP",
+          "stale_after_seconds": 120,
+          "stale_fan_pct": 35,
+          "emergency_threshold_c": 85,
+          "fan_curve": [
+            { "temp_gte_c": 0,  "fan_pct": 20 },
+            { "temp_gte_c": 60, "fan_pct": 35 },
+            { "temp_gte_c": 72, "fan_pct": 55 },
+            { "temp_gte_c": 80, "fan_pct": 80 }
+          ]
+        }
+      ],
+      "preset": "nvme-storage"
+    },
+    {
+      "name": "local-unraid-host",
+      "enabled": false,
+      "ipmi_interface": "open",
+      "idrac_host": "local",
+      "control_strategy": "pid",
+      "pid_profile": "gentle",
+      "pid": {
+        "target_temp_c": 58,
+        "min_fan_pct": 12,
+        "max_fan_pct": 55
+      },
+      "emergency_threshold_c": 74,
+      "force_static_mode": true
+    },
+    {
+      "name": "compute-14g-idrac9",
+      "enabled": false,
+      "monitor_only": true,
+      "idrac_host": "192.0.2.12",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_14G_01",
+      "emergency_threshold_c": 76
+    }
+  ]
+}

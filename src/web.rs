@@ -4,19 +4,22 @@ use crate::config::{
 use crate::controller::log_line;
 use crate::ipmi::{IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
+use crate::schedule::{OverrideMode, OverrideStore};
 use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
+const MAX_HTTP_BODY_BYTES: usize = 8192;
+const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -90,8 +93,50 @@ impl HttpResponse {
 pub struct WebContext {
     pub telemetry: Arc<RwLock<TelemetryState>>,
     pub servers: Arc<Vec<ServerConfig>>,
+    pub live_configs: Option<Arc<RwLock<HashMap<String, ServerConfig>>>>,
     pub default_timeout_seconds: u64,
     pub demo_mode: bool,
+    pub control_token: Option<SecretString>,
+    pub override_store: Option<OverrideStore>,
+    pub override_ttl_minutes: u64,
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
+}
+
+impl WebContext {
+    pub fn read_only(
+        telemetry: Arc<RwLock<TelemetryState>>,
+        servers: Arc<Vec<ServerConfig>>,
+        default_timeout_seconds: u64,
+        demo_mode: bool,
+    ) -> Self {
+        Self {
+            telemetry,
+            servers,
+            live_configs: None,
+            default_timeout_seconds,
+            demo_mode,
+            control_token: None,
+            override_store: None,
+            override_ttl_minutes: 120,
+            stop_flag: None,
+            active_probes: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Return the current effective server configs (reflecting hot-reloaded curves/settings).
+    pub fn current_servers(&self) -> Vec<ServerConfig> {
+        if let Some(ref live) = self.live_configs {
+            if let Ok(map) = live.read() {
+                return self
+                    .servers
+                    .iter()
+                    .map(|s| map.get(&s.name).cloned().unwrap_or_else(|| s.clone()))
+                    .collect();
+            }
+        }
+        (*self.servers).clone()
+    }
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -109,6 +154,17 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn extract_probe_hints(report: &ProbeReport) -> (Option<String>, Option<String>) {
@@ -205,33 +261,18 @@ fn demo_probe_report(server_index: usize) -> ProbeReport {
 
     let dummy = ServerConfig {
         name: "demo".to_string(),
-        enabled: true,
         monitor_only: server_index == 2,
         idrac_host: "192.0.2.10".to_string(),
         idrac_username: "root".to_string(),
         idrac_password: SecretString::new("demo"),
-        hysteresis_down_c: 2,
-        min_step_hold_seconds: 180,
-        emergency_threshold_c: 72,
-        emergency_release_delta_c: 4,
-        reassert_static_every_loops: 10,
-        pre_static_raw_commands: Vec::new(),
-        pre_static_raw_required: false,
         force_static_mode: true,
         shutdown_fan_pct: Some(25),
         max_fan_rpm_guard: Some(9000),
-        command_timeout_seconds: None,
-        max_step_down_bands: None,
-        auto_damp_hunting: true,
-        predictive_lead_seconds: 0,
-        inlet_temp_boost_threshold_c: None,
-        inlet_fan_offset_pct: 5,
-        control_strategy: ControlStrategy::Curve,
-        pid: None,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 10,
         }],
+        ..ServerConfig::default()
     };
     run_probe(&runner, &dummy, 5)
 }
@@ -243,6 +284,117 @@ pub fn route_request<R: IpmiRunner>(
     ctx: &WebContext,
     runner: &R,
 ) -> HttpResponse {
+    route_request_with_body(method, target, None, None, ctx, runner)
+}
+
+/// Full HTTP request router supporting optional token-gated `POST /api/override` when
+/// `web_ui_control_token` is configured (defaults to strictly read-only `405` on mutations).
+pub fn route_request_with_body<R: IpmiRunner>(
+    method: &str,
+    target: &str,
+    auth_header: Option<&str>,
+    body: Option<&str>,
+    ctx: &WebContext,
+    runner: &R,
+) -> HttpResponse {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let now = now_epoch_seconds();
+
+    if method == "POST" && path == "/api/override" {
+        let Some(ref expected_token) = ctx.control_token else {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Web UI is strictly read-only (configure web_ui_control_token_env to enable timed overrides)"}),
+            );
+        };
+        let provided = auth_header
+            .and_then(|h| h.trim().strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or_default();
+        if provided.is_empty()
+            || !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes())
+        {
+            return HttpResponse::json(
+                401,
+                "Unauthorized",
+                &json!({"error": "Invalid or missing Bearer token"}),
+            );
+        }
+        let Some(ref ov_store) = ctx.override_store else {
+            return HttpResponse::json(
+                503,
+                "Service Unavailable",
+                &json!({"error": "Override store unavailable"}),
+            );
+        };
+        let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("Invalid JSON body: {e}")}),
+                )
+            }
+        };
+        let server_name = parsed
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let profile_raw = parsed
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let ttl_minutes = parsed
+            .get("ttl_minutes")
+            .and_then(Value::as_u64)
+            .unwrap_or(ctx.override_ttl_minutes)
+            .clamp(1, 1440);
+
+        let servers = ctx.current_servers();
+        let Some(target_srv) = servers.iter().find(|s| s.name == server_name) else {
+            return HttpResponse::json(
+                404,
+                "Not Found",
+                &json!({"error": format!("Unknown server '{server_name}'")}),
+            );
+        };
+        if target_srv.monitor_only {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": "Cannot apply fan override to a monitor_only server"}),
+            );
+        }
+        let mode = match OverrideMode::parse_profile(profile_raw) {
+            Ok(m) => m,
+            Err(err) => {
+                return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+            }
+        };
+
+        ov_store.set(
+            &target_srv.name,
+            mode,
+            ttl_minutes.saturating_mul(60),
+            now,
+            "web-ui",
+        );
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "server": target_srv.name,
+                "profile": mode.as_label(),
+                "ttl_minutes": if mode == OverrideMode::Normal { 0 } else { ttl_minutes },
+            }),
+        );
+    }
+
     if method != "GET" && method != "HEAD" {
         return HttpResponse::json(
             405,
@@ -250,9 +402,6 @@ pub fn route_request<R: IpmiRunner>(
             &json!({"error": "Web UI is strictly read-only (GET/HEAD only)"}),
         );
     }
-
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let now = now_epoch_seconds();
 
     match path {
         "/" | "/index.html" => HttpResponse::html(EMBEDDED_INDEX_HTML),
@@ -290,8 +439,11 @@ pub fn route_request<R: IpmiRunner>(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(60)
                 .min(1440);
+            let since_epoch = parse_query_param(query, "since_epoch")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0);
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
-            match guard.history_json(server_idx, minutes, now) {
+            match guard.history_json_since(server_idx, minutes, since_epoch, now) {
                 Some(payload) => HttpResponse::json(200, "OK", &payload),
                 None => {
                     HttpResponse::json(404, "Not Found", &json!({"error": "unknown server index"}))
@@ -300,7 +452,8 @@ pub fn route_request<R: IpmiRunner>(
         }
         "/api/summary" => {
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
-            let md = guard.build_scrubbed_summary(&ctx.servers);
+            let current = ctx.current_servers();
+            let md = guard.build_scrubbed_summary(&current);
             HttpResponse::json(200, "OK", &json!({"markdown": md}))
         }
         _ if path.starts_with("/api/probe/") => {
@@ -312,7 +465,8 @@ pub fn route_request<R: IpmiRunner>(
                     &json!({"error": "invalid server index"}),
                 );
             };
-            let Some(server) = ctx.servers.get(idx) else {
+            let current = ctx.current_servers();
+            let Some(server) = current.get(idx) else {
                 return HttpResponse::json(
                     404,
                     "Not Found",
@@ -320,12 +474,29 @@ pub fn route_request<R: IpmiRunner>(
                 );
             };
 
+            // Prevent concurrent duplicate probes against the same iDRAC session pool.
+            {
+                let mut probes = ctx.active_probes.lock().unwrap_or_else(|e| e.into_inner());
+                if probes.contains_key(&idx) {
+                    return HttpResponse::json(
+                        429,
+                        "Too Many Requests",
+                        &json!({"error": "A hardware probe is already running for this host"}),
+                    );
+                }
+                probes.insert(idx, ());
+            }
+
             let report = if ctx.demo_mode {
                 demo_probe_report(idx)
             } else {
                 let timeout = server.effective_timeout(ctx.default_timeout_seconds);
                 run_probe(runner, server, timeout)
             };
+
+            if let Ok(mut probes) = ctx.active_probes.lock() {
+                probes.remove(&idx);
+            }
 
             if !report.has_any_data() {
                 return HttpResponse::json(
@@ -355,17 +526,40 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let mut buf = vec![0u8; MAX_HTTP_HEADER_BYTES];
+    let mut buf = vec![0u8; MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES];
     let mut total = 0usize;
+    let mut header_end: Option<usize> = None;
+    let mut expected_body_len: usize = 0;
+
     loop {
         match stream.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => {
                 total += n;
-                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n")
-                    || total >= MAX_HTTP_HEADER_BYTES
-                {
-                    break;
+                if header_end.is_none() {
+                    if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hend = pos + 4;
+                        header_end = Some(hend);
+                        let head_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in head_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    expected_body_len = v
+                                        .trim()
+                                        .parse::<usize>()
+                                        .unwrap_or(0)
+                                        .min(MAX_HTTP_BODY_BYTES);
+                                }
+                            }
+                        }
+                    } else if total >= MAX_HTTP_HEADER_BYTES {
+                        break;
+                    }
+                }
+                if let Some(hend) = header_end {
+                    if total >= hend + expected_body_len || total >= buf.len() {
+                        break;
+                    }
                 }
             }
             Err(_) => break,
@@ -376,20 +570,54 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
         return;
     }
 
-    let req_text = String::from_utf8_lossy(&buf[..total]);
-    let first_line = req_text.lines().next().unwrap_or_default();
+    let hend = header_end.unwrap_or(total);
+    let head_text = String::from_utf8_lossy(&buf[..hend]);
+    let first_line = head_text.lines().next().unwrap_or_default();
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
 
-    let runner = IpmitoolRunner::default();
-    let resp = route_request(method, target, &ctx, &runner);
+    let mut auth_header: Option<String> = None;
+    for line in head_text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v.trim().to_string());
+                break;
+            }
+        }
+    }
+
+    let body_slice = if hend < total {
+        Some(String::from_utf8_lossy(&buf[hend..total.min(hend + expected_body_len)]).into_owned())
+    } else {
+        None
+    };
+
+    let runner = match &ctx.stop_flag {
+        Some(flag) => IpmitoolRunner::with_stop_flag(Arc::clone(flag)),
+        None => IpmitoolRunner::default(),
+    };
+    let resp = route_request_with_body(
+        method,
+        target,
+        auth_header.as_deref(),
+        body_slice.as_deref(),
+        &ctx,
+        &runner,
+    );
     let bytes = resp.to_http_bytes(method == "HEAD");
     let _ = stream.write_all(&bytes);
     let _ = stream.flush();
 }
 
-/// Spawn the background Web UI HTTP server thread. Returns the bound address if started successfully.
+struct WorkerGuard(Arc<AtomicUsize>);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Spawn the background Web UI HTTP server thread with bounded concurrency.
 pub fn spawn_web_server(
     bind_addr: &str,
     ctx: Arc<WebContext>,
@@ -405,12 +633,28 @@ pub fn spawn_web_server(
         .set_nonblocking(true)
         .map_err(|e| format!("Failed to set Web UI listener non-blocking: {e}"))?;
 
+    let active_workers = Arc::new(AtomicUsize::new(0));
     let handle = thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
+                    let prev = active_workers.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_CONCURRENT_HTTP_WORKERS {
+                        active_workers.fetch_sub(1, Ordering::SeqCst);
+                        let busy = HttpResponse::json(
+                            503,
+                            "Service Unavailable",
+                            &json!({"error": "Web UI worker pool saturated; retry shortly"}),
+                        );
+                        let _ = stream.write_all(&busy.to_http_bytes(false));
+                        continue;
+                    }
                     let c = Arc::clone(&ctx);
-                    thread::spawn(move || handle_client(stream, c));
+                    let counter = Arc::clone(&active_workers);
+                    thread::spawn(move || {
+                        let _guard = WorkerGuard(counter);
+                        handle_client(stream, c);
+                    });
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(50));
@@ -440,6 +684,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         debug_log_mode: DebugLogMode::All,
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
+        web_ui_control_token: None,
+        override_ttl_minutes: 120,
         config_watch_seconds: 0,
         mqtt: None,
         ha: HaConfig::default(),
@@ -449,29 +695,17 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
     let servers = vec![
         ServerConfig {
             name: "compute-1u-01".to_string(),
-            enabled: true,
-            monitor_only: false,
             idrac_host: "192.0.2.10".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
-            hysteresis_down_c: 2,
-            min_step_hold_seconds: 180,
             emergency_threshold_c: 74,
-            emergency_release_delta_c: 4,
-            reassert_static_every_loops: 10,
-            pre_static_raw_commands: Vec::new(),
-            pre_static_raw_required: false,
             force_static_mode: true,
             shutdown_fan_pct: Some(25),
             max_fan_rpm_guard: Some(9000),
-            command_timeout_seconds: None,
             max_step_down_bands: Some(1),
-            auto_damp_hunting: true,
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
-            inlet_fan_offset_pct: 5,
-            control_strategy: ControlStrategy::Curve,
-            pid: None,
+            poll_power_watts: true,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -494,18 +728,13 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
                     fan_pct: 40,
                 },
             ],
+            ..ServerConfig::default()
         },
         ServerConfig {
             name: "storage-2u-nvme".to_string(),
-            enabled: true,
-            monitor_only: false,
             idrac_host: "192.0.2.11".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
-            hysteresis_down_c: 2,
-            min_step_hold_seconds: 180,
-            emergency_threshold_c: 72,
-            emergency_release_delta_c: 4,
             reassert_static_every_loops: 1,
             pre_static_raw_commands: vec![vec![
                 "0x30".into(),
@@ -517,18 +746,13 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
                 "0x00".into(),
                 "0x00".into(),
             ]],
-            pre_static_raw_required: false,
             force_static_mode: true,
             shutdown_fan_pct: Some(30),
             max_fan_rpm_guard: Some(11500),
-            command_timeout_seconds: None,
             max_step_down_bands: Some(1),
-            auto_damp_hunting: true,
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
-            inlet_fan_offset_pct: 5,
-            control_strategy: ControlStrategy::Curve,
-            pid: None,
+            poll_power_watts: true,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -551,59 +775,26 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
                     fan_pct: 70,
                 },
             ],
+            ..ServerConfig::default()
         },
         ServerConfig {
             name: "compute-14g-idrac9".to_string(),
-            enabled: true,
             monitor_only: true,
             idrac_host: "192.0.2.12".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
-            hysteresis_down_c: 2,
-            min_step_hold_seconds: 180,
             emergency_threshold_c: 76,
-            emergency_release_delta_c: 4,
-            reassert_static_every_loops: 10,
-            pre_static_raw_commands: Vec::new(),
-            pre_static_raw_required: false,
-            force_static_mode: false,
-            shutdown_fan_pct: None,
-            max_fan_rpm_guard: None,
-            command_timeout_seconds: None,
-            max_step_down_bands: None,
-            auto_damp_hunting: true,
-            predictive_lead_seconds: 0,
-            inlet_temp_boost_threshold_c: None,
-            inlet_fan_offset_pct: 5,
-            control_strategy: ControlStrategy::Curve,
-            pid: None,
-            fan_curve: Vec::new(),
+            poll_power_watts: true,
+            ..ServerConfig::default()
         },
         ServerConfig {
             name: "remote-standby-01".to_string(),
-            enabled: true,
-            monitor_only: false,
             idrac_host: "198.51.100.20".to_string(),
             idrac_username: "root".to_string(),
             idrac_password: SecretString::new("demo-only"),
-            hysteresis_down_c: 2,
-            min_step_hold_seconds: 180,
-            emergency_threshold_c: 72,
-            emergency_release_delta_c: 4,
-            reassert_static_every_loops: 10,
-            pre_static_raw_commands: Vec::new(),
-            pre_static_raw_required: false,
-            force_static_mode: false,
-            shutdown_fan_pct: None,
             max_fan_rpm_guard: Some(9000),
             command_timeout_seconds: Some(45),
-            max_step_down_bands: None,
-            auto_damp_hunting: true,
-            predictive_lead_seconds: 0,
-            inlet_temp_boost_threshold_c: None,
-            inlet_fan_offset_pct: 5,
             control_strategy: ControlStrategy::Curve,
-            pid: None,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -618,6 +809,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
                     fan_pct: 24,
                 },
             ],
+            ..ServerConfig::default()
         },
     ];
 
@@ -657,6 +849,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             fan_pct: Some(c1_pct),
             band_index: Some(c1_band),
             max_fan_rpm: Some(2600 + u32::from(c1_pct) * 110),
+            power_watts: Some(118 + u32::from(c1_pct) * 2),
         });
 
         // storage-2u-nvme
@@ -683,6 +876,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             fan_pct: Some(c2_pct),
             band_index: Some(c2_band),
             max_fan_rpm: Some(3200 + u32::from(c2_pct) * 95),
+            power_watts: Some(176 + u32::from(c2_pct)),
         });
 
         // compute-14g-idrac9 (iDRAC9 >= 3.34 read-only monitor mode)
@@ -702,6 +896,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             fan_pct: None,
             band_index: None,
             max_fan_rpm: Some(5800 + ((c4_temp - 45).max(0) as u32) * 140),
+            power_watts: Some(154),
         });
 
         // remote-standby-01
@@ -717,6 +912,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             fan_pct: None,
             band_index: None,
             max_fan_rpm: Some(1920),
+            power_watts: None,
         });
     }
 
@@ -742,30 +938,12 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
     };
     let c1_base_rpm = 2600 + u32::from(c1_pct) * 108;
     let c1_fans = vec![
-        FanReading {
-            name: "Fan1A".into(),
-            rpm: c1_base_rpm,
-        },
-        FanReading {
-            name: "Fan1B".into(),
-            rpm: c1_base_rpm + 120,
-        },
-        FanReading {
-            name: "Fan2A".into(),
-            rpm: c1_base_rpm - 60,
-        },
-        FanReading {
-            name: "Fan2B".into(),
-            rpm: c1_base_rpm + 60,
-        },
-        FanReading {
-            name: "Fan3A".into(),
-            rpm: c1_base_rpm + 120,
-        },
-        FanReading {
-            name: "Fan3B".into(),
-            rpm: c1_base_rpm,
-        },
+        FanReading::ok("Fan1A", c1_base_rpm),
+        FanReading::ok("Fan1B", c1_base_rpm + 120),
+        FanReading::ok("Fan2A", c1_base_rpm - 60),
+        FanReading::ok("Fan2B", c1_base_rpm + 60),
+        FanReading::ok("Fan3A", c1_base_rpm + 120),
+        FanReading::ok("Fan3B", c1_base_rpm),
     ];
     let c1_reason = if tick == 0 {
         "startup-init"
@@ -791,16 +969,14 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             band_index: c1_band,
             band_floor_c: c1_floor,
             max_fan_rpm: c1_fans.iter().map(|f| f.rpm).max(),
+            power_watts: Some(122 + u32::from(c1_pct) * 2),
             fans: c1_fans,
             last_change_epoch: now - 75.0,
             loops_since_reassert: (tick % 10) as u32,
-            adaptive_damping_level: 0,
             effective_hysteresis_c: 2,
             effective_dwell_seconds: 180,
-            reversals_1h: 0,
-            tuning_suggestion: None,
             temp_slope_c_per_min: 0.4,
-            inlet_boost_active: false,
+            ..HostTickSnapshot::default()
         },
         now,
     );
@@ -819,30 +995,12 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         3200 + u32::from(c2_pct) * 105
     };
     let c2_fans = vec![
-        FanReading {
-            name: "Fan1".into(),
-            rpm: c2_base_rpm,
-        },
-        FanReading {
-            name: "Fan2".into(),
-            rpm: c2_base_rpm + 120,
-        },
-        FanReading {
-            name: "Fan3".into(),
-            rpm: c2_base_rpm - 120,
-        },
-        FanReading {
-            name: "Fan4".into(),
-            rpm: c2_base_rpm,
-        },
-        FanReading {
-            name: "Fan5".into(),
-            rpm: c2_base_rpm + 60,
-        },
-        FanReading {
-            name: "Fan6".into(),
-            rpm: c2_base_rpm - 60,
-        },
+        FanReading::ok("Fan1", c2_base_rpm),
+        FanReading::ok("Fan2", c2_base_rpm + 120),
+        FanReading::ok("Fan3", c2_base_rpm - 120),
+        FanReading::ok("Fan4", c2_base_rpm),
+        FanReading::ok("Fan5", c2_base_rpm + 60),
+        FanReading::ok("Fan6", c2_base_rpm - 60),
     ];
     state.record_tick(
         "storage-2u-nvme",
@@ -865,9 +1023,9 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             band_index: c2_band,
             band_floor_c: c2_floor,
             max_fan_rpm: c2_fans.iter().map(|f| f.rpm).max(),
+            power_watts: Some(184 + u32::from(c2_pct)),
             fans: c2_fans,
             last_change_epoch: now - 240.0,
-            loops_since_reassert: 0,
             adaptive_damping_level: 1,
             effective_hysteresis_c: 3,
             effective_dwell_seconds: 360,
@@ -876,7 +1034,7 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
                 "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
             ),
             temp_slope_c_per_min: 1.2,
-            inlet_boost_active: false,
+            ..HostTickSnapshot::default()
         },
         now,
     );
@@ -885,30 +1043,12 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
     let c4_temp = (51.0 + (phase * 0.7 + 1.5).sin() * 3.0).round() as i32;
     let c4_base_rpm = 5900 + ((c4_temp - 46).max(0) as u32) * 120;
     let c4_fans = vec![
-        FanReading {
-            name: "Fan1".into(),
-            rpm: c4_base_rpm,
-        },
-        FanReading {
-            name: "Fan2".into(),
-            rpm: c4_base_rpm + 120,
-        },
-        FanReading {
-            name: "Fan3".into(),
-            rpm: c4_base_rpm - 60,
-        },
-        FanReading {
-            name: "Fan4".into(),
-            rpm: c4_base_rpm,
-        },
-        FanReading {
-            name: "Fan5".into(),
-            rpm: c4_base_rpm + 60,
-        },
-        FanReading {
-            name: "Fan6".into(),
-            rpm: c4_base_rpm - 60,
-        },
+        FanReading::ok("Fan1", c4_base_rpm),
+        FanReading::ok("Fan2", c4_base_rpm + 120),
+        FanReading::ok("Fan3", c4_base_rpm - 60),
+        FanReading::ok("Fan4", c4_base_rpm),
+        FanReading::ok("Fan5", c4_base_rpm + 60),
+        FanReading::ok("Fan6", c4_base_rpm - 60),
     ];
     state.record_tick(
         "compute-14g-idrac9",
@@ -923,59 +1063,32 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             ]),
             inlet_temp_c: Some(22),
             exhaust_temp_c: Some(34),
-            fan_pct: 0,
-            band_index: 0,
-            band_floor_c: 0,
             max_fan_rpm: c4_fans.iter().map(|f| f.rpm).max(),
+            power_watts: Some(156),
             fans: c4_fans,
-            last_change_epoch: 0.0,
-            loops_since_reassert: 0,
-            adaptive_damping_level: 0,
             effective_hysteresis_c: 2,
             effective_dwell_seconds: 180,
-            reversals_1h: 0,
-            tuning_suggestion: None,
             temp_slope_c_per_min: 0.2,
-            inlet_boost_active: false,
+            ..HostTickSnapshot::default()
         },
         now,
     );
 
     // Server 3: remote-standby-01 (powered off / standby)
-    let c3_fans = vec![
-        FanReading {
-            name: "Fan1".into(),
-            rpm: 1920,
-        },
-        FanReading {
-            name: "Fan2".into(),
-            rpm: 1920,
-        },
-    ];
+    let c3_fans = vec![FanReading::ok("Fan1", 1920), FanReading::ok("Fan2", 1920)];
     state.record_tick(
         "remote-standby-01",
         HostTickSnapshot {
             mode: "skip".into(),
             reason: "no-cpu-sensors".into(),
-            cpu_temp_c: None,
-            cpu_temps: Vec::new(),
-            cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: Some(21),
             exhaust_temp_c: Some(23),
             fan_pct: 10,
-            band_index: 0,
-            band_floor_c: 0,
             max_fan_rpm: Some(1920),
             fans: c3_fans,
-            last_change_epoch: 0.0,
-            loops_since_reassert: 0,
-            adaptive_damping_level: 0,
             effective_hysteresis_c: 2,
             effective_dwell_seconds: 180,
-            reversals_1h: 0,
-            tuning_suggestion: None,
-            temp_slope_c_per_min: 0.0,
-            inlet_boost_active: false,
+            ..HostTickSnapshot::default()
         },
         now,
     );

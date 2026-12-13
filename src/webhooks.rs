@@ -1,21 +1,25 @@
-//! Zero-dependency pure-Rust HTTP POST alert webhooks (Gotify, Ntfy, Apprise, generic JSON).
+//! Alert webhook dispatcher supporting LAN HTTP (`std::net::TcpStream`) and HTTPS (`curl --config -`
+//! with secrets passed strictly via stdin, never argv).
+//!
+//! Supported formats: `generic`, `ntfy`, `gotify`, `discord`, `pushover`, `slack`, `telegram`, `apprise`.
 //!
 //! Design invariants:
-//! - 100% safe Rust using `std::net::TcpStream` (no extra crate bloat).
+//! - 100% safe Rust (no extra crate bloat).
 //! - Non-blocking `try_send` from IPMI / HA threads so webhook latency never delays fan control.
 //! - Per-`(webhook, server, event_key)` cooldown deduplication to prevent notification storms.
 //! - Strictly credential-free payloads: never includes iDRAC IPs, usernames, or passwords.
 
 use crate::config::{WebhookConfig, WebhookFormat};
 use crate::controller::log_line;
-use crate::ha::parse_http_url;
+use crate::ha::parse_url;
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,11 +39,20 @@ pub struct AlertEvent {
 #[derive(Clone)]
 pub struct WebhookDispatcher {
     tx: SyncSender<AlertEvent>,
+    targets: Arc<RwLock<Vec<WebhookConfig>>>,
 }
 
 impl WebhookDispatcher {
     pub fn send(&self, event: AlertEvent) {
         let _ = self.tx.try_send(event);
+    }
+
+    /// Atomically replace active webhook targets during a zero-downtime config hot-reload.
+    pub fn update_targets(&self, webhooks: Vec<WebhookConfig>) {
+        let active: Vec<WebhookConfig> = webhooks.into_iter().filter(|w| w.enabled).collect();
+        if let Ok(mut guard) = self.targets.write() {
+            *guard = active;
+        }
     }
 }
 
@@ -94,6 +107,90 @@ pub fn build_webhook_payload(
             .to_string();
             ("application/json", Vec::new(), body)
         }
+        WebhookFormat::Discord => {
+            let color: u32 = match event.level.as_str() {
+                "crit" => 0xE11D48,
+                "warn" => 0xF59E0B,
+                _ => 0x10B981,
+            };
+            let body = json!({
+                "username": "dell-multi-fan-controller",
+                "embeds": [{
+                    "title": event.title,
+                    "description": event.message,
+                    "color": color,
+                    "fields": [
+                        {"name": "Server", "value": event.server, "inline": true},
+                        {"name": "Event", "value": event.event_key, "inline": true},
+                        {"name": "Level", "value": event.level.to_ascii_uppercase(), "inline": true},
+                    ],
+                    "footer": {"text": format!("dell-multi-fan-controller v{}", env!("CARGO_PKG_VERSION"))}
+                }]
+            })
+            .to_string();
+            ("application/json", Vec::new(), body)
+        }
+        WebhookFormat::Slack => {
+            let icon = match event.level.as_str() {
+                "crit" => ":rotating_light:",
+                "warn" => ":warning:",
+                _ => ":white_check_mark:",
+            };
+            let body = json!({
+                "text": format!("{icon} *{}* (`{}`)\n{}", event.title, event.server, event.message),
+            })
+            .to_string();
+            ("application/json", Vec::new(), body)
+        }
+        WebhookFormat::Pushover => {
+            let priority = match event.level.as_str() {
+                "crit" => 1,
+                "warn" => 0,
+                _ => -1,
+            };
+            let mut obj = serde_json::Map::new();
+            if let Some(ref tok) = cfg.token {
+                obj.insert("token".into(), json!(tok.expose()));
+            }
+            if let Some(ref user) = cfg.user_key {
+                obj.insert("user".into(), json!(user.expose()));
+            }
+            obj.insert("title".into(), json!(event.title));
+            obj.insert("message".into(), json!(event.message));
+            obj.insert("priority".into(), json!(priority));
+            (
+                "application/json",
+                Vec::new(),
+                serde_json::Value::Object(obj).to_string(),
+            )
+        }
+        WebhookFormat::Telegram => {
+            let icon = match event.level.as_str() {
+                "crit" => "[CRIT]",
+                "warn" => "[WARN]",
+                _ => "[INFO]",
+            };
+            let body = json!({
+                "chat_id": cfg.chat_id.as_deref().unwrap_or_default(),
+                "text": format!("{icon} {}\n{}\nServer: {}", event.title, event.message, event.server),
+            })
+            .to_string();
+            ("application/json", Vec::new(), body)
+        }
+        WebhookFormat::Apprise => {
+            let msg_type = match event.level.as_str() {
+                "crit" => "failure",
+                "warn" => "warning",
+                _ => "success",
+            };
+            let body = json!({
+                "title": event.title,
+                "body": format!("[{}] {}", event.server, event.message),
+                "type": msg_type,
+            })
+            .to_string();
+            ("application/json", Vec::new(), body)
+        }
     }
 }
 
@@ -101,11 +198,121 @@ fn sanitize_header_val(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
-/// Perform a single synchronous HTTP/1.1 `POST` to a configured webhook endpoint.
-pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, String> {
-    let (host, port, path) = parse_http_url(&cfg.url)?;
-    let timeout = Duration::from_secs(cfg.timeout_seconds.max(1));
+fn escape_curl_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
+/// Build a `curl --config -` stdin script for HTTPS webhook delivery.
+/// All URLs, auth headers, and payload bytes travel strictly via stdin (never on `argv`).
+pub fn build_curl_stdin_config(
+    cfg: &WebhookConfig,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &str,
+) -> String {
+    let mut script = String::new();
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    script.push_str("silent\n");
+    script.push_str("show-error\n");
+    script.push_str("request = \"POST\"\n");
+    script.push_str(&format!("max-time = {}\n", cfg.timeout_seconds.max(1)));
+    script.push_str(&format!("output = \"{null_sink}\"\n"));
+    script.push_str("write-out = \"%{http_code}\"\n");
+    script.push_str(&format!("url = \"{}\"\n", escape_curl_quoted(&cfg.url)));
+    script.push_str(&format!(
+        "header = \"User-Agent: dmfc-webhook/{}\"\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    script.push_str(&format!(
+        "header = \"Content-Type: {}\"\n",
+        escape_curl_quoted(content_type)
+    ));
+    for (k, v) in extra_headers {
+        script.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            escape_curl_quoted(k),
+            escape_curl_quoted(&sanitize_header_val(v))
+        ));
+    }
+    // Pushover embeds token inside the JSON body; other formats send it in an HTTP header.
+    if cfg.format != WebhookFormat::Pushover {
+        if let Some(ref token) = cfg.token {
+            let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
+                WebhookFormat::Gotify => "X-Gotify-Key",
+                _ => "Authorization",
+            });
+            script.push_str(&format!(
+                "header = \"{}: {}\"\n",
+                escape_curl_quoted(header_name),
+                escape_curl_quoted(&sanitize_header_val(token.expose()))
+            ));
+        }
+    }
+    script.push_str(&format!("data-raw = \"{}\"\n", escape_curl_quoted(body)));
+    script
+}
+
+fn post_https_webhook_via_curl(
+    cfg: &WebhookConfig,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &str,
+) -> Result<u16, String> {
+    let stdin_cfg = build_curl_stdin_config(cfg, content_type, extra_headers, body);
+    let mut child = Command::new("curl")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn curl for HTTPS webhook: {e}"))?;
+
+    if let Some(mut stdin_pipe) = child.stdin.take() {
+        stdin_pipe
+            .write_all(stdin_cfg.as_bytes())
+            .map_err(|e| format!("failed to write curl stdin config: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("curl wait failed: {e}"))?;
+
+    let status_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let status = status_text.parse::<u16>().unwrap_or(0);
+    if output.status.success() && (200..300).contains(&status) {
+        Ok(status)
+    } else if status > 0 {
+        Err(format!("HTTPS webhook receiver returned HTTP {status}"))
+    } else {
+        Err(format!(
+            "HTTPS webhook delivery failed (curl rc={})",
+            output.status.code().unwrap_or(-1)
+        ))
+    }
+}
+
+/// Perform a single synchronous HTTP/HTTPS `POST` to a configured webhook endpoint.
+pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, String> {
+    let (scheme, host, port, path) =
+        parse_url(&cfg.url, &format!("webhooks[{}].url", cfg.name), true, "/")?;
+    let (content_type, extra_headers, body) = build_webhook_payload(cfg, event);
+
+    if scheme == "https" {
+        return post_https_webhook_via_curl(cfg, content_type, &extra_headers, &body);
+    }
+
+    let timeout = Duration::from_secs(cfg.timeout_seconds.max(1));
     let socket_target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -134,7 +341,6 @@ pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, Stri
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let (content_type, extra_headers, body) = build_webhook_payload(cfg, event);
     let host_header = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -149,15 +355,17 @@ pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, Stri
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if let Some(ref token) = cfg.token {
-        let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
-            WebhookFormat::Gotify => "X-Gotify-Key",
-            _ => "Authorization",
-        });
-        req.push_str(&format!(
-            "{header_name}: {}\r\n",
-            sanitize_header_val(token.expose())
-        ));
+    if cfg.format != WebhookFormat::Pushover {
+        if let Some(ref token) = cfg.token {
+            let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
+                WebhookFormat::Gotify => "X-Gotify-Key",
+                _ => "Authorization",
+            });
+            req.push_str(&format!(
+                "{header_name}: {}\r\n",
+                sanitize_header_val(token.expose())
+            ));
+        }
     }
     req.push_str("\r\n");
     req.push_str(&body);
@@ -185,7 +393,28 @@ pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, Stri
     }
 }
 
-/// Spawn a dedicated non-blocking webhook worker thread for all enabled webhooks.
+/// Send a one-shot test notification to every enabled webhook (used by `--test-webhooks`).
+pub fn send_test_webhooks(webhooks: &[WebhookConfig]) -> Vec<(String, Result<u16, String>)> {
+    let event = AlertEvent {
+        event_key: "webhook-test".to_string(),
+        level: "info".to_string(),
+        server: "dell-multi-fan-controller".to_string(),
+        title: "Dell Fan Controller: Test Alert".to_string(),
+        message: format!(
+            "Test notification from dell-multi-fan-controller v{} — webhook delivery is working.",
+            env!("CARGO_PKG_VERSION")
+        ),
+        bypass_cooldown: true,
+    };
+    webhooks
+        .iter()
+        .filter(|w| w.enabled)
+        .map(|hook| (hook.name.clone(), post_webhook(hook, &event)))
+        .collect()
+}
+
+/// Spawn a dedicated non-blocking webhook worker thread for all configured webhooks.
+/// Always spawns when `webhooks` is non-empty (or allow hot-reload updates via `update_targets`).
 pub fn spawn_webhook_dispatcher(
     webhooks: Vec<WebhookConfig>,
     stop_flag: Arc<AtomicBool>,
@@ -195,6 +424,8 @@ pub fn spawn_webhook_dispatcher(
         return None;
     }
 
+    let targets = Arc::new(RwLock::new(active));
+    let worker_targets = Arc::clone(&targets);
     let (tx, rx) = mpsc::sync_channel::<AlertEvent>(WEBHOOK_CHANNEL_CAPACITY);
     let handle = thread::spawn(move || {
         let mut last_sent: HashMap<(String, String, String), Instant> = HashMap::new();
@@ -202,7 +433,8 @@ pub fn spawn_webhook_dispatcher(
         while !stop_flag.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(event) => {
-                    for hook in &active {
+                    let snapshot = worker_targets.read().map(|g| g.clone()).unwrap_or_default();
+                    for hook in &snapshot {
                         let key = (
                             hook.name.clone(),
                             event.server.clone(),
@@ -234,5 +466,5 @@ pub fn spawn_webhook_dispatcher(
         }
     });
 
-    Some((WebhookDispatcher { tx }, handle))
+    Some((WebhookDispatcher { tx, targets }, handle))
 }

@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/config/servers.schema.json",
+  "title": "dell-multi-fan-controller configuration",
+  "type": "object",
+  "required": ["servers"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "loop_interval_seconds": { "type": "integer", "minimum": 1, "default": 30 },
+    "command_timeout_seconds": { "type": "integer", "minimum": 1, "default": 20 },
+    "max_runtime_minutes": { "type": "integer", "minimum": 0, "default": 0 },
+    "debug_log_path": { "type": ["string", "null"] },
+    "debug_log_max_mb": { "type": "integer", "minimum": 0, "default": 10 },
+    "debug_log_max_files": { "type": "integer", "minimum": 0, "default": 3 },
+    "debug_log_mode": { "type": "string", "enum": ["all", "changes"], "default": "all" },
+    "web_ui_enabled": { "type": "boolean", "default": true },
+    "web_ui_bind": { "type": "string", "default": "0.0.0.0:8080" },
+    "web_ui_control_token_env": { "type": ["string", "null"] },
+    "web_ui_control_token_file": { "type": ["string", "null"] },
+    "override_ttl_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 120 },
+    "config_watch_seconds": { "type": "integer", "minimum": 0, "default": 15 },
+    "defaults": { "$ref": "#/$defs/serverDefaults" },
+    "mqtt": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 1883 },
+        "username": { "type": ["string", "null"] },
+        "password_env": { "type": ["string", "null"] },
+        "password_file": { "type": ["string", "null"] },
+        "password": { "type": ["string", "null"] },
+        "discovery_prefix": { "type": "string", "default": "homeassistant" },
+        "topic_prefix": { "type": "string", "default": "dell_fan_controller" },
+        "client_id": { "type": "string", "default": "dell-multi-fan-controller" },
+        "publish_individual_fans": { "type": "boolean", "default": true },
+        "allow_control": { "type": "boolean", "default": false }
+      }
+    },
+    "ha": {
+      "type": ["object", "null"],
+      "properties": {
+        "role": { "type": "string", "enum": ["standalone", "primary", "standby"], "default": "standalone" },
+        "primary_url": { "type": ["string", "null"] },
+        "check_interval_seconds": { "type": "integer", "minimum": 1, "default": 15 },
+        "failover_after_seconds": { "type": "integer", "minimum": 5, "default": 90 },
+        "failback_delay_seconds": { "type": "integer", "minimum": 5, "default": 60 },
+        "primary_timeout_seconds": { "type": "integer", "minimum": 1, "default": 5 }
+      }
+    },
+    "webhooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "url": { "type": "string" },
+          "format": { "type": "string", "enum": ["generic", "ntfy", "gotify", "discord", "pushover", "slack", "telegram", "apprise"], "default": "generic" },
+          "cooldown_seconds": { "type": "integer", "minimum": 0, "default": 300 },
+          "timeout_seconds": { "type": "integer", "minimum": 1, "default": 5 },
+          "auth_header": { "type": ["string", "null"] },
+          "token_env": { "type": ["string", "null"] },
+          "token_file": { "type": ["string", "null"] },
+          "user_key_env": { "type": ["string", "null"] },
+          "chat_id": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "servers": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/server" }
+    }
+  },
+  "$defs": {
+    "fanBand": {
+      "type": "object",
+      "required": ["temp_gte_c", "fan_pct"],
+      "properties": {
+        "temp_gte_c": { "type": "integer" },
+        "fan_pct": { "type": "integer", "minimum": 1, "maximum": 100 }
+      }
+    },
+    "scheduleRule": {
+      "type": "object",
+      "required": ["start", "end"],
+      "properties": {
+        "name": { "type": "string" },
+        "days": { "type": "array", "items": { "type": "string" } },
+        "start": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$" },
+        "end": { "type": "string", "pattern": "^[0-2][0-9]:[0-5][0-9]$" },
+        "fan_offset_pct": { "type": "integer", "minimum": -50, "maximum": 50, "default": 0 },
+        "min_fan_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+        "max_fan_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 }
+      }
+    },
+    "serverDefaults": {
+      "type": "object",
+      "properties": {
+        "preset": { "type": ["string", "null"], "enum": ["quiet-2u", "balanced-1u", "nvme-storage", "tower-quiet", null] },
+        "ipmi_interface": { "type": "string", "enum": ["lanplus", "open"] },
+        "ipmi_cipher_suite": { "type": ["integer", "null"], "minimum": 0, "maximum": 17 },
+        "ipmi_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+        "ipmi_batch_mode": { "type": "boolean" },
+        "hysteresis_down_c": { "type": "integer" },
+        "min_step_hold_seconds": { "type": "integer", "minimum": 0 },
+        "emergency_threshold_c": { "type": "integer" },
+        "emergency_release_delta_c": { "type": "integer" },
+        "reassert_static_every_loops": { "type": "integer", "minimum": 1 },
+        "force_static_mode": { "type": "boolean" },
+        "shutdown_fan_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+        "max_fan_rpm_guard": { "type": ["integer", "null"], "minimum": 0 },
+        "min_fan_rpm_guard": { "type": ["integer", "null"], "minimum": 0 },
+        "detect_failed_fans": { "type": "boolean", "default": true },
+        "failed_fan_boost_pct": { "type": "integer", "minimum": 0, "maximum": 100, "default": 20 },
+        "max_step_down_bands": { "type": ["integer", "null"], "minimum": 1 },
+        "auto_damp_hunting": { "type": "boolean", "default": true },
+        "predictive_lead_seconds": { "type": "integer", "minimum": 0, "maximum": 180 },
+        "inlet_temp_boost_threshold_c": { "type": ["integer", "null"] },
+        "inlet_boost_release_delta_c": { "type": "integer", "minimum": 0, "default": 2 },
+        "inlet_fan_offset_pct": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "exhaust_temp_boost_threshold_c": { "type": ["integer", "null"] },
+        "exhaust_fan_offset_pct": { "type": "integer", "minimum": 1, "maximum": 50 },
+        "exhaust_delta_boost_c": { "type": ["integer", "null"], "minimum": 1 },
+        "exhaust_emergency_threshold_c": { "type": ["integer", "null"] },
+        "curve_interpolation": { "type": "string", "enum": ["step", "linear"], "default": "step" },
+        "min_fan_delta_pct": { "type": "integer", "minimum": 1, "maximum": 25, "default": 2 },
+        "control_strategy": { "type": "string", "enum": ["curve", "pid"], "default": "curve" },
+        "pid_profile": { "type": ["string", "null"], "enum": ["gentle", "balanced", "responsive", null] },
+        "schedules": { "type": "array", "items": { "$ref": "#/$defs/scheduleRule" } },
+        "poll_power_watts": { "type": "boolean", "default": false },
+        "fan_curve": { "type": "array", "items": { "$ref": "#/$defs/fanBand" } }
+      }
+    },
+    "server": {
+      "allOf": [
+        { "$ref": "#/$defs/serverDefaults" },
+        {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string", "minLength": 1 },
+            "enabled": { "type": "boolean", "default": true },
+            "monitor_only": { "type": "boolean", "default": false },
+            "idrac_host": { "type": "string" },
+            "idrac_username": { "type": "string" },
+            "idrac_password_env": { "type": ["string", "null"] },
+            "idrac_password_file": { "type": ["string", "null"] },
+            "idrac_password": { "type": ["string", "null"] },
+            "control_sensors": { "type": "array", "items": { "type": "string" } },
+            "extra_sdr_sensors": { "type": "array", "items": { "type": "object" } },
+            "external_sensors": { "type": "array", "items": { "type": "object" } },
+            "fan_zones": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      ]
+    }
+  }
+}

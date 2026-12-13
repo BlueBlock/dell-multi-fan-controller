@@ -1,27 +1,29 @@
 use dell_multi_fan_controller::config::{
-    load_config, load_config_metadata_only, ControlStrategy, ControllerConfig, FanBand, HaRole,
-    MqttConfig, SecretString, ServerConfig,
+    load_config, load_config_metadata_only, ControllerConfig, FanBand, HaRole, MqttConfig,
+    SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, log_line,
+    apply_shutdown_safety_parallel, control_server_full, initial_state, log_line,
     mark_state_for_reinit, DebugLogger, ServerState,
 };
+use dell_multi_fan_controller::external::{spawn_http_sensor_poller, ExternalTempStore};
 use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
-use dell_multi_fan_controller::ipmi::IpmitoolRunner;
-use dell_multi_fan_controller::mqtt::{spawn_mqtt_publisher_with_offline_flag, MqttPublisher};
+use dell_multi_fan_controller::ipmi::{apply_dell_dynamic, IpmitoolRunner};
+use dell_multi_fan_controller::mqtt::{spawn_mqtt_client_full, MqttPublisher};
 use dell_multi_fan_controller::probe::run_probe;
+use dell_multi_fan_controller::schedule::OverrideStore;
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
     build_demo_fixture, spawn_web_server, tick_demo_state, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
-    spawn_webhook_dispatcher, AlertEvent, WebhookDispatcher,
+    send_test_webhooks, spawn_webhook_dispatcher, AlertEvent, WebhookDispatcher,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,13 +80,17 @@ fn print_help() {
         "{name} {ver}\n\n\
 Usage:\n  \
   {name} [--config <path>] [--check-config] [--no-web-ui] [--web-ui-bind <addr>]\n  \
-  {name} --probe [--config <path>] [--server <name>]\n  \
-  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>]\n  \
+  {name} --healthcheck [--config <path>] [--web-ui-bind <addr>]\n  \
+  {name} --test-webhooks [--config <path>]\n  \
+  {name} --probe [--config <path>] [--server <name>] [--generate-config]\n  \
+  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>] [--generate-config]\n  \
   {name} --summarize-log <path> [--config <path>]\n  \
   {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
   --config <path>          Path to servers.json (default: $CONFIG_PATH or /app/config/servers.json)\n  \
   --check-config           Validate configuration and exit without contacting iDRAC hosts\n  \
+  --healthcheck            Probe local /healthz loop-liveness endpoint for Docker HEALTHCHECK\n  \
+  --test-webhooks          Send a test alert to every enabled webhook and exit\n  \
   --no-web-ui              Disable the built-in Web UI (or set WEB_UI_ENABLED=false)\n  \
   --web-ui-bind <addr>     Web UI listen address (default: 0.0.0.0:8080 or $WEB_UI_BIND)\n  \
   --demo-ui                Run the Web UI locally with simulated Dell servers (no iDRAC required)\n  \
@@ -93,10 +99,103 @@ Options:\n  \
   --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
   --probe-user <user>      iDRAC username for --probe-host (default: root)\n  \
   --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
+  --generate-config        Emit a starter servers.json server snippet alongside --probe / --probe-host\n  \
   --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
   -V, --version            Print version and exit\n  \
   -h, --help               Print this help message"
     );
+}
+
+fn local_healthcheck_url(bind_addr: &str) -> String {
+    let trimmed = bind_addr.trim();
+    let target = if let Some(rest) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("[::]:") {
+        format!("[::1]:{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(':') {
+        format!("127.0.0.1:{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    format!("http://{target}/healthz")
+}
+
+fn run_healthcheck(config_path: &Path, cli_bind: Option<String>, cli_no_web_ui: bool) -> ExitCode {
+    let meta = load_config_metadata_only(config_path).ok();
+    let web_ui_enabled = if cli_no_web_ui {
+        false
+    } else if let Some(env_enabled) = parse_env_bool("WEB_UI_ENABLED") {
+        env_enabled
+    } else {
+        meta.as_ref().is_none_or(|(c, _)| c.web_ui_enabled)
+    };
+
+    if !web_ui_enabled {
+        // Headless container: verify ipmitool binary is present on PATH.
+        let ok = std::process::Command::new("ipmitool")
+            .arg("-V")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok();
+        return if ok {
+            ExitCode::SUCCESS
+        } else {
+            eprintln!("Healthcheck failed: headless mode and ipmitool is unavailable");
+            ExitCode::FAILURE
+        };
+    }
+
+    let bind = cli_bind
+        .or_else(|| {
+            std::env::var("WEB_UI_BIND")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .or_else(|| meta.map(|(c, _)| c.web_ui_bind))
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+
+    let url = local_healthcheck_url(&bind);
+    match probe_primary_healthz(&url, Duration::from_secs(3)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Healthcheck failed ({url}): {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_test_webhooks(config_path: &Path) -> ExitCode {
+    let (ctrl, _servers) = match load_config(config_path) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("Fatal config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let results = send_test_webhooks(&ctrl.webhooks);
+    if results.is_empty() {
+        eprintln!(
+            "No enabled webhooks configured in '{}'.",
+            config_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let mut all_ok = true;
+    for (name, res) in results {
+        match res {
+            Ok(code) => println!("[OK] webhook '{name}' delivered (HTTP {code})"),
+            Err(err) => {
+                eprintln!("[FAIL] webhook '{name}': {err}");
+                all_ok = false;
+            }
+        }
+    }
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
 fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
@@ -110,12 +209,9 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
     install_signal_handler(&stop_requested, &wake_pair);
 
     let telemetry = Arc::new(RwLock::new(state));
-    let ctx = Arc::new(WebContext {
-        telemetry: Arc::clone(&telemetry),
-        servers: Arc::new(servers),
-        default_timeout_seconds: 20,
-        demo_mode: true,
-    });
+    let mut ctx = WebContext::read_only(Arc::clone(&telemetry), Arc::new(servers), 20, true);
+    ctx.stop_flag = Some(Arc::clone(&stop_requested));
+    let ctx = Arc::new(ctx);
 
     let (bound_addr, web_handle) =
         match spawn_web_server(&bind_addr, ctx, Arc::clone(&stop_requested)) {
@@ -147,7 +243,12 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> ExitCode {
+fn run_standalone_probe(
+    host: String,
+    user: String,
+    timeout_seconds: u64,
+    generate_config: bool,
+) -> ExitCode {
     let password = match std::env::var("IPMI_PASSWORD") {
         Ok(val) if !val.is_empty() => SecretString::new(val),
         _ => {
@@ -160,33 +261,16 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
 
     let server = ServerConfig {
         name: "probe".to_string(),
-        enabled: true,
-        monitor_only: false,
-        idrac_host: host,
-        idrac_username: user,
+        idrac_host: host.clone(),
+        idrac_username: user.clone(),
         idrac_password: password,
-        hysteresis_down_c: 2,
-        min_step_hold_seconds: 180,
-        emergency_threshold_c: 72,
-        emergency_release_delta_c: 4,
-        reassert_static_every_loops: 10,
-        pre_static_raw_commands: Vec::new(),
-        pre_static_raw_required: false,
-        force_static_mode: false,
-        shutdown_fan_pct: None,
-        max_fan_rpm_guard: None,
         command_timeout_seconds: Some(timeout_seconds),
-        max_step_down_bands: None,
         auto_damp_hunting: false,
-        predictive_lead_seconds: 0,
-        inlet_temp_boost_threshold_c: None,
-        inlet_fan_offset_pct: 5,
-        control_strategy: ControlStrategy::Curve,
-        pid: None,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 20,
         }],
+        ..ServerConfig::default()
     };
 
     eprintln!("Running read-only scrubbed hardware probe (timeout={timeout_seconds}s)...");
@@ -200,14 +284,25 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
         return ExitCode::FAILURE;
     }
 
-    print!("{}", report.to_markdown("Host #1"));
-    eprintln!(
-        "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
-    );
+    if generate_config {
+        println!("{}", report.to_starter_config_json("192.0.2.10", &user));
+        eprintln!(
+            "\nStarter servers.json entry generated (replace '192.0.2.10' with your iDRAC IP and set IDRAC_PW_HOST_01)."
+        );
+    } else {
+        print!("{}", report.to_markdown("Host #1"));
+        eprintln!(
+            "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
+        );
+    }
     ExitCode::SUCCESS
 }
 
-fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode {
+fn run_config_probe(
+    config_path: &Path,
+    server_filter: Option<&str>,
+    generate_config: bool,
+) -> ExitCode {
     let (controller_config, servers) = match load_config(config_path) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -252,7 +347,14 @@ fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode
         if idx > 0 {
             println!("\n---\n");
         }
-        print!("{}", report.to_markdown(&host_label));
+        if generate_config {
+            println!(
+                "{}",
+                report.to_starter_config_json("192.0.2.10", &server.idrac_username)
+            );
+        } else {
+            print!("{}", report.to_markdown(&host_label));
+        }
     }
 
     if !any_succeeded {
@@ -262,9 +364,11 @@ fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode
         return ExitCode::FAILURE;
     }
 
-    eprintln!(
-        "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
-    );
+    if !generate_config {
+        eprintln!(
+            "\nProbe complete. Please review the scrubbed Markdown above before pasting into a GitHub Hardware Compatibility Report."
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -300,7 +404,10 @@ fn run_log_summary(log_path: &Path, config_path: Option<&Path>) -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut check_only = false;
+    let mut healthcheck_only = false;
+    let mut test_webhooks_only = false;
     let mut probe_config = false;
+    let mut generate_config = false;
     let mut probe_server_filter: Option<String> = None;
     let mut probe_host: Option<String> = None;
     let mut probe_user = "root".to_string();
@@ -324,6 +431,15 @@ fn main() -> ExitCode {
             }
             "--check-config" => {
                 check_only = true;
+            }
+            "--healthcheck" => {
+                healthcheck_only = true;
+            }
+            "--test-webhooks" => {
+                test_webhooks_only = true;
+            }
+            "--generate-config" => {
+                generate_config = true;
             }
             "--no-web-ui" => {
                 cli_no_web_ui = true;
@@ -417,15 +533,27 @@ fn main() -> ExitCode {
     }
 
     if let Some(host) = probe_host {
-        return run_standalone_probe(host, probe_user, probe_timeout);
+        return run_standalone_probe(host, probe_user, probe_timeout, generate_config);
     }
 
     let config_path = cli_config_path
         .or_else(|| std::env::var("CONFIG_PATH").ok().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("/app/config/servers.json"));
 
+    if healthcheck_only {
+        return run_healthcheck(&config_path, cli_web_ui_bind, cli_no_web_ui);
+    }
+
+    if test_webhooks_only {
+        return run_test_webhooks(&config_path);
+    }
+
     if probe_config {
-        return run_config_probe(&config_path, probe_server_filter.as_deref());
+        return run_config_probe(
+            &config_path,
+            probe_server_filter.as_deref(),
+            generate_config,
+        );
     }
 
     log_line(&format!("Loading config: {}", config_path.display()));
@@ -527,6 +655,16 @@ fn main() -> ExitCode {
     install_signal_handler(&stop_requested, &wake_pair);
 
     let enabled_servers = Arc::new(enabled_servers);
+    let live_configs: Arc<RwLock<HashMap<String, ServerConfig>>> = Arc::new(RwLock::new(
+        enabled_servers
+            .iter()
+            .map(|s| (s.name.clone(), s.clone()))
+            .collect(),
+    ));
+    let live_loop_interval_secs = Arc::new(AtomicU64::new(controller_config.loop_interval_seconds));
+    let external_store = ExternalTempStore::new();
+    let override_store = OverrideStore::new();
+
     let (telemetry_store, web_handle) = if web_ui_enabled {
         let mut telemetry_state = TelemetryState::new(
             &controller_config,
@@ -538,12 +676,18 @@ fn main() -> ExitCode {
             telemetry_state.seed_from_jsonl_path(Path::new(log_path));
         }
         let store = Arc::new(RwLock::new(telemetry_state));
-        let web_ctx = Arc::new(WebContext {
-            telemetry: Arc::clone(&store),
-            servers: Arc::clone(&enabled_servers),
-            default_timeout_seconds: controller_config.command_timeout_seconds,
-            demo_mode: false,
-        });
+        let mut web_ctx = WebContext::read_only(
+            Arc::clone(&store),
+            Arc::clone(&enabled_servers),
+            controller_config.command_timeout_seconds,
+            false,
+        );
+        web_ctx.live_configs = Some(Arc::clone(&live_configs));
+        web_ctx.control_token = controller_config.web_ui_control_token.clone();
+        web_ctx.override_store = Some(override_store.clone());
+        web_ctx.override_ttl_minutes = controller_config.override_ttl_minutes;
+        web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
+        let web_ctx = Arc::new(web_ctx);
         match spawn_web_server(&web_ui_bind, web_ctx, Arc::clone(&stop_requested)) {
             Ok((bound_addr, handle)) => {
                 log_line(&format!("Web UI listening on http://{bound_addr}"));
@@ -561,12 +705,6 @@ fn main() -> ExitCode {
         (None, None)
     };
 
-    let live_configs: Arc<RwLock<HashMap<String, ServerConfig>>> = Arc::new(RwLock::new(
-        enabled_servers
-            .iter()
-            .map(|s| (s.name.clone(), s.clone()))
-            .collect(),
-    ));
     let mut last_config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
     let mut last_config_check = Instant::now();
     let config_watch_interval = if controller_config.config_watch_seconds > 0 {
@@ -597,6 +735,23 @@ fn main() -> ExitCode {
         None => (None, None),
     };
 
+    // Spawn background HTTP poller for any HTTP-sourced external sensors (GPU/NVMe/HDD).
+    let http_ext_targets: Vec<_> = enabled_servers
+        .iter()
+        .flat_map(|s| {
+            s.external_sensors
+                .iter()
+                .cloned()
+                .map(|ext| (s.name.clone(), ext))
+        })
+        .collect();
+    let ext_http_handle = spawn_http_sensor_poller(
+        http_ext_targets,
+        external_store.clone(),
+        controller_config.loop_interval_seconds,
+        Arc::clone(&stop_requested),
+    );
+
     let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
         controller_config.debug_log_max_bytes(),
@@ -626,11 +781,14 @@ fn main() -> ExitCode {
             &controller_config,
             &enabled_servers,
             &live_configs,
+            &live_loop_interval_secs,
             &states,
             &debug_logger,
             &telemetry_store,
             &active_mqtt_config,
             &webhook_dispatcher,
+            &external_store,
+            &override_store,
         ))
     };
 
@@ -656,7 +814,10 @@ fn main() -> ExitCode {
                         &config_path,
                         &mut last_config_text,
                         &live_configs,
+                        &live_loop_interval_secs,
                         &telemetry_store,
+                        &webhook_dispatcher,
+                        controller_config.command_timeout_seconds,
                     );
                 }
             }
@@ -701,11 +862,14 @@ fn main() -> ExitCode {
                         &controller_config,
                         &enabled_servers,
                         &live_configs,
+                        &live_loop_interval_secs,
                         &states,
                         &debug_logger,
                         &telemetry_store,
                         &active_mqtt_config,
                         &webhook_dispatcher,
+                        &external_store,
+                        &override_store,
                     ));
                 }
                 HaTransition::DemoteToStandby => {
@@ -724,8 +888,6 @@ fn main() -> ExitCode {
                         });
                     }
                     if let Some(workers) = active_workers.take() {
-                        // Do NOT publish MQTT offline or run IPMI shutdown-safety on failback:
-                        // Primary is already healthy and actively managing iDRACs.
                         workers.stop_and_join(false);
                     }
                 }
@@ -753,7 +915,6 @@ fn main() -> ExitCode {
             wait_interruptible(sleep_dur, &stop_requested, &wake_pair);
         }
     } else {
-        // Standalone / Primary coordinator loop: handles zero-downtime config hot-reload and runtime limit.
         while !stop_requested.load(Ordering::SeqCst) {
             if let Some(limit) = max_runtime {
                 if start_instant.elapsed() >= limit {
@@ -773,7 +934,10 @@ fn main() -> ExitCode {
                         &config_path,
                         &mut last_config_text,
                         &live_configs,
+                        &live_loop_interval_secs,
                         &telemetry_store,
+                        &webhook_dispatcher,
+                        controller_config.command_timeout_seconds,
                     );
                 }
             }
@@ -814,6 +978,9 @@ fn main() -> ExitCode {
         log_line("Hot standby exiting cleanly (0 IPMI shutdown writes needed).");
     }
 
+    if let Some(handle) = ext_http_handle {
+        let _ = handle.join();
+    }
     if let Some(handle) = web_handle {
         let _ = handle.join();
     }
@@ -827,7 +994,10 @@ fn try_hot_reload_config(
     config_path: &Path,
     last_config_text: &mut String,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
+    live_loop_interval_secs: &Arc<AtomicU64>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
+    webhook_dispatcher: &Option<WebhookDispatcher>,
+    default_timeout_seconds: u64,
 ) {
     let Ok(new_text) = std::fs::read_to_string(config_path) else {
         return;
@@ -838,26 +1008,70 @@ fn try_hot_reload_config(
     *last_config_text = new_text;
 
     match load_config(config_path) {
-        Ok((_new_ctrl, new_servers)) => {
+        Ok((new_ctrl, new_servers)) => {
+            live_loop_interval_secs.store(new_ctrl.loop_interval_seconds, Ordering::SeqCst);
+            if let Some(ref wh) = webhook_dispatcher {
+                wh.update_targets(new_ctrl.webhooks);
+            }
+
             let mut updated_list = Vec::new();
+            let mut handed_back_to_monitor: Vec<ServerConfig> = Vec::new();
+            let mut added_or_removed_note = false;
+
             if let Ok(mut map) = live_configs.write() {
-                for srv in new_servers {
-                    if srv.enabled && map.contains_key(&srv.name) {
-                        map.insert(srv.name.clone(), srv.clone());
-                        updated_list.push(srv);
+                for srv in &new_servers {
+                    if srv.enabled {
+                        if let Some(prev) = map.get(&srv.name) {
+                            if !prev.monitor_only && srv.monitor_only && !prev.force_static_mode {
+                                handed_back_to_monitor.push(prev.clone());
+                            }
+                            map.insert(srv.name.clone(), srv.clone());
+                            updated_list.push(srv.clone());
+                        } else {
+                            added_or_removed_note = true;
+                        }
+                    } else if map.contains_key(&srv.name) {
+                        added_or_removed_note = true;
                     }
                 }
             }
+
+            // If an active server was switched to `monitor_only: true`, restore Dell auto cleanly
+            // so fans are not left frozen at the last manual static duty.
+            if !handed_back_to_monitor.is_empty() {
+                let runner = IpmitoolRunner::default();
+                for srv in handed_back_to_monitor {
+                    let timeout = srv.effective_timeout(default_timeout_seconds);
+                    match apply_dell_dynamic(&runner, &srv, timeout) {
+                        Ok(()) => log_line(&format!(
+                            "[{}] switched to monitor_only via hot-reload; restored Dell dynamic fan control",
+                            srv.name
+                        )),
+                        Err(err) => log_line(&format!(
+                            "Warning: [{}] switched to monitor_only but failed to restore Dell dynamic ({err})",
+                            srv.name
+                        )),
+                    }
+                }
+            }
+
             if !updated_list.is_empty() {
                 log_line(&format!(
-                    "Config hot-reload applied in-place for {} server(s) (zero downtime).",
-                    updated_list.len()
+                    "Config hot-reload applied in-place for {} server(s) (loop_interval={}s, zero downtime).",
+                    updated_list.len(),
+                    new_ctrl.loop_interval_seconds
                 ));
                 if let Some(ref store) = telemetry_store {
                     if let Ok(mut guard) = store.write() {
+                        guard.loop_interval_seconds = new_ctrl.loop_interval_seconds;
                         guard.apply_hot_reload_configs(&updated_list, now_epoch_seconds());
                     }
                 }
+            }
+            if added_or_removed_note {
+                log_line(
+                    "Note: newly added, enabled, or disabled servers in servers.json require a container restart to spawn/stop worker threads.",
+                );
             }
         }
         Err(err) => {
@@ -900,11 +1114,14 @@ fn spawn_active_workers(
     controller_config: &ControllerConfig,
     enabled_servers: &Arc<Vec<ServerConfig>>,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
+    live_loop_interval_secs: &Arc<AtomicU64>,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     active_mqtt_config: &Option<MqttConfig>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
+    external_store: &ExternalTempStore,
+    override_store: &OverrideStore,
 ) -> ActiveWorkers {
     let cycle_stop = Arc::new(AtomicBool::new(false));
     let cycle_wake = Arc::new((Mutex::new(false), Condvar::new()));
@@ -914,11 +1131,14 @@ fn spawn_active_workers(
         Option<MqttPublisher>,
         Option<std::thread::JoinHandle<()>>,
     ) = if let Some(mqtt_cfg) = active_mqtt_config.clone() {
-        let (publisher, handle) = spawn_mqtt_publisher_with_offline_flag(
+        let (publisher, handle) = spawn_mqtt_client_full(
             mqtt_cfg,
             (**enabled_servers).clone(),
             Arc::clone(&cycle_stop),
             Arc::clone(&mqtt_publish_offline),
+            Some(external_store.clone()),
+            Some(override_store.clone()),
+            controller_config.override_ttl_minutes,
         );
         (Some(publisher), Some(handle))
     } else {
@@ -926,7 +1146,6 @@ fn spawn_active_workers(
     };
 
     let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&cycle_stop)));
-    let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
     let default_timeout = controller_config.command_timeout_seconds;
     let server_count = enabled_servers.len();
     let stagger_step_secs = if server_count > 1 {
@@ -942,10 +1161,13 @@ fn spawn_active_workers(
         let runner = Arc::clone(&loop_runner);
         let logger = Arc::clone(debug_logger);
         let shared_configs = Arc::clone(live_configs);
+        let shared_loop_secs = Arc::clone(live_loop_interval_secs);
         let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
         let webhooks = webhook_dispatcher.clone();
+        let ext_store = external_store.clone();
+        let ov_store = override_store.clone();
         let startup_micro_stagger = Duration::from_millis((idx as u64).saturating_mul(250));
         let steady_phase_offset =
             Duration::from_secs((idx as u64).saturating_mul(stagger_step_secs));
@@ -955,6 +1177,7 @@ fn spawn_active_workers(
             let mut local_state = initial_state(&initial_server);
             let mut consecutive_errors: u32 = 0;
             let mut in_emergency = false;
+            let mut in_failed_fan = false;
             let mut ticks_completed: u64 = 0;
             let mut first_cycle = true;
 
@@ -972,13 +1195,16 @@ fn spawn_active_workers(
 
                 let now = now_epoch_seconds();
                 let mut tmp_logger = DebugLogger::buffered();
-                let cycle_res = control_server_with_snapshot(
+                let cycle_res = control_server_full(
                     runner.as_ref(),
                     &server,
                     &local_state,
                     host_timeout,
                     &mut tmp_logger,
                     now,
+                    Some(&ext_store),
+                    Some(&ov_store),
+                    None,
                 );
 
                 if stop.load(Ordering::SeqCst) {
@@ -1006,8 +1232,40 @@ fn spawn_active_workers(
                             consecutive_errors = 0;
                         }
 
+                        // Webhook alerts for failed/stalled fans
+                        let now_failed_fan = !snapshot.failed_fans.is_empty();
+                        if now_failed_fan && !in_failed_fan {
+                            in_failed_fan = true;
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "failed-fan".to_string(),
+                                    level: "crit".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] Chassis Fan Failure Detected"),
+                                    message: format!(
+                                        "Failed/stalled fan(s): {}. Remaining fans boosted for thermal protection.",
+                                        snapshot.failed_fans.join(", ")
+                                    ),
+                                    bypass_cooldown: false,
+                                });
+                            }
+                        } else if !now_failed_fan && in_failed_fan {
+                            in_failed_fan = false;
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "failed-fan".to_string(),
+                                    level: "info".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] Chassis Fans Recovered"),
+                                    message: "All reported chassis fans are operating normally.".to_string(),
+                                    bypass_cooldown: true,
+                                });
+                            }
+                        }
+
                         // Webhook alerts for emergency enter/exit and RPM-guard reasserts
-                        let now_emerg = snapshot.mode == "dell-dynamic"
+                        let now_emerg = (snapshot.mode == "dell-dynamic"
+                            && snapshot.reason != "override-dell-auto")
                             || snapshot.reason.contains("emergency");
                         if now_emerg && !in_emergency {
                             in_emergency = true;
@@ -1147,6 +1405,8 @@ fn spawn_active_workers(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                let loop_interval =
+                    Duration::from_secs(shared_loop_secs.load(Ordering::SeqCst).max(1));
                 let next_sleep = if first_cycle {
                     first_cycle = false;
                     loop_interval.saturating_add(steady_phase_offset)

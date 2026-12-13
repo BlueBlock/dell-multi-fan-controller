@@ -4,6 +4,43 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-13
+
+### Added
+- **Failed / Stalled Fan Protection (`detect_failed_fans`, `failed_fan_boost_pct`, `min_fan_rpm_guard`):**
+  - Parses full SDR fan health status (`ok`/`nc`/`cr`/`nr`) alongside RPM; flags `0 RPM`, degraded SDR status, or fans below `min_fan_rpm_guard`.
+  - Automatically boosts remaining healthy fans (`+failed_fan_boost_pct` under `force_static_mode: true`) or hands control back to Dell dynamic safety (`force_static_mode: false`), firing critical webhook/recovery alerts and exposing `dmfc_server_failed_fans` + Home Assistant `Failed Fans` entity.
+- **Exhaust Temp & Extra iDRAC SDR + Custom Control Sensors (iDRAC6 R710 Support):**
+  - Added `exhaust_temp_boost_threshold_c`, `exhaust_delta_boost_c`, `exhaust_emergency_threshold_c`, and `exhaust_fan_offset_pct` with hysteresis latching.
+  - Added `extra_sdr_sensors` (match any iDRAC SDR sensor such as PCIe Riser/VRMs/NVMe via `max(duty)` arbitration) and `control_sensors` (override CPU sensor matching to unlock iDRAC6 R710 `CPU1 Temp` / `Ambient Temp`).
+- **External Thermal Sensors (`src/external.rs`) — GPU / NVMe / HDD Cooling:**
+  - Ingest external temperatures via MQTT subscribe or lightweight HTTP/HTTPS pull (`plain`, `json` dot-path, or `prometheus` exposition max) with `max(duty)` curve arbitration, per-sensor emergency thresholds, and `stale_after_seconds` + `stale_fan_pct` failsafe floors.
+- **Smooth Linear Curve Interpolation, Quiet-Hours Schedules, Per-Fan Zones & PID Profiles:**
+  - Added `curve_interpolation: "linear"` with `min_fan_delta_pct` write-throttling.
+  - Added time-of-day `schedules` (`src/schedule.rs`, supporting overnight wraps like `22:00`–`07:00`, always bypassed on thermal emergency or failed-fan safety).
+  - Added per-fan `fan_zones` (`0x30 0x30 0x02 <fan_id> <pct>` offsets after `0xff` base duty) and friendly `pid_profile` presets (`gentle`, `balanced`, `responsive`).
+- **HTTPS Alert Webhooks (`discord`, `pushover`, `slack`, `telegram`, `apprise`) & `--test-webhooks`:**
+  - Routes `https://` webhooks via `curl --config -` (secrets strictly via stdin, never `argv`) while keeping pure-Rust `TcpStream` for LAN `http://`.
+  - Added `--test-webhooks` CLI command to send live test notifications to every enabled target.
+- **Local In-Band IPMI (`-I open`), Cipher/Port, Single-Session Batching & Power Wattage:**
+  - Added `ipmi_interface: "open"` (auto-selected for `idrac_host: "local"` with zero credentials needed), `ipmi_cipher_suite` (`-C`), `ipmi_port` (`-p`), single-session `ipmi_batch_mode` (`ipmitool shell`), and optional `poll_power_watts: true` (`dcmi power reading` / SDR `Pwr Consumption`) surfaced across Web UI, Prometheus (`dmfc_server_power_watts`), MQTT, and `--summarize-log`.
+- **Web UI Overhaul (`web/index.html`) & Opt-In Temporary Overrides:**
+  - Replaced 5s full-card `innerHTML` redraws with keyed non-destructive DOM/SVG patching (preserving open `<details>`, tooltips, and fan animations) and incremental `/api/history?since_epoch=` polling with adaptive cadence.
+  - Added `°C`/`°F` display toggle, Card vs. compact Fleet Table view, Canary countdown banner, first-class PID envelope chart & badge, Exhaust °C history trace, client-side **Interactive Curve Sandbox** modal, secondary **Diagnostics** modal, and opt-in Bearer-token-gated timed overrides (`POST /api/override`, strictly `405` when `web_ui_control_token_*` is unset) + optional HA MQTT `select` Fan Profile (`mqtt.allow_control: true`, TTL-bounded).
+- **Config Presets, `defaults` Inheritance, JSON Schema, `--generate-config`, Multi-Arch Docker & Deploy Templates:**
+  - Added top-level `defaults` inheritance, built-in `preset` profiles (`quiet-2u`, `balanced-1u`, `nvme-storage`, `tower-quiet`), `--probe-host ... --generate-config`, `config/servers.schema.json`, streamlined `config/servers.example.json`, and `config/servers.full.example.json`.
+  - Added `--healthcheck` CLI probe used by `deploy/Dockerfile` `HEALTHCHECK`, multi-arch `linux/amd64,linux/arm64` GHCR publishing, and `deploy/` templates (`grafana-dashboard.json`, `unraid-template.xml`, `dell-multi-fan-controller.service`, `k8s-deployment.yaml`).
+- **Tests:** Expanded test suite to 95 unit & integration tests, including dedicated regression guards for every `v1.9.0` bug class.
+
+### Changed
+- **Deterministic 24h Curve Backtester (`src/advisor.rs`):** Replaced confounded OLS cooling-gain estimation with a deterministic 24-hour curve replay backtester comparing current vs. suggested transitions, reversals, and average fan duty; suppressed stepped-curve advice on PID and `monitor_only` hosts.
+
+### Fixed
+- **Inlet boost hysteresis (`inlet_boost_release_delta_c`):** Prevents 1°C boundary oscillation when `Inlet Temp` hovers at `inlet_temp_boost_threshold_c`.
+- **Unified transition reason matching:** Fixed `DebugLogMode::Changes`, Prometheus `dmfc_server_band_transitions_total`, fleet timeline events, and `--summarize-log` dropping `predictive band up`, `pid-up`/`pid-down`, `linear-up`/`linear-down`, and `+inlet-boost` reasons.
+- **Hot-reload consistency:** Live-updates `WebContext` server configs (`/api/summary`, `/api/probe`, PID metadata), `loop_interval_seconds`, active webhooks, and restores Dell auto when hot-reloading a server into `monitor_only: true`.
+- **Config & API hardening:** Rejects duplicate `server.name`, duplicate `temp_gte_c`, decreasing `fan_pct`, and `pid.target_temp_c >= emergency_threshold_c`; fixes webhook URL errors leaking `ha.primary_url`; adds `"standby"` to `dmfc_server_mode`; omits control MQTT entities on `monitor_only` hosts; bounds HTTP worker concurrency (`16`) and serializes duplicate per-host probes (`429`).
+
 ## [1.9.0] - 2026-12-13
 
 ### Added

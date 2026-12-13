@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dell-multi-fan-controller
+  labels:
+    app: dell-multi-fan-controller
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dell-multi-fan-controller
+  template:
+    metadata:
+      labels:
+        app: dell-multi-fan-controller
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: dell-multi-fan-controller
+          image: ghcr.io/blueblock/dell-multi-fan-controller:latest
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: CONFIG_PATH
+              value: /app/config/servers.json
+          envFrom:
+            - secretRef:
+                name: dell-idrac-credentials
+          volumeMounts:
+            - name: config
+              mountPath: /app/config
+              readOnly: true
+            - name: logs
+              mountPath: /logs
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 250m
+              memory: 64Mi
+      volumes:
+        - name: config
+          configMap:
+            name: dell-fan-controller-config
+        - name: logs
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dell-multi-fan-controller
+spec:
+  selector:
+    app: dell-multi-fan-controller
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

@@ -1,9 +1,10 @@
 use crate::advisor::{
     compute_curve_advice, compute_thermal_health_hints, ThermalHealthSample, ThermalSample,
 };
-use crate::config::ServerConfig;
+use crate::config::{ControlStrategy, ServerConfig};
 use crate::controller::{build_hunting_suggestion, rotated_log_path};
 use crate::probe::sanitize_command_error;
+use crate::telemetry::{is_step_down_reason, is_step_up_reason};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -27,6 +28,7 @@ struct HostStats {
     exhaust_temps: Vec<i32>,
     fan_pcts: Vec<u8>,
     fan_rpms: Vec<u32>,
+    power_watts: Vec<u32>,
     thermal_samples: Vec<ThermalSample>,
     health_samples: Vec<ThermalHealthSample>,
     band_counts: BTreeMap<(usize, u8), usize>,
@@ -315,13 +317,16 @@ impl LogSummary {
             if let Some(rpm) = obj.get("max_fan_rpm").and_then(Value::as_u64) {
                 stats.fan_rpms.push(rpm as u32);
             }
+            if let Some(watts) = obj.get("power_watts").and_then(Value::as_u64) {
+                stats.power_watts.push(watts as u32);
+            }
 
             let band_idx_opt = obj
                 .get("band_index")
                 .and_then(Value::as_u64)
                 .map(|b| b as usize);
 
-            if reason == "band up" {
+            if is_step_up_reason(reason) {
                 stats.band_up_count += 1;
                 if let Some(cur) = band_idx_opt {
                     if stats.last_step_dir == -1 {
@@ -333,7 +338,7 @@ impl LogSummary {
                     stats.last_band_idx = Some(cur);
                 }
                 stats.last_step_dir = 1;
-            } else if reason == "band down" {
+            } else if is_step_down_reason(reason) {
                 stats.band_down_count += 1;
                 if let Some(cur) = band_idx_opt {
                     if stats.last_step_dir == 1 {
@@ -347,7 +352,7 @@ impl LogSummary {
                 stats.last_step_dir = -1;
             } else if reason.starts_with("hold down") {
                 stats.hold_down_count += 1;
-            } else if reason == "startup-init" || mode == "skip" {
+            } else if reason.starts_with("startup-init") || mode == "skip" {
                 // Do not stitch direction reversals across container restarts or power-off gaps.
                 stats.last_step_dir = 0;
                 if let Some(cur) = band_idx_opt {
@@ -501,6 +506,16 @@ impl LogSummary {
                 ));
             }
 
+            if !stats.power_watts.is_empty() {
+                let min = *stats.power_watts.iter().min().unwrap();
+                let max = *stats.power_watts.iter().max().unwrap();
+                let sum: u64 = stats.power_watts.iter().map(|&w| u64::from(w)).sum();
+                let avg = sum as f64 / stats.power_watts.len() as f64;
+                out.push_str(&format!(
+                    "| Power draw (min / avg / max) | `{min} / {avg:.0} / {max} W` |\n"
+                ));
+            }
+
             let transitions = stats.band_up_count + stats.band_down_count;
             let total_rev_count = stats.reversals.len();
             let peak_window = peak_reversals_window_1h(&stats.reversals);
@@ -582,6 +597,21 @@ impl LogSummary {
                         "- **Sanitized profile:** `monitor-only` (read-only telemetry, 0 IPMI fan writes · `emergency_alert={}C`)\n",
                         cfg.emergency_threshold_c
                     ));
+                } else if cfg.control_strategy == ControlStrategy::Pid {
+                    if let Some(ref pid) = cfg.pid {
+                        out.push_str(&format!(
+                            "- **Sanitized PID profile:** `target={}C (+/-{}C)` · `range={}..{}%` · `kp={:.2}` · `ki={:.2}` · `kd={:.2}` · `emergency={}C` · `force_static={}`\n",
+                            pid.target_temp_c,
+                            pid.deadband_c,
+                            pid.min_fan_pct,
+                            pid.max_fan_pct,
+                            pid.kp,
+                            pid.ki,
+                            pid.kd,
+                            cfg.emergency_threshold_c,
+                            cfg.force_static_mode,
+                        ));
+                    }
                 } else {
                     let curve: Vec<String> = cfg
                         .fan_curve
@@ -603,8 +633,9 @@ impl LogSummary {
                         .max_step_down_bands
                         .map_or_else(|| "unlimited".to_string(), |n| format!("{n} band(s)"));
                     out.push_str(&format!(
-                        "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `max_step_down={}` · `auto_damp={}` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
+                        "- **Sanitized curve profile:** `{}` | `interp={}` · `hysteresis={}C` · `dwell={}s` · `max_step_down={}` · `auto_damp={}` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
                         curve.join(", "),
+                        cfg.curve_interpolation.as_str(),
                         cfg.hysteresis_down_c,
                         cfg.min_step_hold_seconds,
                         step_down_desc,

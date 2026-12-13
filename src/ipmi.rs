@@ -1,6 +1,6 @@
-use crate::config::ServerConfig;
+use crate::config::{FanZoneConfig, IpmiInterface, ServerConfig};
 use crate::controller::log_line;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -14,15 +14,53 @@ pub trait IpmiRunner {
         args: &[&str],
         timeout_seconds: u64,
     ) -> Result<String, String>;
+
+    /// Execute multiple `ipmitool` commands in one RMCP+ session when `server.ipmi_batch_mode`
+    /// is enabled, falling back cleanly to sequential `run()` calls on mocks or BMC quirks.
+    fn run_batch(
+        &self,
+        server: &ServerConfig,
+        commands: &[&[&str]],
+        timeout_seconds: u64,
+    ) -> Result<String, String> {
+        let mut combined = String::new();
+        for cmd in commands {
+            let out = self.run(server, cmd, timeout_seconds)?;
+            combined.push_str(&out);
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+        Ok(combined)
+    }
 }
 
 /// Build the `ipmitool` argv list. Password is never placed on argv; `-E` reads `IPMI_PASSWORD`.
+/// Supports remote `lanplus` (with optional `-C <cipher>` and `-p <port>`) and local in-band `open`.
 pub fn build_ipmitool_args(server: &ServerConfig, args: &[&str]) -> Vec<String> {
-    let mut cmd_args = Vec::with_capacity(7 + args.len());
+    if server.ipmi_interface == IpmiInterface::Open {
+        let mut cmd_args = Vec::with_capacity(2 + args.len());
+        cmd_args.push("-I".to_string());
+        cmd_args.push("open".to_string());
+        for arg in args {
+            cmd_args.push((*arg).to_string());
+        }
+        return cmd_args;
+    }
+
+    let mut cmd_args = Vec::with_capacity(11 + args.len());
     cmd_args.push("-I".to_string());
     cmd_args.push("lanplus".to_string());
     cmd_args.push("-H".to_string());
     cmd_args.push(server.idrac_host.clone());
+    if let Some(port) = server.ipmi_port {
+        cmd_args.push("-p".to_string());
+        cmd_args.push(port.to_string());
+    }
+    if let Some(cipher) = server.ipmi_cipher_suite {
+        cmd_args.push("-C".to_string());
+        cmd_args.push(cipher.to_string());
+    }
     cmd_args.push("-U".to_string());
     cmd_args.push(server.idrac_username.clone());
     cmd_args.push("-E".to_string());
@@ -43,25 +81,37 @@ impl IpmitoolRunner {
             stop_flag: Some(stop_flag),
         }
     }
-}
 
-impl IpmiRunner for IpmitoolRunner {
-    fn run(
+    fn execute_with_stdin(
         &self,
         server: &ServerConfig,
-        args: &[&str],
+        cmd_args: &[String],
+        stdin_payload: Option<&str>,
         timeout_seconds: u64,
     ) -> Result<String, String> {
-        let cmd_args = build_ipmitool_args(server, args);
-
-        let mut child = Command::new("ipmitool")
-            .args(&cmd_args)
-            .env("IPMI_PASSWORD", server.idrac_password.expose())
-            .stdin(Stdio::null())
+        let mut cmd = Command::new("ipmitool");
+        cmd.args(cmd_args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if server.ipmi_interface == IpmiInterface::Lanplus {
+            cmd.env("IPMI_PASSWORD", server.idrac_password.expose());
+        }
+        if stdin_payload.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn ipmitool: {e}"))?;
+
+        if let Some(payload) = stdin_payload {
+            if let Some(mut stdin_pipe) = child.stdin.take() {
+                let _ = stdin_pipe.write_all(payload.as_bytes());
+                let _ = stdin_pipe.flush();
+            }
+        }
 
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
@@ -132,7 +182,62 @@ impl IpmiRunner for IpmitoolRunner {
     }
 }
 
-fn parse_sdr_columns(line: &str) -> Option<(&str, &str, &str)> {
+impl IpmiRunner for IpmitoolRunner {
+    fn run(
+        &self,
+        server: &ServerConfig,
+        args: &[&str],
+        timeout_seconds: u64,
+    ) -> Result<String, String> {
+        let cmd_args = build_ipmitool_args(server, args);
+        self.execute_with_stdin(server, &cmd_args, None, timeout_seconds)
+    }
+
+    fn run_batch(
+        &self,
+        server: &ServerConfig,
+        commands: &[&[&str]],
+        timeout_seconds: u64,
+    ) -> Result<String, String> {
+        if !server.ipmi_batch_mode || commands.len() <= 1 {
+            let mut combined = String::new();
+            for cmd in commands {
+                let out = self.run(server, cmd, timeout_seconds)?;
+                combined.push_str(&out);
+                if !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+            }
+            return Ok(combined);
+        }
+
+        let mut script = String::new();
+        for cmd in commands {
+            script.push_str(&cmd.join(" "));
+            script.push('\n');
+        }
+        script.push_str("exit\n");
+
+        let cmd_args = build_ipmitool_args(server, &["shell"]);
+        match self.execute_with_stdin(server, &cmd_args, Some(&script), timeout_seconds) {
+            Ok(out) if !out.trim().is_empty() => Ok(out),
+            _ => {
+                // Graceful automatic fallback to sequential calls if a BMC quirk rejects shell mode.
+                let mut combined = String::new();
+                for cmd in commands {
+                    let out = self.run(server, cmd, timeout_seconds)?;
+                    combined.push_str(&out);
+                    if !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                }
+                Ok(combined)
+            }
+        }
+    }
+}
+
+fn parse_sdr_columns_with_status(line: &str) -> Option<(&str, &str, &str, &str)> {
     let mut parts = line.splitn(5, '|');
     let name = parts.next()?.trim();
     let sensor_id = parts.next()?.trim();
@@ -165,7 +270,7 @@ fn parse_sdr_columns(line: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
 
-    Some((name, entity, reading))
+    Some((name, status, entity, reading))
 }
 
 fn parse_reading_temp(reading: &str) -> Option<i32> {
@@ -227,20 +332,38 @@ fn parse_reading_rpm(reading: &str) -> Option<u32> {
 /// List of `(sensor_label, temp_c)` temperature readings parsed from IPMI SDR output.
 pub type TempSensorList = Vec<(String, i32)>;
 
-/// Parse CPU-zone temperature sensors as `(sensor_label, temp_c)` pairs alongside all temperature
+/// Parsed fan SDR sensor with RPM and hardware health status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFan {
+    pub name: String,
+    pub rpm: u32,
+    pub status: String,
+    pub degraded: bool,
+}
+
+fn is_degraded_sdr_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "cr" | "nc" | "nr" | "lcr" | "lnr" | "lnc" | "ucr" | "unr" | "unc"
+    )
+}
+
+/// Parse CPU-zone (or custom `control_sensors`) temperature sensors alongside all temperature
 /// SDR readings.
-///
-/// Dell PowerEdge iDRAC SDR tables commonly label every CPU sensor generically as `Temp` with
-/// IPMI entity IDs `3.1`, `3.2`, etc. When `name` is `"Temp"` (case-insensitive) and `entity`
-/// starts with `"3."`, this normalizes labels to `CPU1`, `CPU2`, ... so multi-socket readings
-/// never collide in JSON maps, Prometheus labels, or the Web UI. Any remaining duplicate labels
-/// are deterministically disambiguated (`<label> 1`, `<label> 2`, ...).
-pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSensorList) {
+pub fn parse_temperature_sensors_with_filter(
+    sdr_output: &str,
+    control_sensors: &[String],
+) -> (TempSensorList, TempSensorList) {
     let mut cpu_zone: Vec<(String, i32)> = Vec::new();
     let mut all_temps: Vec<(String, i32)> = Vec::new();
+    let custom_patterns: Vec<String> = control_sensors
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
 
     for line in sdr_output.lines() {
-        let Some((name, entity, reading)) = parse_sdr_columns(line) else {
+        let Some((name, _status, entity, reading)) = parse_sdr_columns_with_status(line) else {
             continue;
         };
         let Some(temp) = parse_reading_temp(reading) else {
@@ -250,8 +373,12 @@ pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSenso
         let lower_name = name.to_ascii_lowercase();
         all_temps.push((name.to_string(), temp));
 
-        // Prefer CPU-like sensors. On Dell, entity 3.x commonly maps to CPU zone.
-        if lower_name.contains("cpu") || entity.starts_with("3.") {
+        if !custom_patterns.is_empty() {
+            if custom_patterns.iter().any(|p| lower_name.contains(p)) {
+                cpu_zone.push((name.to_string(), temp));
+            }
+        } else if lower_name.contains("cpu") || entity.starts_with("3.") {
+            // Prefer CPU-like sensors. On Dell, entity 3.x commonly maps to CPU zone.
             let label = if name.eq_ignore_ascii_case("temp") {
                 match entity.strip_prefix("3.") {
                     Some(idx) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
@@ -266,7 +393,7 @@ pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSenso
         }
     }
 
-    if cpu_zone.is_empty() {
+    if cpu_zone.is_empty() && custom_patterns.is_empty() {
         cpu_zone = all_temps
             .iter()
             .filter(|(name, _)| {
@@ -295,23 +422,84 @@ pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSenso
     (cpu_zone, all_temps)
 }
 
+/// Parse CPU-zone temperature sensors as `(sensor_label, temp_c)` pairs alongside all temperature
+/// SDR readings.
+pub fn parse_temperature_sensors(sdr_output: &str) -> (TempSensorList, TempSensorList) {
+    parse_temperature_sensors_with_filter(sdr_output, &[])
+}
+
 pub fn parse_temperatures(sdr_output: &str) -> (Vec<i32>, Vec<(String, i32)>) {
     let (cpu_sensors, all_temps) = parse_temperature_sensors(sdr_output);
     (cpu_sensors.into_iter().map(|(_, t)| t).collect(), all_temps)
 }
 
-pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {
+/// Parse fan sensors including SDR health status (`ok`, `nc`, `cr`, `nr`) and `0 RPM` stall detection.
+pub fn parse_fan_sensors(sdr_output: &str) -> Vec<ParsedFan> {
     let mut fans = Vec::new();
     for line in sdr_output.lines() {
-        let Some((name, _entity, reading)) = parse_sdr_columns(line) else {
+        let Some((name, status, _entity, reading)) = parse_sdr_columns_with_status(line) else {
             continue;
         };
-        let Some(rpm) = parse_reading_rpm(reading) else {
-            continue;
-        };
-        fans.push((name.to_string(), rpm));
+        let status_degraded = is_degraded_sdr_status(status);
+        if let Some(rpm) = parse_reading_rpm(reading) {
+            fans.push(ParsedFan {
+                name: name.to_string(),
+                rpm,
+                status: status.to_string(),
+                degraded: status_degraded || rpm == 0,
+            });
+        } else if status_degraded && name.to_ascii_lowercase().contains("fan") {
+            // A populated fan sensor reporting critical/non-recoverable status with "No Reading".
+            fans.push(ParsedFan {
+                name: name.to_string(),
+                rpm: 0,
+                status: status.to_string(),
+                degraded: true,
+            });
+        }
     }
     fans
+}
+
+pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {
+    parse_fan_sensors(sdr_output)
+        .into_iter()
+        .map(|f| (f.name, f.rpm))
+        .collect()
+}
+
+/// Parse instantaneous system power consumption (Watts) from either:
+/// - `ipmitool dcmi power reading` (`Instantaneous power reading: 129 Watts`), OR
+/// - `ipmitool sdr type current` (`Pwr Consumption | 76h | ok | 7.1 | 129 Watts`).
+pub fn parse_power_watts(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("instantaneous power reading") {
+            if let Some((_, rhs)) = line.split_once(':') {
+                let digits: String = rhs
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(w) = digits.parse::<u32>() {
+                    return Some(w);
+                }
+            }
+        }
+        if lower.contains("watts") && (lower.contains("pwr") || lower.contains("power")) {
+            for part in line.split('|') {
+                let trimmed = part.trim();
+                if trimmed.to_ascii_lowercase().contains("watts") {
+                    let digits: String =
+                        trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(w) = digits.parse::<u32>() {
+                        return Some(w);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Detect IPMI completion codes / messages returned by newer iDRAC9 (`>= 3.34.34.34`) and iDRAC10
@@ -351,6 +539,14 @@ pub fn apply_dell_dynamic<R: IpmiRunner>(
         )
         .map(|_| ())
         .map_err(annotate_manual_fan_write_error)
+}
+
+/// Compute effective per-fan duty percentage for one `FanZoneConfig` given a base chassis duty.
+pub fn compute_zone_fan_pct(zone: &FanZoneConfig, base_fan_pct: u8) -> u8 {
+    let shifted = (i32::from(base_fan_pct) + i32::from(zone.offset_pct)).clamp(1, 100) as u8;
+    let min_b = zone.min_pct.unwrap_or(1);
+    let max_b = zone.max_pct.unwrap_or(100).max(min_b);
+    shifted.clamp(min_b, max_b)
 }
 
 pub fn apply_user_static<R: IpmiRunner>(
@@ -396,5 +592,23 @@ pub fn apply_user_static<R: IpmiRunner>(
             timeout_seconds,
         )
         .map_err(annotate_manual_fan_write_error)?;
+
+    // Optional per-fan-zone overrides (e.g. keep PCIe/GPU fans higher while CPU fans stay quiet).
+    for zone in &server.fan_zones {
+        let zone_pct = compute_zone_fan_pct(zone, fan_pct);
+        if zone_pct == fan_pct {
+            continue;
+        }
+        let id_hex = format!("0x{:02x}", zone.fan_id);
+        let pct_hex = format!("0x{zone_pct:02x}");
+        runner
+            .run(
+                server,
+                &["raw", "0x30", "0x30", "0x02", &id_hex, &pct_hex],
+                timeout_seconds,
+            )
+            .map_err(annotate_manual_fan_write_error)?;
+    }
+
     Ok(())
 }

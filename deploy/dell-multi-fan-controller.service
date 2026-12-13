@@ -1,0 +1,25 @@
+[Unit]
+Description=Dell Multi-Fan Controller (PowerEdge iDRAC IPMI)
+Documentation=https://github.com/BlueBlock/dell-multi-fan-controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dmfc
+Group=dmfc
+EnvironmentFile=-/etc/dell-fan-controller/env
+ExecStart=/usr/local/bin/dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/log/dell-fan-controller
+
+[Install]
+WantedBy=multi-user.target

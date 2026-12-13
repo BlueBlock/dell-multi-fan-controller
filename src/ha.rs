@@ -12,55 +12,65 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-/// Parse an `http://host[:port][/path]` URL into `(host, port, path)`.
-pub fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
+/// Parse an `http://` (or optionally `https://`) URL into `(scheme, host, port, path)`.
+/// Uses `field_name` in error messages so callers (HA, webhooks, external sensors) never leak unrelated field names.
+pub fn parse_url(
+    raw: &str,
+    field_name: &str,
+    allow_https: bool,
+    default_path: &str,
+) -> Result<(String, String, u16, String), String> {
     let trimmed = raw.trim();
-    let rest = if let Some(stripped) = trimmed.strip_prefix("http://") {
-        stripped
-    } else if trimmed.starts_with("https://") {
-        return Err(
-            "ha.primary_url must use plain 'http://' (LAN /healthz peer probe); 'https://' is not supported without TLS crates"
-                .to_string(),
-        );
+    let (scheme, default_port, rest) = if let Some(stripped) = trimmed.strip_prefix("http://") {
+        ("http", 80u16, stripped)
+    } else if let Some(stripped) = trimmed.strip_prefix("https://") {
+        if !allow_https {
+            return Err(format!(
+                "{field_name} must use plain 'http://' (LAN /healthz peer probe); 'https://' is not supported here"
+            ));
+        }
+        ("https", 443u16, stripped)
+    } else if allow_https {
+        return Err(format!(
+            "{field_name} must start with 'http://' or 'https://', got '{trimmed}'"
+        ));
     } else {
         return Err(format!(
-            "ha.primary_url must start with 'http://', got '{trimmed}'"
+            "{field_name} must start with 'http://', got '{trimmed}'"
         ));
     };
 
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/healthz"),
+        None => (rest, default_path),
     };
 
     if authority.is_empty() {
-        return Err("ha.primary_url is missing a host".to_string());
+        return Err(format!("{field_name} is missing a host"));
     }
     if authority.contains('@') {
-        return Err("ha.primary_url must not contain embedded credentials".to_string());
+        return Err(format!(
+            "{field_name} must not contain embedded credentials"
+        ));
     }
 
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         // IPv6 literal: [::1] or [::1]:8080
         let Some(close_idx) = after_open.find(']') else {
-            return Err(format!(
-                "ha.primary_url has unclosed IPv6 host: '{trimmed}'"
-            ));
+            return Err(format!("{field_name} has unclosed IPv6 host: '{trimmed}'"));
         };
         let ipv6_host = &after_open[..close_idx];
         let remainder = &after_open[close_idx + 1..];
         let port = if remainder.is_empty() {
-            80
+            default_port
         } else if let Some(port_str) = remainder.strip_prefix(':') {
             port_str
                 .parse::<u16>()
                 .ok()
                 .filter(|&p| p > 0)
-                .ok_or_else(|| format!("ha.primary_url has invalid port: '{port_str}'"))?
+                .ok_or_else(|| format!("{field_name} has invalid port: '{port_str}'"))?
         } else {
-            return Err(format!(
-                "ha.primary_url has invalid authority: '{authority}'"
-            ));
+            return Err(format!("{field_name} has invalid authority: '{authority}'"));
         };
         (ipv6_host.to_string(), port)
     } else if let Some((h, p_str)) = authority.rsplit_once(':') {
@@ -68,22 +78,28 @@ pub fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
             .parse::<u16>()
             .ok()
             .filter(|&p| p > 0)
-            .ok_or_else(|| format!("ha.primary_url has invalid port: '{p_str}'"))?;
+            .ok_or_else(|| format!("{field_name} has invalid port: '{p_str}'"))?;
         (h.to_string(), port)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
 
     if host.is_empty() || host.chars().any(char::is_whitespace) {
-        return Err(format!("ha.primary_url has invalid host: '{host}'"));
+        return Err(format!("{field_name} has invalid host: '{host}'"));
     }
 
-    let clean_path = if path.is_empty() { "/healthz" } else { path };
+    let clean_path = if path.is_empty() { default_path } else { path };
     if clean_path.contains('\r') || clean_path.contains('\n') || clean_path.contains(' ') {
-        return Err("ha.primary_url path contains invalid characters".to_string());
+        return Err(format!("{field_name} path contains invalid characters"));
     }
 
-    Ok((host, port, clean_path.to_string()))
+    Ok((scheme.to_string(), host, port, clean_path.to_string()))
+}
+
+/// Parse an `http://host[:port][/path]` URL into `(host, port, path)` for HA primary `/healthz` probes.
+pub fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
+    let (_scheme, host, port, path) = parse_url(raw, "ha.primary_url", false, "/healthz")?;
+    Ok((host, port, path))
 }
 
 /// Perform a lightweight HTTP/1.1 `GET` probe against the primary controller's `/healthz` endpoint.

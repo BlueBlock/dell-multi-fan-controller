@@ -1,10 +1,12 @@
 pub mod advisor;
 pub mod config;
 pub mod controller;
+pub mod external;
 pub mod ha;
 pub mod ipmi;
 pub mod mqtt;
 pub mod probe;
+pub mod schedule;
 pub mod summary;
 pub mod telemetry;
 pub mod web;

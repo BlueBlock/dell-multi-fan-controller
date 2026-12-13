@@ -86,7 +86,6 @@ body {
   padding: 20px 24px 48px;
 }
 
-/* Header */
 .topbar {
   display: flex;
   align-items: center;
@@ -121,14 +120,8 @@ body {
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.brand-icon:hover {
-  border-color: var(--accent);
-}
-
-.brand-icon:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
+.brand-icon:hover { border-color: var(--accent); }
+.brand-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 [data-animations="off"] .brand-icon {
   background: var(--surface-2);
@@ -171,6 +164,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .live-dot {
@@ -219,13 +213,13 @@ body {
 .btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 13px;
+  gap: 6px;
+  padding: 7px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
   color: var(--text);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
   transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
@@ -242,10 +236,8 @@ body {
   border-color: transparent;
 }
 .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+.btn-sm { padding: 4px 9px; font-size: 0.74rem; }
 
-.btn-sm { padding: 5px 10px; font-size: 0.76rem; }
-
-/* Warnings Banner */
 .warnings-banner {
   display: none;
   flex-direction: column;
@@ -266,25 +258,10 @@ body {
   border: 1px solid;
 }
 
-.alert-row.crit {
-  background: var(--crit-soft);
-  border-color: rgba(251, 113, 133, 0.35);
-  color: var(--crit);
-}
+.alert-row.crit { background: var(--crit-soft); border-color: rgba(251, 113, 133, 0.35); color: var(--crit); }
+.alert-row.warn { background: var(--warn-soft); border-color: rgba(251, 191, 36, 0.35); color: var(--warn); }
+.alert-row.info { background: var(--accent-soft); border-color: rgba(56, 189, 248, 0.3); color: var(--accent); }
 
-.alert-row.warn {
-  background: var(--warn-soft);
-  border-color: rgba(251, 191, 36, 0.35);
-  color: var(--warn);
-}
-
-.alert-row.info {
-  background: var(--accent-soft);
-  border-color: rgba(56, 189, 248, 0.3);
-  color: var(--accent);
-}
-
-/* KPI Strip */
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -323,7 +300,6 @@ body {
   color: var(--text-muted);
 }
 
-/* Section Headers */
 .section-header {
   display: flex;
   align-items: center;
@@ -368,13 +344,47 @@ body {
   color: #031525;
 }
 
-/* Server Grid */
 .servers-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(560px, 1fr));
   gap: 18px;
   margin-bottom: 24px;
 }
+
+.fleet-table-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  margin-bottom: 24px;
+  overflow-x: auto;
+}
+
+.fleet-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+}
+
+.fleet-table th {
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 0.72rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.fleet-table td {
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+
+.fleet-table tr:last-child td { border-bottom: none; }
 
 .server-card {
   background: var(--surface);
@@ -400,7 +410,7 @@ body {
 .server-name-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
@@ -411,6 +421,13 @@ body {
   letter-spacing: -0.02em;
 }
 
+.server-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
 .server-meta {
   font-size: 0.78rem;
   color: var(--text-muted);
@@ -418,7 +435,6 @@ body {
   font-family: var(--font-mono);
 }
 
-/* Metrics Bar inside server card */
 .metrics-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -465,14 +481,8 @@ body {
   line-height: 1.3;
 }
 
-.socket-row span {
-  white-space: nowrap;
-}
-
-.socket-skew-hi {
-  color: var(--accent);
-  font-weight: 700;
-}
+.socket-row span { white-space: nowrap; }
+.socket-skew-hi { color: var(--accent); font-weight: 700; }
 
 .temp-bar {
   height: 4px;
@@ -488,7 +498,6 @@ body {
   transition: width 0.4s ease;
 }
 
-/* Graphical Fan Array */
 .panel-box {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -500,6 +509,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 0.74rem;
   font-weight: 700;
   text-transform: uppercase;
@@ -527,25 +538,17 @@ body {
   transition: border-color 0.2s ease, transform 0.15s ease;
 }
 
-.fan-tile:hover {
-  border-color: var(--accent);
-  transform: translateY(-1px);
-}
+.fan-tile:hover { border-color: var(--accent); transform: translateY(-1px); }
+.fan-tile.fan-degraded { border-color: var(--crit); background: var(--crit-soft); }
 
-.fan-svg {
-  width: 58px;
-  height: 58px;
-}
+.fan-svg { width: 58px; height: 58px; }
 
 .fan-rotor {
   transform-origin: 32px 32px;
   animation: spin var(--spin-dur, 2s) linear infinite;
 }
 
-.fan-rotor.stopped {
-  animation: none;
-  opacity: 0.4;
-}
+.fan-rotor.stopped { animation: none; opacity: 0.4; }
 
 .fan-rpm {
   font-family: var(--font-mono);
@@ -563,31 +566,20 @@ body {
   white-space: nowrap;
 }
 
-/* Charts Row */
 .charts-row {
   display: grid;
   grid-template-columns: 1fr 1.35fr;
   gap: 12px;
 }
 
-.charts-row.single-chart {
-  grid-template-columns: 1fr;
-}
+.charts-row.single-chart { grid-template-columns: 1fr; }
 
-.chart-wrap {
-  position: relative;
-  width: 100%;
-}
-
-.chart-svg {
-  width: 100%;
-  height: 168px;
-  display: block;
-}
+.chart-wrap { position: relative; width: 100%; }
+.chart-svg { width: 100%; height: 168px; display: block; }
 
 .chart-legend {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   font-size: 0.7rem;
   color: var(--text-muted);
@@ -617,7 +609,6 @@ body {
   display: none;
 }
 
-/* Host warnings inline */
 .host-warnings {
   display: flex;
   flex-direction: column;
@@ -640,7 +631,12 @@ body {
 .host-warn-pill.hint { background: var(--accent-soft); border-color: rgba(56,189,248,0.28); color: var(--text); align-items: flex-start; line-height: 1.4; }
 .host-warn-pill.hint strong { color: var(--accent); white-space: nowrap; }
 
-/* Events Panel */
+.ext-sensors-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .events-card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -660,7 +656,7 @@ body {
 
 .event-row {
   display: grid;
-  grid-template-columns: 148px 135px 150px 1fr;
+  grid-template-columns: 148px 135px 170px 1fr;
   gap: 10px;
   align-items: center;
   padding: 8px 10px;
@@ -674,7 +670,6 @@ body {
 .event-host { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .event-detail { color: var(--text-muted); font-family: var(--font-mono); font-size: 0.75rem; }
 
-/* Modal */
 .modal-backdrop {
   position: fixed;
   inset: 0;
@@ -691,8 +686,8 @@ body {
 
 .modal {
   width: 100%;
-  max-width: 780px;
-  max-height: 90vh;
+  max-width: 820px;
+  max-height: 92vh;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
@@ -720,11 +715,7 @@ body {
   gap: 14px;
 }
 
-.modal-tabs {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
+.modal-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
 
 .privacy-note {
   padding: 10px 14px;
@@ -735,23 +726,11 @@ body {
   font-size: 0.81rem;
 }
 
-.form-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.form-row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
 
-.field-group {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.field-group label {
-  font-size: 0.76rem;
-  font-weight: 600;
-  color: var(--text-muted);
-}
+.field-group { display: flex; flex-direction: column; gap: 5px; }
+.field-group label { font-size: 0.76rem; font-weight: 600; color: var(--text-muted); }
 
 .input, .select, .textarea {
   background: var(--surface-2);
@@ -766,7 +745,7 @@ body {
 .textarea {
   font-family: var(--font-mono);
   font-size: 0.76rem;
-  min-height: 230px;
+  min-height: 190px;
   resize: vertical;
   line-height: 1.45;
 }
@@ -792,6 +771,19 @@ body {
   flex-wrap: wrap;
 }
 
+.sandbox-band-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.sandbox-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
 .empty-note {
   color: var(--text-dim);
   font-size: 0.82rem;
@@ -799,15 +791,8 @@ body {
   padding: 18px 8px;
 }
 
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
-@keyframes pulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.55; transform: scale(0.92); }
-}
+@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+@keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
 @media (max-width: 980px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -815,7 +800,7 @@ body {
   .charts-row { grid-template-columns: 1fr; }
   .metrics-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .event-row { grid-template-columns: 1fr; gap: 4px; }
-  .form-row { grid-template-columns: 1fr; }
+  .form-row, .form-row-3, .sandbox-stats { grid-template-columns: 1fr; }
 }
 </style>
 </head>
@@ -850,10 +835,9 @@ body {
     </div>
 
     <div class="topbar-actions">
-      <button class="btn btn-primary" id="btn-contribute" title="Generate a scrubbed hardware or tuning report and submit to GitHub">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
-        Contribute Report
-      </button>
+      <button class="btn" id="btn-unit" title="Toggle temperature display units (°C / °F)">°C</button>
+      <button class="btn" id="btn-view" title="Toggle detailed Cards or compact Fleet Table view">Table View</button>
+      <button class="btn" id="btn-contribute" title="Run read-only scrubbed hardware probe or history summary">Diagnostics</button>
       <button class="btn" id="btn-refresh" title="Refresh now">Refresh</button>
       <button class="btn" id="btn-theme" title="Toggle Dark / Light theme">Light Mode</button>
     </div>
@@ -898,13 +882,31 @@ body {
     <div class="empty-note">Loading live server telemetry...</div>
   </section>
 
+  <section class="fleet-table-wrap" id="fleet-table-wrap" style="display:none">
+    <table class="fleet-table">
+      <thead>
+        <tr>
+          <th>Server</th>
+          <th>Mode</th>
+          <th>CPU</th>
+          <th>Inlet / Exhaust</th>
+          <th>Fan Duty</th>
+          <th>Peak RPM</th>
+          <th>Power</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody id="fleet-table-body"></tbody>
+    </table>
+  </section>
+
   <section class="events-card">
     <div class="section-header" style="margin:0">
       <h2>Recent Fleet Events &amp; Warnings</h2>
       <div class="range-pills" id="event-filters">
         <button class="range-pill active" data-filter="all">All</button>
         <button class="range-pill" data-filter="alerts">Warnings &amp; Errors</button>
-        <button class="range-pill" data-filter="bands">Band Changes</button>
+        <button class="range-pill" data-filter="bands">Fan Changes</button>
       </div>
     </div>
     <div class="events-list" id="events-list">
@@ -913,11 +915,11 @@ body {
   </section>
 </div>
 
-<!-- Review & Submit to GitHub Modal -->
+<!-- Diagnostics & Scrubbed GitHub Report Modal -->
 <div class="modal-backdrop" id="report-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
   <div class="modal">
     <div class="modal-head">
-      <h3 id="modal-title">Review &amp; Submit Scrubbed Report to GitHub</h3>
+      <h3 id="modal-title">Diagnostics &amp; Scrubbed Hardware Report</h3>
       <button class="btn btn-sm" id="btn-close-modal">Close</button>
     </div>
     <div class="modal-body">
@@ -963,6 +965,104 @@ body {
   </div>
 </div>
 
+<!-- Client-Side Interactive Curve Sandbox Modal (100% Read-Only) -->
+<div class="modal-backdrop" id="sandbox-modal" role="dialog" aria-modal="true" aria-labelledby="sandbox-title">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="sandbox-title">Interactive Curve Sandbox (Client-Side Replay)</h3>
+      <button class="btn btn-sm" id="btn-close-sandbox">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="privacy-note">
+        <strong>100% Read-Only Sandbox:</strong> Simulates your edited curve locally in the browser against this host's real recorded temperature history. Paste the generated JSON into <code>servers.json</code> to hot-reload with zero downtime.
+      </div>
+      <div class="form-row-3">
+        <div class="field-group">
+          <label for="sb-hyst">Hysteresis Down (°C)</label>
+          <input class="input" id="sb-hyst" type="number" min="0" max="15" value="2">
+        </div>
+        <div class="field-group">
+          <label for="sb-dwell">Min Dwell (seconds)</label>
+          <input class="input" id="sb-dwell" type="number" min="0" max="900" value="180">
+        </div>
+        <div class="field-group">
+          <label for="sb-interp">Interpolation</label>
+          <select class="select" id="sb-interp">
+            <option value="step">Step (Multi-band)</option>
+            <option value="linear">Linear (Smooth glide)</option>
+          </select>
+        </div>
+      </div>
+      <div class="panel-box">
+        <div class="panel-title">
+          <span>Simulated Curve Preview</span>
+          <button type="button" class="btn btn-sm" id="sb-add-band">+ Add Band</button>
+        </div>
+        <div id="sb-curve-svg"></div>
+        <div id="sb-bands-list" style="display:flex;flex-direction:column;gap:6px;margin-top:10px"></div>
+      </div>
+      <div class="sandbox-stats">
+        <div class="metric-box">
+          <div class="label">Current Active Curve (Replay)</div>
+          <div class="val" id="sb-cur-stat" style="font-size:0.95rem">--</div>
+          <div class="sub" id="sb-cur-sub">--</div>
+        </div>
+        <div class="metric-box">
+          <div class="label">Simulated Sandbox Curve</div>
+          <div class="val" id="sb-sim-stat" style="font-size:0.95rem;color:var(--ok)">--</div>
+          <div class="sub" id="sb-sim-sub">--</div>
+        </div>
+      </div>
+      <div class="field-group">
+        <label for="sb-json-out">Copy-Paste <code>servers.json</code> Snippet (Always °C)</label>
+        <textarea class="textarea" id="sb-json-out" style="min-height:110px" readonly></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="sb-status" style="font-size:0.78rem;color:var(--text-muted)">Ready</span>
+      <button class="btn btn-primary" id="sb-copy-json">Copy JSON Snippet</button>
+    </div>
+  </div>
+</div>
+
+<!-- Opt-In Token-Gated Temporary Override Modal -->
+<div class="modal-backdrop" id="override-modal" role="dialog" aria-modal="true" aria-labelledby="override-title">
+  <div class="modal" style="max-width:520px">
+    <div class="modal-head">
+      <h3 id="override-title">Temporary Fan Profile Override</h3>
+      <button class="btn btn-sm" id="btn-close-override">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="privacy-note">
+        <strong>Thermal Safety Active:</strong> Temporary overrides expire automatically after the TTL, and thermal emergency / failed-fan guards ALWAYS override quiet profiles.
+      </div>
+      <div class="field-group">
+        <label for="ov-token">Control Bearer Token (kept in sessionStorage only)</label>
+        <input class="input" id="ov-token" type="password" placeholder="Enter web_ui_control_token">
+      </div>
+      <div class="form-row">
+        <div class="field-group">
+          <label for="ov-profile">Profile</label>
+          <select class="select" id="ov-profile">
+            <option value="Normal">Normal (Resume Automatic Curve)</option>
+            <option value="Quiet">Quiet (Reduced Duty)</option>
+            <option value="Turbo">Turbo (High Cooling Boost)</option>
+            <option value="Dell Auto">Dell Auto (iDRAC Dynamic)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="ov-ttl">Auto-Revert TTL (minutes)</label>
+          <input class="input" id="ov-ttl" type="number" min="1" max="1440" value="120">
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="ov-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
+      <button class="btn btn-primary" id="btn-apply-override">Apply Temporary Override</button>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const REPO_URL = "https://github.com/BlueBlock/dell-multi-fan-controller";
@@ -971,11 +1071,19 @@ body {
   let latestStatus = null;
   let latestEvents = [];
   let historyCache = {};
+  let lastHistoryEpoch = {};
   let activeReportMode = "probe";
   let refreshTimer = null;
+  let currentPollMs = 5000;
+  let renderedServerKey = "";
+  let openAdvisorDetails = new Set();
+  let sandboxHostIdx = 0;
+  let sandboxBands = [];
+  let overrideTargetServer = "";
 
-  // Theme initialization (Dark Mode default; supports ?theme=light|dark)
   const urlParams = new URLSearchParams(window.location.search);
+
+  // Theme initialization
   const urlTheme = urlParams.get("theme");
   const savedTheme = (urlTheme === "light" || urlTheme === "dark")
     ? urlTheme
@@ -984,7 +1092,7 @@ body {
 
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("dmfc-theme", theme);
+    try { localStorage.setItem("dmfc-theme", theme); } catch (_) {}
     const btn = document.getElementById("btn-theme");
     if (btn) btn.textContent = theme === "dark" ? "Light Mode" : "Dark Mode";
   }
@@ -994,7 +1102,63 @@ body {
     applyTheme(cur === "dark" ? "light" : "dark");
   });
 
-  // Fan animation toggle (spinning ON by default; persisted across reloads & container restarts)
+  // Temperature display unit (°C default, persisted in localStorage, ?unit=f|c)
+  const urlUnit = (urlParams.get("unit") || "").toLowerCase();
+  let tempUnit = (urlUnit === "f" || urlUnit === "c")
+    ? urlUnit
+    : (localStorage.getItem("dmfc-temp-unit") || "c");
+  updateUnitButton();
+
+  function updateUnitButton() {
+    const btn = document.getElementById("btn-unit");
+    if (btn) btn.textContent = tempUnit === "f" ? "°F" : "°C";
+  }
+
+  function fmtTemp(c, withUnit = true) {
+    if (c == null || !Number.isFinite(c)) return "--";
+    if (tempUnit === "f") {
+      const f = Math.round((c * 9) / 5 + 32);
+      return withUnit ? `${f}°F` : `${f}°`;
+    }
+    return withUnit ? `${c}°C` : `${c}°`;
+  }
+
+  function fmtDelta(dc) {
+    if (dc == null || !Number.isFinite(dc)) return "";
+    if (tempUnit === "f") return `Δ${Math.round((dc * 9) / 5)}°F`;
+    return `Δ${dc}°`;
+  }
+
+  document.getElementById("btn-unit").addEventListener("click", () => {
+    tempUnit = tempUnit === "c" ? "f" : "c";
+    try { localStorage.setItem("dmfc-temp-unit", tempUnit); } catch (_) {}
+    updateUnitButton();
+    if (latestStatus) renderDashboard(latestStatus);
+  });
+
+  // Compact table / Cards view toggle
+  let viewMode = localStorage.getItem("dmfc-view-mode") || "cards";
+  applyViewMode(viewMode, false);
+
+  function applyViewMode(mode, persist = true) {
+    viewMode = mode === "table" ? "table" : "cards";
+    if (persist) {
+      try { localStorage.setItem("dmfc-view-mode", viewMode); } catch (_) {}
+    }
+    const grid = document.getElementById("servers-grid");
+    const tbl = document.getElementById("fleet-table-wrap");
+    const btn = document.getElementById("btn-view");
+    if (grid) grid.style.display = viewMode === "cards" ? "grid" : "none";
+    if (tbl) tbl.style.display = viewMode === "table" ? "block" : "none";
+    if (btn) btn.textContent = viewMode === "cards" ? "Table View" : "Card View";
+  }
+
+  document.getElementById("btn-view").addEventListener("click", () => {
+    applyViewMode(viewMode === "cards" ? "table" : "cards", true);
+    if (latestStatus) renderDashboard(latestStatus);
+  });
+
+  // Fan animation toggle
   const urlAnim = urlParams.get("anim");
   const savedAnim = (urlAnim === "on" || urlAnim === "off")
     ? urlAnim
@@ -1011,9 +1175,7 @@ body {
     if (btn) {
       btn.setAttribute("aria-pressed", paused ? "true" : "false");
       btn.setAttribute("aria-label", paused ? "Resume fan animations" : "Pause fan animations");
-      btn.title = paused
-        ? "Resume fan animations"
-        : "Pause fan animations (low-bandwidth / RDP mode)";
+      btn.title = paused ? "Resume fan animations" : "Pause fan animations (low-bandwidth / RDP mode)";
     }
     const note = document.getElementById("anim-paused-note");
     if (note) note.style.display = paused ? "inline" : "none";
@@ -1055,12 +1217,23 @@ body {
       }
       return `<span class="badge badge-accent" title="Read-only IPMI telemetry (0 fan writes)">MONITOR-ONLY</span>`;
     }
-    if (server.mode === "dell-dynamic" || server.reason.includes("emergency"))
+    if (server.mode === "dell-dynamic" && server.reason === "override-dell-auto") {
+      return `<span class="badge badge-purple">OVERRIDE · DELL AUTO</span>`;
+    }
+    if (server.mode === "dell-dynamic" || (server.reason || "").includes("emergency")) {
       return `<span class="badge badge-crit">EMERGENCY · ${esc(server.mode.toUpperCase())}</span>`;
+    }
     if (server.mode === "skip") return `<span class="badge badge-muted">STANDBY</span>`;
     if (server.mode === "standby") return `<span class="badge badge-purple">HOT STANDBY</span>`;
-    if (server.mode === "static")
+    if (server.mode === "static") {
+      if (server.control_strategy === "pid" && server.pid_target_temp_c != null) {
+        return `<span class="badge badge-ok">PID · TARGET ${fmtTemp(server.pid_target_temp_c)}</span>`;
+      }
+      if (server.curve_interpolation === "linear") {
+        return `<span class="badge badge-ok">LINEAR · ${server.fan_pct}%</span>`;
+      }
       return `<span class="badge badge-ok">STATIC · BAND ${server.band_index}</span>`;
+    }
     return `<span class="badge badge-accent">${esc(server.mode.toUpperCase())}</span>`;
   }
 
@@ -1071,11 +1244,11 @@ body {
     return "var(--accent)";
   }
 
-  function fanColor(rpm, guard) {
+  function fanColor(fan, guard) {
+    if (fan.degraded || fan.rpm === 0) return "var(--crit)";
     const ref = guard || 14000;
-    const ratio = rpm / ref;
-    if (rpm === 0) return "var(--text-dim)";
-    if (guard && rpm > guard) return "var(--crit)";
+    const ratio = fan.rpm / ref;
+    if (guard && fan.rpm > guard) return "var(--crit)";
     if (ratio >= 0.8) return "var(--warn)";
     if (ratio >= 0.5) return "var(--accent)";
     return "var(--ok)";
@@ -1083,73 +1256,88 @@ body {
 
   function fanSpinDuration(rpm) {
     if (!rpm || rpm <= 0) return "0s";
-    // Map 1000..15000 RPM smoothly to 2.4s..0.24s per visual revolution
     const clamped = Math.max(800, Math.min(16000, rpm));
     const dur = 2.6 - ((clamped - 800) / (16000 - 800)) * 2.34;
     return `${dur.toFixed(2)}s`;
   }
 
-  function renderFanTile(fan, guard) {
-    const color = fanColor(fan.rpm, guard);
-    const maxScale = guard ? Math.max(guard * 1.15, 10000) : 15000;
-    const pct = Math.min(1, Math.max(0, fan.rpm / maxScale));
-    const circumference = 2 * Math.PI * 28;
-    const dashOffset = (circumference * (1 - pct)).toFixed(1);
-    const stopped = fan.rpm <= 0;
-    const dur = fanSpinDuration(fan.rpm);
-    const guardTitle = guard
-      ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (${Math.round((fan.rpm / guard) * 100)}% of ${guard.toLocaleString()} RPM guard)`
-      : `${fan.name}: ${fan.rpm.toLocaleString()} RPM`;
-
-    return `
-      <div class="fan-tile" title="${esc(guardTitle)}">
-        <svg class="fan-svg" viewBox="0 0 64 64" aria-label="${esc(guardTitle)}">
-          <circle cx="32" cy="32" r="28" fill="none" stroke="var(--fan-track)" stroke-width="4.5"/>
-          <circle cx="32" cy="32" r="28" fill="none" stroke="${color}" stroke-width="4.5"
-            stroke-linecap="round" stroke-dasharray="${circumference.toFixed(1)}" stroke-dashoffset="${dashOffset}"
-            transform="rotate(-90 32 32)"/>
-          <g class="fan-rotor ${stopped ? "stopped" : ""}" style="--spin-dur:${dur}" fill="${color}">
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(51.4 32 32)"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(102.8 32 32)"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(154.3 32 32)"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(205.7 32 32)"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(257.1 32 32)"/>
-            <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(308.6 32 32)"/>
-            <circle cx="32" cy="32" r="6.5" fill="var(--fan-hub)" stroke="${color}" stroke-width="2.2"/>
-            <circle cx="32" cy="32" r="2.2" fill="${color}"/>
-          </g>
-        </svg>
-        <div class="fan-rpm">${fan.rpm.toLocaleString()}</div>
-        <div class="fan-name">${esc(fan.name)}</div>
-      </div>`;
+  function createFanTileElement(fan, guard) {
+    const div = document.createElement("div");
+    div.className = "fan-tile";
+    div.setAttribute("data-fan-name", fan.name);
+    div.innerHTML = `
+      <svg class="fan-svg" viewBox="0 0 64 64">
+        <circle cx="32" cy="32" r="28" fill="none" stroke="var(--fan-track)" stroke-width="4.5"/>
+        <circle class="fan-arc" cx="32" cy="32" r="28" fill="none" stroke-width="4.5" stroke-linecap="round" transform="rotate(-90 32 32)"/>
+        <g class="fan-rotor">
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(51.4 32 32)"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(102.8 32 32)"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(154.3 32 32)"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(205.7 32 32)"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(257.1 32 32)"/>
+          <path d="M32 32 C34 22, 41 14, 34 11 C28 9, 26 20, 32 32 Z" opacity="0.9" transform="rotate(308.6 32 32)"/>
+          <circle class="fan-hub" cx="32" cy="32" r="6.5" fill="var(--fan-hub)" stroke-width="2.2"/>
+          <circle class="fan-pin" cx="32" cy="32" r="2.2"/>
+        </g>
+      </svg>
+      <div class="fan-rpm"></div>
+      <div class="fan-name"></div>`;
+    patchFanTile(div, fan, guard);
+    return div;
   }
 
-  function renderCurveSvg(server) {
+  function patchFanTile(el, fan, guard) {
+    const color = fanColor(fan, guard);
+    const maxScale = guard ? Math.max(guard * 1.15, 10000) : 15000;
+    const pct = Math.min(1, Math.max(0, fan.rpm / maxScale));
+    const circ = 2 * Math.PI * 28;
+    const dashOffset = (circ * (1 - pct)).toFixed(1);
+    const stopped = fan.rpm <= 0;
+    const dur = fanSpinDuration(fan.rpm);
+
+    el.classList.toggle("fan-degraded", Boolean(fan.degraded));
+    el.title = fan.degraded
+      ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (FAILED / ${fan.status || "degraded"})`
+      : (guard
+          ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (${Math.round((fan.rpm / guard) * 100)}% of ${guard.toLocaleString()} RPM guard)`
+          : `${fan.name}: ${fan.rpm.toLocaleString()} RPM`);
+
+    const arc = el.querySelector(".fan-arc");
+    if (arc) {
+      arc.setAttribute("stroke", color);
+      arc.setAttribute("stroke-dasharray", circ.toFixed(1));
+      arc.setAttribute("stroke-dashoffset", dashOffset);
+    }
+    const rotor = el.querySelector(".fan-rotor");
+    if (rotor) {
+      rotor.setAttribute("fill", color);
+      rotor.classList.toggle("stopped", stopped);
+      // Only update --spin-dur when value changes meaningfully so animation stays silky smooth.
+      if (rotor.style.getPropertyValue("--spin-dur") !== dur) {
+        rotor.style.setProperty("--spin-dur", dur);
+      }
+    }
+    const hub = el.querySelector(".fan-hub");
+    if (hub) hub.setAttribute("stroke", color);
+    const pin = el.querySelector(".fan-pin");
+    if (pin) pin.setAttribute("fill", color);
+    const rpmEl = el.querySelector(".fan-rpm");
+    if (rpmEl) rpmEl.textContent = fan.degraded ? `${fan.rpm.toLocaleString()} !` : fan.rpm.toLocaleString();
+    const nameEl = el.querySelector(".fan-name");
+    if (nameEl) nameEl.textContent = fan.name;
+  }
+
+  function renderCurveSvg(server, customBands = null, customInterp = null) {
     const W = 320, H = 168, padL = 34, padR = 14, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const curve = server.fan_curve || [];
-    if (!curve.length) return `<div class="empty-note">No curve bands</div>`;
+    const isPid = !customBands && server.control_strategy === "pid" && server.pid_target_temp_c != null;
 
-    const minT = Math.min(25, curve[0].temp_gte_c > 0 ? curve[0].temp_gte_c - 10 : 25);
-    const maxT = Math.max(server.emergency_threshold_c + 10, curve[curve.length - 1].temp_gte_c + 12, 85);
-    const maxP = Math.max(100, ...curve.map(b => b.fan_pct));
-
+    const minT = 25;
+    const maxT = Math.max(server.emergency_threshold_c + 10, 85);
     const x = t => padL + ((Math.max(minT, Math.min(maxT, t)) - minT) / (maxT - minT)) * plotW;
-    const y = p => padT + plotH - (Math.max(0, Math.min(maxP, p)) / maxP) * plotH;
-
-    // Build stepped SVG path
-    let d = "";
-    for (let i = 0; i < curve.length; i++) {
-      const startT = i === 0 ? minT : curve[i].temp_gte_c;
-      const endT = i + 1 < curve.length ? curve[i + 1].temp_gte_c : maxT;
-      const x1 = x(startT), x2 = x(endT), yp = y(curve[i].fan_pct);
-      d += (i === 0 ? `M ${x1.toFixed(1)} ${yp.toFixed(1)}` : ` L ${x1.toFixed(1)} ${yp.toFixed(1)}`);
-      d += ` L ${x2.toFixed(1)} ${yp.toFixed(1)}`;
-    }
-    const areaD = `${d} L ${x(maxT).toFixed(1)} ${y(0).toFixed(1)} L ${x(minT).toFixed(1)} ${y(0).toFixed(1)} Z`;
-
+    const y = p => padT + plotH - (Math.max(0, Math.min(100, p)) / 100) * plotH;
     const emergX = x(server.emergency_threshold_c);
     const gridYs = [0, 25, 50, 75, 100];
     const gridTs = [30, 45, 60, 75];
@@ -1165,14 +1353,65 @@ body {
         <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4.2" fill="${col}" stroke="var(--surface)" stroke-width="1.8"/>`;
     }
 
+    if (isPid) {
+      const tgt = server.pid_target_temp_c;
+      const db = server.pid_deadband_c ?? 2;
+      const minP = server.pid_min_fan_pct ?? 10;
+      const maxP = server.pid_max_fan_pct ?? 60;
+      const dbX1 = x(tgt - db);
+      const dbX2 = x(tgt + db);
+      const yMin = y(minP);
+      const yMax = y(maxP);
+      return `
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          ${gridYs.map(p => `
+            <line x1="${padL}" y1="${y(p).toFixed(1)}" x2="${W - padR}" y2="${y(p).toFixed(1)}" stroke="var(--chart-grid)"/>
+            <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${p}%</text>
+          `).join("")}
+          ${gridTs.map(t => `
+            <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
+          `).join("")}
+          <rect x="${emergX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - emergX).toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+          <rect x="${dbX1.toFixed(1)}" y="${yMax.toFixed(1)}" width="${Math.max(2, dbX2 - dbX1).toFixed(1)}" height="${Math.max(2, yMin - yMax).toFixed(1)}" fill="var(--ok-soft)"/>
+          <line x1="${x(tgt).toFixed(1)}" y1="${padT}" x2="${x(tgt).toFixed(1)}" y2="${padT + plotH}" stroke="var(--ok)" stroke-width="1.8" stroke-dasharray="4 2"/>
+          <line x1="${padL}" y1="${yMin.toFixed(1)}" x2="${W - padR}" y2="${yMin.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="3 3" opacity="0.7"/>
+          <line x1="${padL}" y1="${yMax.toFixed(1)}" x2="${W - padR}" y2="${yMax.toFixed(1)}" stroke="var(--purple)" stroke-dasharray="3 3" opacity="0.7"/>
+          <line x1="${emergX.toFixed(1)}" y1="${padT}" x2="${emergX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--crit)" stroke-dasharray="4 3" stroke-width="1.2"/>
+          ${liveMarker}
+        </svg>`;
+    }
+
+    const curve = customBands || server.fan_curve || [];
+    if (!curve.length) return `<div class="empty-note">No curve bands</div>`;
+    const interp = customInterp || server.curve_interpolation || "step";
+
+    let d = "";
+    if (interp === "linear" && curve.length >= 2) {
+      d = `M ${x(minT).toFixed(1)} ${y(curve[0].fan_pct).toFixed(1)}`;
+      for (let i = 0; i < curve.length; i++) {
+        const ptT = Math.max(minT, curve[i].temp_gte_c);
+        d += ` L ${x(ptT).toFixed(1)} ${y(curve[i].fan_pct).toFixed(1)}`;
+      }
+      d += ` L ${x(maxT).toFixed(1)} ${y(curve[curve.length - 1].fan_pct).toFixed(1)}`;
+    } else {
+      for (let i = 0; i < curve.length; i++) {
+        const startT = i === 0 ? minT : curve[i].temp_gte_c;
+        const endT = i + 1 < curve.length ? curve[i + 1].temp_gte_c : maxT;
+        const x1 = x(startT), x2 = x(endT), yp = y(curve[i].fan_pct);
+        d += (i === 0 ? `M ${x1.toFixed(1)} ${yp.toFixed(1)}` : ` L ${x1.toFixed(1)} ${yp.toFixed(1)}`);
+        d += ` L ${x2.toFixed(1)} ${yp.toFixed(1)}`;
+      }
+    }
+    const areaD = `${d} L ${x(maxT).toFixed(1)} ${y(0).toFixed(1)} L ${x(minT).toFixed(1)} ${y(0).toFixed(1)} Z`;
+
     return `
       <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
         ${gridYs.map(p => `
           <line x1="${padL}" y1="${y(p).toFixed(1)}" x2="${W - padR}" y2="${y(p).toFixed(1)}" stroke="var(--chart-grid)"/>
           <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${p}%</text>
         `).join("")}
-        ${gridTs.filter(t => t >= minT && t <= maxT).map(t => `
-          <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${t}°C</text>
+        ${gridTs.map(t => `
+          <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
         `).join("")}
         <rect x="${emergX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - emergX).toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
         <line x1="${emergX.toFixed(1)}" y1="${padT}" x2="${emergX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--crit)" stroke-dasharray="4 3" stroke-width="1.2"/>
@@ -1182,16 +1421,16 @@ body {
       </svg>`;
   }
 
-  function renderHistorySvg(serverIndex, points, monitorOnly = false) {
+  function renderHistorySvgInner(points, monitorOnly = false) {
     const W = monitorOnly ? 560 : 430, H = 168, padL = 34, padR = monitorOnly ? 38 : 34, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
+    const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
     if (valid.length < 2) {
       return `<div class="empty-note" style="height:168px;display:grid;place-items:center">Collecting history points (${valid.length} sample${valid.length === 1 ? "" : "s"})...</div>`;
     }
 
-    const temps = valid.flatMap(p => [p.cpu_temp_c, p.inlet_temp_c].filter(v => v != null));
+    const temps = valid.flatMap(p => [p.cpu_temp_c, p.inlet_temp_c, p.exhaust_temp_c].filter(v => v != null));
     const minT = Math.min(20, Math.floor((Math.min(...temps, 30) - 5) / 5) * 5);
     const maxT = Math.max(80, Math.ceil((Math.max(...temps, 70) + 5) / 5) * 5);
     const xIdx = i => padL + (i / (valid.length - 1)) * plotW;
@@ -1219,6 +1458,7 @@ body {
 
     const cpuPath = buildPath(p => p.cpu_temp_c, yT);
     const inletPath = buildPath(p => p.inlet_temp_c, yT);
+    const exhaustPath = buildPath(p => p.exhaust_temp_c, yT);
     const rightPath = monitorOnly
       ? buildPath(p => p.max_fan_rpm, yR)
       : buildPath(p => p.fan_pct, yP);
@@ -1236,214 +1476,93 @@ body {
       : [0, 50, 100].map(p => ({ y: yP(p), label: `${p}%` }));
 
     return `
-      <div class="chart-wrap" data-history-host="${serverIndex}" data-monitor-only="${monitorOnly ? "1" : "0"}">
-        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-          ${tTicks.map(t => `
-            <line x1="${padL}" y1="${yT(t).toFixed(1)}" x2="${W - padR}" y2="${yT(t).toFixed(1)}" stroke="var(--chart-grid)"/>
-            <text x="${padL - 5}" y="${(yT(t) + 3).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="9" font-family="var(--font-mono)">${t}°</text>
-          `).join("")}
-          ${rightTicks.map(t => `
-            <text x="${W - padR + 5}" y="${(t.y + 3).toFixed(1)}" text-anchor="start" fill="var(--purple)" font-size="9" font-family="var(--font-mono)">${t.label}</text>
-          `).join("")}
-          <text x="${padL}" y="${H - 7}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(firstTime)}</text>
-          <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(midTime)}</text>
-          <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(lastTime)}</text>
-          ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.4" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
-          ${rightPath ? `<path d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
-          ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
-        </svg>
-        <div class="chart-tooltip"></div>
-      </div>`;
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${tTicks.map(t => `
+          <line x1="${padL}" y1="${yT(t).toFixed(1)}" x2="${W - padR}" y2="${yT(t).toFixed(1)}" stroke="var(--chart-grid)"/>
+          <text x="${padL - 5}" y="${(yT(t) + 3).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
+        `).join("")}
+        ${rightTicks.map(t => `
+          <text x="${W - padR + 5}" y="${(t.y + 3).toFixed(1)}" text-anchor="start" fill="var(--purple)" font-size="9" font-family="var(--font-mono)">${t.label}</text>
+        `).join("")}
+        <text x="${padL}" y="${H - 7}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(firstTime)}</text>
+        <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(midTime)}</text>
+        <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(lastTime)}</text>
+        ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
+        ${exhaustPath ? `<path d="${exhaustPath}" fill="none" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="2 3" opacity="0.8"/>` : ""}
+        ${rightPath ? `<path d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
+        ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
+      </svg>`;
   }
 
-  function renderServerCard(server, nowEpoch) {
-    const hasCrit = (server.warnings || []).some(w => w.level === "crit");
-    const hasWarn = (server.warnings || []).some(w => w.level === "warn");
-    const cardState = hasCrit ? "state-crit" : hasWarn ? "state-warn" : "";
-
-    const tempPct = server.cpu_temp_c != null
-      ? Math.min(100, Math.max(5, Math.round((server.cpu_temp_c / (server.emergency_threshold_c + 5)) * 100)))
-      : 0;
-    const tCol = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
-
-    const dwellElapsed = server.last_change_epoch > 0 ? Math.max(0, Math.floor(nowEpoch - server.last_change_epoch)) : 0;
-    const effDwell = server.effective_dwell_seconds || server.min_step_hold_seconds;
-    const effHyst = server.effective_hysteresis_c != null ? server.effective_hysteresis_c : server.hysteresis_down_c;
-    const dwellLeft = Math.max(0, effDwell - dwellElapsed);
-    const dwellText = server.mode === "static"
-      ? (dwellLeft > 0 ? `Dwell ${dwellLeft}s left` : `Dwell ready`)
-      : `Hold ${effDwell}s`;
-
-    const ambientLine = [
-      server.inlet_temp_c != null ? `Inlet ${server.inlet_temp_c}°C` : null,
-      server.exhaust_temp_c != null ? `Exhaust ${server.exhaust_temp_c}°C` : null,
-    ].filter(Boolean).join(" · ") || "No ambient sensors";
-
-    const fansHtml = (server.fans && server.fans.length)
-      ? `<div class="fans-grid">${server.fans.map(f => renderFanTile(f, server.max_fan_rpm_guard)).join("")}</div>`
-      : `<div class="empty-note">No fan RPM sensors reported on last sweep</div>`;
-
-    const warnItems = (server.warnings || []).map(w => `
-      <div class="host-warn-pill ${esc(w.level)}">
-        <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
-      </div>`);
-    if (server.tuning_suggestion) {
-      warnItems.push(`
-        <div class="host-warn-pill info">
-          <strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span>
-        </div>`);
-    }
-    (server.thermal_health_hints || []).forEach(h => {
-      warnItems.push(`
-        <div class="host-warn-pill hint" title="Informational thermal maintenance hint (not an alarm)">
-          <strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span>
-        </div>`);
-    });
-    if (server.curve_advice) {
-      warnItems.push(`
-        <details class="host-warn-pill info" style="display:block;cursor:pointer">
-          <summary style="font-weight:600">Learned Curve Advisor (${server.curve_advice.samples} samples · click for suggested JSON)</summary>
-          <div style="margin-top:6px;line-height:1.45">${esc(server.curve_advice.summary)}</div>
-          <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <code style="font-family:var(--font-mono);font-size:0.72rem;word-break:break-all">${esc(server.curve_advice.suggested_json)}</code>
-            <button type="button" class="btn btn-sm" data-copy-curve="${esc(server.curve_advice.suggested_json)}">Copy JSON</button>
-          </div>
-        </details>`);
-    }
-    const warningsHtml = warnItems.length
-      ? `<div class="host-warnings">${warnItems.join("")}</div>`
-      : "";
-
-    const cpuSocketEntries = Object.entries(server.cpu_temps_c || {});
-    const cpuSocketsHtml = cpuSocketEntries.length >= 2
-      ? `<div class="socket-row" title="Individual CPU socket temperatures">${cpuSocketEntries.map(([k, v]) => `<span>${esc(k)} ${v}°</span>`).join("")}${server.cpu_socket_skew_c != null ? `<span class="${server.cpu_socket_skew_c >= 10 ? "socket-skew-hi" : ""}">Δ${server.cpu_socket_skew_c}°</span>` : ""}</div>`
-      : "";
-    const cpuBoxTitle = cpuSocketEntries.length
-      ? `CPU sensors: ${cpuSocketEntries.map(([k, v]) => `${k} ${v}°C`).join(", ")}`
-      : "Max CPU-zone temperature";
-
+  function createServerCardSkeleton(server, controlEnabled) {
     const isMonitorOnly = Boolean(server.monitor_only || server.mode === "monitor-only");
-    const histPoints = historyCache[server.index] || [];
-
-    const fanControlMetricHtml = isMonitorOnly
-      ? `<div class="metric-box">
-            <div class="label">Fan Control</div>
-            <div class="val" style="font-size:0.98rem;margin-top:5px;color:var(--accent)">iDRAC Auto</div>
-            <div class="sub">Read-only (0 IPMI writes)</div>
-          </div>`
-      : `<div class="metric-box">
-            <div class="label">Target Fan Duty</div>
-            <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
-            <div class="sub">Band ${server.band_index} (≥${server.band_floor_c}°C)</div>
-          </div>`;
-
-    const dampingMetricHtml = isMonitorOnly
-      ? `<div class="metric-box">
-            <div class="label">Telemetry Mode</div>
-            <div class="val" style="font-size:0.95rem;margin-top:5px">Monitor Only</div>
-            <div class="sub">Alert ≥${server.emergency_threshold_c}°C · iDRAC9/10 safe</div>
-          </div>`
-      : `<div class="metric-box">
-            <div class="label">Damping &amp; Guard</div>
-            <div class="val" style="font-size:0.95rem;margin-top:5px">${esc(dwellText)}</div>
-            <div class="sub">Hyst -${effHyst}°C${server.adaptive_damping_level > 0 ? " (auto)" : ""} · ${server.max_fan_rpm_guard ? `Guard ${server.max_fan_rpm_guard}` : "No RPM guard"}</div>
-          </div>`;
-
-    const chartsHtml = isMonitorOnly
-      ? `<div class="charts-row single-chart">
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})</span>
-              <span class="chart-legend">
-                <span><span class="legend-dot" style="background:var(--accent)"></span>CPU °C</span>
-                <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
-                <span><span class="legend-dot" style="background:var(--purple)"></span>Max RPM</span>
-              </span>
-            </div>
-            ${renderHistorySvg(server.index, histPoints, true)}
-          </div>
-        </div>`
-      : `<div class="charts-row">
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>Fan Curve</span>
-              <span style="font-family:var(--font-mono)">${server.fan_curve.length} bands</span>
-            </div>
-            ${renderCurveSvg(server)}
-          </div>
-          <div class="panel-box">
-            <div class="panel-title">
-              <span>History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})</span>
-              <span class="chart-legend">
-                <span><span class="legend-dot" style="background:var(--accent)"></span>CPU °C</span>
-                <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
-                <span><span class="legend-dot" style="background:var(--purple)"></span>Fan %</span>
-              </span>
-            </div>
-            ${renderHistorySvg(server.index, histPoints, false)}
-          </div>
-        </div>`;
-
-    return `
-      <article class="server-card ${cardState}" id="server-${server.index}">
-        <div class="server-head">
-          <div>
-            <div class="server-name-row">
-              <h3 class="server-name">${esc(server.name)}</h3>
-              ${statusBadge(server)}
-              ${!isMonitorOnly && server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
-              ${!isMonitorOnly && server.control_strategy === "pid" ? `<span class="badge badge-accent" title="Smooth bounded Target-Temp PID control">PID</span>` : ""}
-              ${!isMonitorOnly && server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
-              ${!isMonitorOnly && server.adaptive_damping_level > 0 ? `<span class="badge badge-accent" title="Adaptive anti-hunting active">DAMP L${server.adaptive_damping_level}</span>` : ""}
-            </div>
-            <div class="server-meta">
-              reason=${esc(server.reason)} · updated=${esc(server.last_updated_ts || "pending")}
-            </div>
-          </div>
+    const article = document.createElement("article");
+    article.className = "server-card";
+    article.id = `server-${server.index}`;
+    article.innerHTML = `
+      <div class="server-head">
+        <div>
+          <div class="server-name-row" data-slot="badges"></div>
+          <div class="server-meta" data-slot="meta"></div>
+        </div>
+        <div class="server-actions">
+          ${!isMonitorOnly ? `<button class="btn btn-sm" data-sandbox-idx="${server.index}" title="Open read-only interactive Curve Sandbox">Sandbox</button>` : ""}
+          ${!isMonitorOnly && controlEnabled ? `<button class="btn btn-sm" data-override-srv="${esc(server.name)}" title="Apply temporary timed override">Override</button>` : ""}
           <button class="btn btn-sm" data-probe-idx="${server.index}" title="Run read-only scrubbed hardware probe">Probe</button>
         </div>
-
-        ${warningsHtml}
-
-        <div class="metrics-strip">
-          <div class="metric-box" title="${esc(cpuBoxTitle)}">
-            <div class="label">CPU Max Temp</div>
-            <div class="val" style="color:${tCol}">${server.cpu_temp_c != null ? `${server.cpu_temp_c}°C` : "--"}</div>
-            ${cpuSocketsHtml}
-            <div class="sub">${isMonitorOnly ? "Alert" : "Emerg"} ${server.emergency_threshold_c}°C${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${(server.temp_slope_c_per_min > 0 ? "+" : "")}${Number(server.temp_slope_c_per_min).toFixed(1)}°C/m` : ""}</div>
-            <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
-          </div>
-          ${fanControlMetricHtml}
-          <div class="metric-box">
-            <div class="label">Ambient Air</div>
-            <div class="val" style="font-size:0.98rem;margin-top:5px">${server.inlet_temp_c != null ? `${server.inlet_temp_c}°C` : "--"}</div>
-            <div class="sub">${esc(ambientLine)}</div>
-          </div>
-          ${dampingMetricHtml}
+      </div>
+      <div class="host-warnings" data-slot="warnings"></div>
+      <div class="ext-sensors-row" data-slot="ext-sensors" style="display:none"></div>
+      <div class="metrics-strip" data-slot="metrics"></div>
+      <div class="panel-box">
+        <div class="panel-title">
+          <span data-slot="fans-title">Chassis Fan Array</span>
+          <span style="font-family:var(--font-mono)" data-slot="fans-peak">Peak: --</span>
         </div>
-
+        <div class="fans-grid" data-slot="fans-grid"></div>
+      </div>
+      <div class="charts-row ${isMonitorOnly ? "single-chart" : ""}" data-slot="charts">
+        ${isMonitorOnly ? "" : `
         <div class="panel-box">
           <div class="panel-title">
-            <span>Chassis Fan Array (${(server.fans || []).length} sensors)</span>
-            <span style="font-family:var(--font-mono)">Peak: ${server.max_fan_rpm != null ? `${server.max_fan_rpm.toLocaleString()} RPM` : "--"}</span>
+            <span data-slot="curve-title">Fan Curve</span>
+            <span style="font-family:var(--font-mono)" data-slot="curve-sub"></span>
           </div>
-          ${fansHtml}
+          <div data-slot="curve-svg"></div>
+        </div>`}
+        <div class="panel-box">
+          <div class="panel-title">
+            <span data-slot="hist-title">History</span>
+            <span class="chart-legend">
+              <span><span class="legend-dot" style="background:var(--accent)"></span>CPU</span>
+              <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
+              <span><span class="legend-dot" style="background:var(--warn)"></span>Exhaust</span>
+              <span><span class="legend-dot" style="background:var(--purple)"></span>${isMonitorOnly ? "Max RPM" : "Fan %"}</span>
+            </span>
+          </div>
+          <div class="chart-wrap" data-history-host="${server.index}" data-monitor-only="${isMonitorOnly ? "1" : "0"}">
+            <div data-slot="hist-svg"></div>
+            <div class="chart-tooltip"></div>
+          </div>
         </div>
+      </div>`;
 
-        ${chartsHtml}
-      </article>`;
-  }
+    // Bind static card event listeners ONCE so they survive every poll without re-binding.
+    const probeBtn = article.querySelector("[data-probe-idx]");
+    if (probeBtn) probeBtn.addEventListener("click", () => openReportModal("probe", server.index));
+    const sbBtn = article.querySelector("[data-sandbox-idx]");
+    if (sbBtn) sbBtn.addEventListener("click", () => openSandboxModal(server.index));
+    const ovBtn = article.querySelector("[data-override-srv]");
+    if (ovBtn) ovBtn.addEventListener("click", () => openOverrideModal(server.name));
 
-  function attachHistoryTooltips() {
-    document.querySelectorAll("[data-history-host]").forEach(wrap => {
-      const idx = Number(wrap.getAttribute("data-history-host"));
-      const monitorOnly = wrap.getAttribute("data-monitor-only") === "1";
-      const points = (historyCache[idx] || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
-      const tip = wrap.querySelector(".chart-tooltip");
-      if (!tip || points.length < 2) return;
-
-      wrap.addEventListener("mousemove", (ev) => {
-        const rect = wrap.getBoundingClientRect();
+    const histWrap = article.querySelector("[data-history-host]");
+    if (histWrap) {
+      const tip = histWrap.querySelector(".chart-tooltip");
+      histWrap.addEventListener("mousemove", (ev) => {
+        const monitorOnly = histWrap.getAttribute("data-monitor-only") === "1";
+        const points = (historyCache[server.index] || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
+        if (!tip || points.length < 2) return;
+        const rect = histWrap.getBoundingClientRect();
         const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
         const p = points[Math.round(rel * (points.length - 1))];
         if (!p) return;
@@ -1451,21 +1570,262 @@ body {
         const sockEntries = Object.entries(p.cpu_temps_c || {});
         const cpuTip = p.cpu_temp_c != null
           ? (sockEntries.length >= 2
-              ? `CPU: ${p.cpu_temp_c}°C (${sockEntries.map(([k, v]) => `${esc(k)} ${v}`).join(" / ")})`
-              : `CPU: ${p.cpu_temp_c}°C`)
+              ? `CPU: ${fmtTemp(p.cpu_temp_c)} (${sockEntries.map(([k, v]) => `${esc(k)} ${fmtTemp(v, false)}`).join(" / ")})`
+              : `CPU: ${fmtTemp(p.cpu_temp_c)}`)
           : null;
         tip.innerHTML = [
           `<strong>${esc(p.ts || "")}</strong>`,
           cpuTip,
-          p.inlet_temp_c != null ? `Inlet: ${p.inlet_temp_c}°C` : null,
+          p.inlet_temp_c != null ? `Inlet: ${fmtTemp(p.inlet_temp_c)}` : null,
+          p.exhaust_temp_c != null ? `Exhaust: ${fmtTemp(p.exhaust_temp_c)}` : null,
           p.fan_pct != null ? `Fan: ${p.fan_pct}%` : null,
           p.max_fan_rpm != null ? `RPM: ${p.max_fan_rpm.toLocaleString()}` : null,
+          p.power_watts != null ? `${p.power_watts}W` : null,
         ].filter(Boolean).join(" · ");
         const tipX = Math.min(rect.width - tip.offsetWidth - 6, Math.max(6, ev.clientX - rect.left + 10));
         tip.style.left = `${tipX}px`;
         tip.style.top = `8px`;
       });
-      wrap.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+      histWrap.addEventListener("mouseleave", () => { if (tip) tip.style.display = "none"; });
+    }
+    return article;
+  }
+
+  function patchServerCard(article, server, nowEpoch) {
+    const isMonitorOnly = Boolean(server.monitor_only || server.mode === "monitor-only");
+    const isPid = !isMonitorOnly && server.control_strategy === "pid" && server.pid_target_temp_c != null;
+    const hasCrit = (server.warnings || []).some(w => w.level === "crit");
+    const hasWarn = (server.warnings || []).some(w => w.level === "warn");
+    article.classList.toggle("state-crit", hasCrit);
+    article.classList.toggle("state-warn", !hasCrit && hasWarn);
+
+    const badgesEl = article.querySelector('[data-slot="badges"]');
+    if (badgesEl) {
+      badgesEl.innerHTML = `
+        <h3 class="server-name">${esc(server.name)}</h3>
+        ${statusBadge(server)}
+        ${!isMonitorOnly && server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
+        ${!isMonitorOnly && server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
+        ${!isMonitorOnly && server.exhaust_boost_active ? `<span class="badge badge-warn" title="Exhaust temp/delta boost active">EXHAUST BOOST</span>` : ""}
+        ${!isMonitorOnly && server.adaptive_damping_level > 0 ? `<span class="badge badge-accent" title="Adaptive anti-hunting active">DAMP L${server.adaptive_damping_level}</span>` : ""}
+        ${server.active_schedule ? `<span class="badge badge-accent" title="Active time-of-day schedule">SCHED: ${esc(server.active_schedule)}</span>` : ""}
+        ${server.active_override ? `<span class="badge badge-purple" title="Active temporary override">OVERRIDE: ${esc(server.active_override)}${server.override_remaining_seconds ? ` (${Math.ceil(server.override_remaining_seconds / 60)}m)` : ""}</span>` : ""}
+        ${server.power_watts != null ? `<span class="badge badge-muted" title="Instantaneous power consumption">${server.power_watts} W</span>` : ""}`;
+    }
+
+    const metaEl = article.querySelector('[data-slot="meta"]');
+    if (metaEl) {
+      metaEl.textContent = `reason=${server.reason} · updated=${server.last_updated_ts || "pending"}`;
+    }
+
+    // Warnings & Advisor (preserve open <details> state across refreshes!)
+    const warnContainer = article.querySelector('[data-slot="warnings"]');
+    if (warnContainer) {
+      const warnItems = (server.warnings || []).map(w => `
+        <div class="host-warn-pill ${esc(w.level)}">
+          <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
+        </div>`);
+      if (server.tuning_suggestion) {
+        warnItems.push(`<div class="host-warn-pill info"><strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span></div>`);
+      }
+      (server.thermal_health_hints || []).forEach(h => {
+        warnItems.push(`<div class="host-warn-pill hint" title="Informational thermal maintenance hint (not an alarm)"><strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span></div>`);
+      });
+      if (server.curve_advice) {
+        const isOpen = openAdvisorDetails.has(server.index) ? "open" : "";
+        warnItems.push(`
+          <details class="host-warn-pill info" data-advisor-idx="${server.index}" ${isOpen} style="display:block;cursor:pointer">
+            <summary style="font-weight:600">Learned Curve Advisor (${server.curve_advice.samples} samples · click for backtest &amp; JSON)</summary>
+            <div style="margin-top:6px;line-height:1.45">${esc(server.curve_advice.summary)}</div>
+            <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <code style="font-family:var(--font-mono);font-size:0.72rem;word-break:break-all">${esc(server.curve_advice.suggested_json)}</code>
+              <button type="button" class="btn btn-sm" data-copy-curve="${esc(server.curve_advice.suggested_json)}">Copy JSON</button>
+            </div>
+          </details>`);
+      }
+      const nextHtml = warnItems.join("");
+      if (warnContainer.dataset.lastHtml !== nextHtml) {
+        warnContainer.innerHTML = nextHtml;
+        warnContainer.dataset.lastHtml = nextHtml;
+        warnContainer.style.display = warnItems.length ? "flex" : "none";
+        const det = warnContainer.querySelector("details[data-advisor-idx]");
+        if (det) {
+          det.addEventListener("toggle", () => {
+            if (det.open) openAdvisorDetails.add(server.index);
+            else openAdvisorDetails.delete(server.index);
+          });
+        }
+        warnContainer.querySelectorAll("[data-copy-curve]").forEach(btn => {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const text = btn.dataset.copyCurve || "";
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(() => {
+                const orig = btn.textContent;
+                btn.textContent = "Copied!";
+                setTimeout(() => { btn.textContent = orig; }, 1600);
+              }).catch(() => {});
+            }
+          });
+        });
+      }
+    }
+
+    // External & Extra SDR sensor chips
+    const extEl = article.querySelector('[data-slot="ext-sensors"]');
+    if (extEl) {
+      const chips = [];
+      Object.entries(server.extra_sdr_temps_c || {}).forEach(([k, v]) => {
+        chips.push(`<span class="badge badge-muted">SDR ${esc(k)}: ${fmtTemp(v)}</span>`);
+      });
+      (server.external_sensors || []).forEach(ext => {
+        if (ext.stale) {
+          chips.push(`<span class="badge badge-warn">EXT ${esc(ext.name)}: STALE (floor ${ext.required_fan_pct}%)</span>`);
+        } else {
+          const cls = ext.emergency ? "badge-crit" : "badge-accent";
+          chips.push(`<span class="badge ${cls}">EXT ${esc(ext.name)}: ${fmtTemp(ext.temp_c)}</span>`);
+        }
+      });
+      extEl.style.display = chips.length ? "flex" : "none";
+      extEl.innerHTML = chips.join("");
+    }
+
+    // Metrics strip
+    const metricsEl = article.querySelector('[data-slot="metrics"]');
+    if (metricsEl) {
+      const tempPct = server.cpu_temp_c != null
+        ? Math.min(100, Math.max(5, Math.round((server.cpu_temp_c / (server.emergency_threshold_c + 5)) * 100)))
+        : 0;
+      const tCol = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
+      const dwellElapsed = server.last_change_epoch > 0 ? Math.max(0, Math.floor(nowEpoch - server.last_change_epoch)) : 0;
+      const effDwell = server.effective_dwell_seconds || server.min_step_hold_seconds;
+      const effHyst = server.effective_hysteresis_c != null ? server.effective_hysteresis_c : server.hysteresis_down_c;
+      const dwellLeft = Math.max(0, effDwell - dwellElapsed);
+      const dwellText = server.mode === "static"
+        ? (dwellLeft > 0 ? `Dwell ${dwellLeft}s left` : `Dwell ready`)
+        : `Hold ${effDwell}s`;
+
+      const ambientLine = [
+        server.inlet_temp_c != null ? `Inlet ${fmtTemp(server.inlet_temp_c)}` : null,
+        server.exhaust_temp_c != null ? `Exhaust ${fmtTemp(server.exhaust_temp_c)}` : null,
+      ].filter(Boolean).join(" · ") || "No ambient sensors";
+
+      const cpuSocketEntries = Object.entries(server.cpu_temps_c || {});
+      const cpuSocketsHtml = cpuSocketEntries.length >= 2
+        ? `<div class="socket-row" title="Individual CPU socket temperatures">${cpuSocketEntries.map(([k, v]) => `<span>${esc(k)} ${fmtTemp(v, false)}</span>`).join("")}${server.cpu_socket_skew_c != null ? `<span class="${server.cpu_socket_skew_c >= 10 ? "socket-skew-hi" : ""}">${fmtDelta(server.cpu_socket_skew_c)}</span>` : ""}</div>`
+        : "";
+
+      const fanControlHtml = isMonitorOnly
+        ? `<div class="metric-box">
+            <div class="label">Fan Control</div>
+            <div class="val" style="font-size:0.98rem;margin-top:5px;color:var(--accent)">iDRAC Auto</div>
+            <div class="sub">Read-only (0 IPMI writes)</div>
+          </div>`
+        : isPid
+          ? `<div class="metric-box">
+              <div class="label">PID Fan Duty</div>
+              <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
+              <div class="sub">Target ${fmtTemp(server.pid_target_temp_c)} ±${server.pid_deadband_c ?? 2}° (${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%)</div>
+            </div>`
+          : `<div class="metric-box">
+              <div class="label">Target Fan Duty</div>
+              <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
+              <div class="sub">${server.curve_interpolation === "linear" ? "Linear glide" : `Band ${server.band_index} (≥${fmtTemp(server.band_floor_c)})`}</div>
+            </div>`;
+
+      const dampingHtml = isMonitorOnly
+        ? `<div class="metric-box">
+            <div class="label">Telemetry Mode</div>
+            <div class="val" style="font-size:0.95rem;margin-top:5px">Monitor Only</div>
+            <div class="sub">Alert ≥${fmtTemp(server.emergency_threshold_c)} · iDRAC9/10 safe</div>
+          </div>`
+        : `<div class="metric-box">
+            <div class="label">Damping &amp; Guard</div>
+            <div class="val" style="font-size:0.95rem;margin-top:5px">${esc(dwellText)}</div>
+            <div class="sub">Hyst -${effHyst}°C${server.adaptive_damping_level > 0 ? " (auto)" : ""} · ${server.max_fan_rpm_guard ? `Max ${server.max_fan_rpm_guard}` : "No RPM cap"}</div>
+          </div>`;
+
+      metricsEl.innerHTML = `
+        <div class="metric-box">
+          <div class="label">CPU Max Temp</div>
+          <div class="val" style="color:${tCol}">${fmtTemp(server.cpu_temp_c)}</div>
+          ${cpuSocketsHtml}
+          <div class="sub">${isMonitorOnly ? "Alert" : "Emerg"} ${fmtTemp(server.emergency_threshold_c)}${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${(server.temp_slope_c_per_min > 0 ? "+" : "")}${Number(server.temp_slope_c_per_min).toFixed(1)}°C/m` : ""}</div>
+          <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
+        </div>
+        ${fanControlHtml}
+        <div class="metric-box">
+          <div class="label">Ambient Air</div>
+          <div class="val" style="font-size:0.98rem;margin-top:5px">${fmtTemp(server.inlet_temp_c)}</div>
+          <div class="sub">${esc(ambientLine)}</div>
+        </div>
+        ${dampingHtml}`;
+    }
+
+    // Fan array — keyed patch so SVG rotors NEVER reset rotation on refresh!
+    const fansTitle = article.querySelector('[data-slot="fans-title"]');
+    if (fansTitle) fansTitle.textContent = `Chassis Fan Array (${(server.fans || []).length} sensors)`;
+    const fansPeak = article.querySelector('[data-slot="fans-peak"]');
+    if (fansPeak) fansPeak.textContent = `Peak: ${server.max_fan_rpm != null ? `${server.max_fan_rpm.toLocaleString()} RPM` : "--"}`;
+
+    const fansGrid = article.querySelector('[data-slot="fans-grid"]');
+    if (fansGrid) {
+      const fans = server.fans || [];
+      if (!fans.length) {
+        fansGrid.innerHTML = `<div class="empty-note">No fan RPM sensors reported on last sweep</div>`;
+      } else {
+        const existingMap = new Map();
+        fansGrid.querySelectorAll(".fan-tile[data-fan-name]").forEach(el => {
+          existingMap.set(el.getAttribute("data-fan-name"), el);
+        });
+        if (existingMap.size !== fans.length || fans.some(f => !existingMap.has(f.name))) {
+          fansGrid.innerHTML = "";
+          fans.forEach(f => fansGrid.appendChild(createFanTileElement(f, server.max_fan_rpm_guard)));
+        } else {
+          fans.forEach(f => patchFanTile(existingMap.get(f.name), f, server.max_fan_rpm_guard));
+        }
+      }
+    }
+
+    // Curve & History SVGs
+    if (!isMonitorOnly) {
+      const curveTitle = article.querySelector('[data-slot="curve-title"]');
+      const curveSub = article.querySelector('[data-slot="curve-sub"]');
+      const curveSvg = article.querySelector('[data-slot="curve-svg"]');
+      if (curveTitle) curveTitle.textContent = isPid ? "PID Envelope" : (server.curve_interpolation === "linear" ? "Linear Curve" : "Fan Curve");
+      if (curveSub) curveSub.textContent = isPid ? `${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%` : `${(server.fan_curve || []).length} bands`;
+      if (curveSvg) curveSvg.innerHTML = renderCurveSvg(server);
+    }
+    const histTitle = article.querySelector('[data-slot="hist-title"]');
+    if (histTitle) histTitle.textContent = `History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})`;
+    const histSvg = article.querySelector('[data-slot="hist-svg"]');
+    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(historyCache[server.index] || [], isMonitorOnly);
+  }
+
+  function renderFleetTable(data) {
+    const tbody = document.getElementById("fleet-table-body");
+    if (!tbody) return;
+    tbody.innerHTML = (data.servers || []).map(s => {
+      const isMon = Boolean(s.monitor_only || s.mode === "monitor-only");
+      return `<tr>
+        <td><strong>${esc(s.name)}</strong></td>
+        <td>${statusBadge(s)}</td>
+        <td style="color:${tempColor(s.cpu_temp_c, s.emergency_threshold_c)}">${fmtTemp(s.cpu_temp_c)}</td>
+        <td>${fmtTemp(s.inlet_temp_c)} / ${fmtTemp(s.exhaust_temp_c)}</td>
+        <td>${isMon ? "Auto" : (s.mode === "skip" ? "--" : `${s.fan_pct}%`)}</td>
+        <td>${s.max_fan_rpm != null ? `${s.max_fan_rpm.toLocaleString()} RPM` : "--"}</td>
+        <td>${s.power_watts != null ? `${s.power_watts} W` : "--"}</td>
+        <td>
+          ${!isMon ? `<button class="btn btn-sm" data-tbl-sandbox="${s.index}">Sandbox</button>` : ""}
+          <button class="btn btn-sm" data-tbl-probe="${s.index}">Probe</button>
+        </td>
+      </tr>`;
+    }).join("");
+    tbody.querySelectorAll("[data-tbl-probe]").forEach(b => {
+      b.addEventListener("click", () => openReportModal("probe", Number(b.getAttribute("data-tbl-probe"))));
+    });
+    tbody.querySelectorAll("[data-tbl-sandbox]").forEach(b => {
+      b.addEventListener("click", () => openSandboxModal(Number(b.getAttribute("data-tbl-sandbox"))));
     });
   }
 
@@ -1473,7 +1833,10 @@ body {
     const list = document.getElementById("events-list");
     const filtered = latestEvents.filter(ev => {
       if (eventFilter === "alerts") return ev.level === "crit" || ev.level === "warn";
-      if (eventFilter === "bands") return ev.reason === "band up" || ev.reason === "band down" || ev.reason === "startup-init";
+      if (eventFilter === "bands") {
+        const base = (ev.reason || "").split("+")[0];
+        return ["band up", "band down", "predictive band up", "pid-up", "pid-down", "linear-up", "linear-down", "startup-init"].includes(base);
+      }
       return true;
     });
 
@@ -1515,19 +1878,19 @@ body {
     }
     document.getElementById("demo-badge").style.display = data.demo_mode ? "inline-flex" : "none";
     document.getElementById("live-dot").classList.remove("offline");
-    document.getElementById("conn-label").textContent = data.demo_mode ? "Simulated live feed · 5s" : "Live · 5s refresh";
+    const pollSec = Math.round(currentPollMs / 1000);
+    document.getElementById("conn-label").textContent = data.demo_mode ? `Simulated live feed · ${pollSec}s` : `Live · ${pollSec}s refresh`;
     document.getElementById("uptime-label").textContent = `Uptime ${formatUptime(data.uptime_seconds)}`;
 
     const fleet = data.fleet;
     document.getElementById("kpi-fleet").textContent = `${fleet.active_servers} / ${fleet.total_servers}`;
     const fleetSubParts = [];
-    if (fleet.monitor_only_servers > 0) {
-      fleetSubParts.push(`${fleet.monitor_only_servers} monitor-only`);
-    }
+    if (fleet.monitor_only_servers > 0) fleetSubParts.push(`${fleet.monitor_only_servers} monitor-only`);
     fleetSubParts.push(`${fleet.standby_servers} standby`, `${fleet.error_servers} error`, `${fleet.emergency_servers} emergency`);
+    if (fleet.total_power_watts != null) fleetSubParts.push(`${fleet.total_power_watts} W`);
     document.getElementById("kpi-fleet-sub").textContent = fleetSubParts.join(" · ");
 
-    document.getElementById("kpi-temp").textContent = fleet.peak_cpu_temp_c != null ? `${fleet.peak_cpu_temp_c}°C` : "--";
+    document.getElementById("kpi-temp").textContent = fmtTemp(fleet.peak_cpu_temp_c);
     document.getElementById("kpi-temp-sub").textContent = fleet.peak_cpu_host ? `Hottest: ${fleet.peak_cpu_host}` : "No active CPU readings";
 
     document.getElementById("kpi-rpm").textContent = fleet.peak_fan_rpm != null ? `${fleet.peak_fan_rpm.toLocaleString()} RPM` : "--";
@@ -1538,55 +1901,58 @@ body {
     warnEl.style.color = fleet.warning_count > 0 ? "var(--warn)" : "var(--ok)";
     document.getElementById("kpi-warn-sub").textContent = `Sweep every ${data.loop_interval_seconds}s`;
 
-    // Global warnings banner
+    // Global warnings + Canary countdown banner
     const banner = document.getElementById("warnings-banner");
-    if (data.warnings && data.warnings.length) {
-      banner.classList.add("visible");
-      banner.innerHTML = data.warnings.map(w => `
+    const bannerRows = [];
+    if (data.max_runtime_minutes > 0 && data.canary_remaining_seconds != null) {
+      bannerRows.push(`
+        <div class="alert-row info">
+          <strong>CANARY MODE:</strong>
+          <span>Bounded runtime active (${data.max_runtime_minutes}m) — exiting in ${formatUptime(data.canary_remaining_seconds)}. Set <code>"max_runtime_minutes": 0</code> in <code>servers.json</code> for continuous operation.</span>
+        </div>`);
+    }
+    (data.warnings || []).forEach(w => {
+      bannerRows.push(`
         <div class="alert-row ${esc(w.level)}">
-          <strong>${w.level === "crit" ? "CRITICAL" : "WARNING"}:</strong>
+          <strong>${w.level === "crit" ? "CRITICAL" : w.level === "warn" ? "WARNING" : "INFO"}:</strong>
           <span>${esc(w.message)}</span>
-        </div>`).join("");
+        </div>`);
+    });
+    if (bannerRows.length) {
+      banner.classList.add("visible");
+      banner.innerHTML = bannerRows.join("");
     } else {
       banner.classList.remove("visible");
       banner.innerHTML = "";
     }
 
-    // Update probe host dropdown
+    // Update probe host dropdown without breaking user selection
     const select = document.getElementById("probe-host-select");
     const prevVal = select.value;
-    select.innerHTML = data.servers.map(s => `<option value="${s.index}">${esc(s.name)}</option>`).join("");
-    if (prevVal && data.servers.some(s => String(s.index) === prevVal)) {
-      select.value = prevVal;
+    const optsKey = data.servers.map(s => `${s.index}:${s.name}`).join("|");
+    if (select.dataset.key !== optsKey) {
+      select.innerHTML = data.servers.map(s => `<option value="${s.index}">${esc(s.name)}</option>`).join("");
+      select.dataset.key = optsKey;
+      if (prevVal && data.servers.some(s => String(s.index) === prevVal)) select.value = prevVal;
     }
 
-    // Render server cards
+    // Keyed non-destructive card patching
     const grid = document.getElementById("servers-grid");
-    grid.innerHTML = data.servers.map(s => renderServerCard(s, data.now_epoch)).join("");
-    attachHistoryTooltips();
+    const structuralKey = data.servers.map(s => `${s.index}:${s.name}:${s.monitor_only ? 1 : 0}:${data.web_ui_control_enabled ? 1 : 0}`).join("|");
+    if (renderedServerKey !== structuralKey) {
+      grid.innerHTML = "";
+      data.servers.forEach(s => grid.appendChild(createServerCardSkeleton(s, Boolean(data.web_ui_control_enabled))));
+      renderedServerKey = structuralKey;
+    }
+    data.servers.forEach(s => {
+      const card = document.getElementById(`server-${s.index}`);
+      if (card) patchServerCard(card, s, data.now_epoch);
+    });
 
-    grid.querySelectorAll("[data-probe-idx]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const idx = btn.getAttribute("data-probe-idx");
-        openReportModal("probe", idx);
-      });
-    });
-    grid.querySelectorAll("[data-copy-curve]").forEach(btn => {
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        const text = btn.dataset.copyCurve || "";
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(() => {
-            const orig = btn.textContent;
-            btn.textContent = "Copied!";
-            setTimeout(() => { btn.textContent = orig; }, 1600);
-          }).catch(() => {});
-        }
-      });
-    });
+    if (viewMode === "table") renderFleetTable(data);
   }
 
-  async function refreshAll() {
+  async function refreshAll(forceFullHistory = false) {
     try {
       const [statusRes, eventsRes] = await Promise.all([
         fetch("/api/status", { cache: "no-store" }),
@@ -1597,32 +1963,53 @@ body {
       const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
       latestEvents = eventsData.events || [];
 
+      // Adjust poll interval smoothly to match backend sweep cadence (5s demo, up to 10s prod).
+      const desiredPollMs = status.demo_mode
+        ? 5000
+        : Math.min(10000, Math.max(5000, Math.floor((status.loop_interval_seconds || 30) / 2) * 1000));
+      if (desiredPollMs !== currentPollMs) {
+        currentPollMs = desiredPollMs;
+        if (refreshTimer) clearInterval(refreshTimer);
+        refreshTimer = setInterval(() => refreshAll(false), currentPollMs);
+      }
+
+      const cutoff = (status.now_epoch || Date.now() / 1000) - historyMinutes * 60;
       await Promise.all((status.servers || []).map(async (srv) => {
-        const res = await fetch(`/api/history?server=${srv.index}&minutes=${historyMinutes}`, { cache: "no-store" });
+        const since = !forceFullHistory && lastHistoryEpoch[srv.index] ? `&since_epoch=${lastHistoryEpoch[srv.index]}` : "";
+        const res = await fetch(`/api/history?server=${srv.index}&minutes=${historyMinutes}${since}`, { cache: "no-store" });
         if (res.ok) {
           const hist = await res.json();
-          historyCache[srv.index] = hist.points || [];
+          const pts = hist.points || [];
+          if (hist.incremental && historyCache[srv.index]) {
+            const merged = historyCache[srv.index].concat(pts).filter(p => p.epoch === 0 || p.epoch >= cutoff);
+            historyCache[srv.index] = merged.slice(-2880);
+          } else {
+            historyCache[srv.index] = pts;
+          }
+          const arr = historyCache[srv.index];
+          if (arr && arr.length) {
+            lastHistoryEpoch[srv.index] = arr[arr.length - 1].epoch || 0;
+          }
         }
       }));
 
       renderDashboard(status);
       renderEvents();
-    } catch (err) {
+    } catch (_) {
       document.getElementById("live-dot").classList.add("offline");
       document.getElementById("conn-label").textContent = "Disconnected — retrying...";
     }
   }
 
-  // Range pills
   document.getElementById("range-pills").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-mins]");
     if (!btn) return;
     historyMinutes = Number(btn.getAttribute("data-mins"));
+    lastHistoryEpoch = {};
     document.querySelectorAll("#range-pills .range-pill").forEach(p => p.classList.toggle("active", p === btn));
-    refreshAll();
+    refreshAll(true);
   });
 
-  // Event filters
   document.getElementById("event-filters").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-filter]");
     if (!btn) return;
@@ -1631,9 +2018,199 @@ body {
     renderEvents();
   });
 
-  document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+  document.getElementById("btn-refresh").addEventListener("click", () => refreshAll(true));
 
-  // GitHub Review & Submit Modal
+  // --- Client-Side Curve Sandbox ---
+  const sbModal = document.getElementById("sandbox-modal");
+  function simulateCurveReplay(bands, points, hyst, dwell, interp) {
+    const valid = (points || []).filter(p => p.cpu_temp_c != null);
+    if (!bands.length || valid.length < 2) return { transitions: 0, reversals: 0, avg: 0 };
+    const sorted = bands.slice().sort((a, b) => a.temp_gte_c - b.temp_gte_c);
+    const bandFor = t => {
+      let idx = 0;
+      for (let i = 0; i < sorted.length; i++) {
+        if (t >= sorted[i].temp_gte_c) idx = i; else break;
+      }
+      return idx;
+    };
+    const linearPct = t => {
+      if (sorted.length === 1 || t <= sorted[0].temp_gte_c) return sorted[0].fan_pct;
+      if (t >= sorted[sorted.length - 1].temp_gte_c) return sorted[sorted.length - 1].fan_pct;
+      for (let i = 0; i < sorted.length - 1; i++) {
+        const lo = sorted[i], hi = sorted[i + 1];
+        if (t >= lo.temp_gte_c && t <= hi.temp_gte_c) {
+          const f = (t - lo.temp_gte_c) / Math.max(1, hi.temp_gte_c - lo.temp_gte_c);
+          return Math.round(lo.fan_pct + f * (hi.fan_pct - lo.fan_pct));
+        }
+      }
+      return sorted[sorted.length - 1].fan_pct;
+    };
+
+    let curBand = bandFor(valid[0].cpu_temp_c);
+    let curPct = interp === "linear" ? linearPct(valid[0].cpu_temp_c) : sorted[curBand].fan_pct;
+    let lastChange = valid[0].epoch || 0;
+    let lastDir = 0, transitions = 0, reversals = 0, sumPct = curPct;
+
+    for (let i = 1; i < valid.length; i++) {
+      const t = valid[i].cpu_temp_c;
+      const ep = valid[i].epoch || (lastChange + 30 * i);
+      let nextPct = curPct;
+      if (interp === "linear") {
+        const want = linearPct(t);
+        if (want - curPct >= 2) nextPct = want;
+        else if (curPct - want >= 2 && (ep - lastChange) >= dwell) nextPct = want;
+      } else {
+        const wantBand = bandFor(t);
+        if (wantBand > curBand) {
+          curBand = wantBand;
+          nextPct = sorted[curBand].fan_pct;
+        } else if (wantBand < curBand) {
+          const floor = sorted[curBand].temp_gte_c;
+          if (t <= floor - hyst && (ep - lastChange) >= dwell) {
+            curBand = wantBand;
+            nextPct = sorted[curBand].fan_pct;
+          }
+        }
+      }
+      if (nextPct !== curPct) {
+        const dir = nextPct > curPct ? 1 : -1;
+        transitions++;
+        if (lastDir !== 0 && dir !== lastDir) reversals++;
+        lastDir = dir;
+        curPct = nextPct;
+        lastChange = ep;
+      }
+      sumPct += curPct;
+    }
+    return { transitions, reversals, avg: Math.round((sumPct / valid.length) * 10) / 10 };
+  }
+
+  function refreshSandbox() {
+    const srv = latestStatus && latestStatus.servers ? latestStatus.servers[sandboxHostIdx] : null;
+    if (!srv) return;
+    const hyst = Math.max(0, Number(document.getElementById("sb-hyst").value) || 0);
+    const dwell = Math.max(0, Number(document.getElementById("sb-dwell").value) || 0);
+    const interp = document.getElementById("sb-interp").value || "step";
+    const sorted = sandboxBands.slice().sort((a, b) => a.temp_gte_c - b.temp_gte_c);
+
+    document.getElementById("sb-curve-svg").innerHTML = renderCurveSvg(srv, sorted, interp);
+    const pts = historyCache[sandboxHostIdx] || [];
+    const curStats = simulateCurveReplay(srv.fan_curve || [], pts, srv.hysteresis_down_c, srv.min_step_hold_seconds, srv.curve_interpolation || "step");
+    const simStats = simulateCurveReplay(sorted, pts, hyst, dwell, interp);
+
+    document.getElementById("sb-cur-stat").textContent = `${curStats.transitions} shifts · ${curStats.reversals} reversals`;
+    document.getElementById("sb-cur-sub").textContent = `Avg fan duty: ${curStats.avg}% (${pts.length} samples)`;
+    document.getElementById("sb-sim-stat").textContent = `${simStats.transitions} shifts · ${simStats.reversals} reversals`;
+    document.getElementById("sb-sim-sub").textContent = `Avg fan duty: ${simStats.avg}% (${interp})`;
+
+    const snippet = {
+      hysteresis_down_c: hyst,
+      min_step_hold_seconds: dwell,
+      curve_interpolation: interp,
+      fan_curve: sorted,
+    };
+    document.getElementById("sb-json-out").value = JSON.stringify(snippet, null, 2);
+  }
+
+  function renderSandboxBandRows() {
+    const list = document.getElementById("sb-bands-list");
+    list.innerHTML = sandboxBands.map((b, i) => `
+      <div class="sandbox-band-row">
+        <input class="input" type="number" data-sb-temp="${i}" value="${b.temp_gte_c}" aria-label="Band ${i} temp °C">
+        <input class="input" type="number" min="1" max="100" data-sb-pct="${i}" value="${b.fan_pct}" aria-label="Band ${i} fan %">
+        <button type="button" class="btn btn-sm" data-sb-del="${i}" ${sandboxBands.length <= 1 ? "disabled" : ""}>Remove</button>
+      </div>`).join("");
+    list.querySelectorAll("[data-sb-temp]").forEach(inp => {
+      inp.addEventListener("input", () => {
+        sandboxBands[Number(inp.dataset.sbTemp)].temp_gte_c = Number(inp.value) || 0;
+        refreshSandbox();
+      });
+    });
+    list.querySelectorAll("[data-sb-pct]").forEach(inp => {
+      inp.addEventListener("input", () => {
+        sandboxBands[Number(inp.dataset.sbPct)].fan_pct = Math.max(1, Math.min(100, Number(inp.value) || 1));
+        refreshSandbox();
+      });
+    });
+    list.querySelectorAll("[data-sb-del]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        if (sandboxBands.length > 1) {
+          sandboxBands.splice(Number(btn.dataset.sbDel), 1);
+          renderSandboxBandRows();
+          refreshSandbox();
+        }
+      });
+    });
+  }
+
+  function openSandboxModal(hostIdx) {
+    const srv = latestStatus && latestStatus.servers ? latestStatus.servers[hostIdx] : null;
+    if (!srv) return;
+    sandboxHostIdx = hostIdx;
+    sandboxBands = (srv.fan_curve || [{ temp_gte_c: 0, fan_pct: 15 }]).map(b => ({ temp_gte_c: b.temp_gte_c, fan_pct: b.fan_pct }));
+    document.getElementById("sandbox-title").textContent = `Curve Sandbox — ${srv.name}`;
+    document.getElementById("sb-hyst").value = srv.hysteresis_down_c;
+    document.getElementById("sb-dwell").value = srv.min_step_hold_seconds;
+    document.getElementById("sb-interp").value = srv.curve_interpolation || "step";
+    renderSandboxBandRows();
+    refreshSandbox();
+    sbModal.classList.add("open");
+  }
+
+  document.getElementById("btn-close-sandbox").addEventListener("click", () => sbModal.classList.remove("open"));
+  sbModal.addEventListener("click", (e) => { if (e.target === sbModal) sbModal.classList.remove("open"); });
+  document.getElementById("sb-hyst").addEventListener("input", refreshSandbox);
+  document.getElementById("sb-dwell").addEventListener("input", refreshSandbox);
+  document.getElementById("sb-interp").addEventListener("change", refreshSandbox);
+  document.getElementById("sb-add-band").addEventListener("click", () => {
+    const last = sandboxBands[sandboxBands.length - 1] || { temp_gte_c: 50, fan_pct: 20 };
+    sandboxBands.push({ temp_gte_c: last.temp_gte_c + 5, fan_pct: Math.min(100, last.fan_pct + 8) });
+    renderSandboxBandRows();
+    refreshSandbox();
+  });
+  document.getElementById("sb-copy-json").addEventListener("click", async () => {
+    const txt = document.getElementById("sb-json-out").value;
+    try {
+      await navigator.clipboard.writeText(txt);
+      document.getElementById("sb-status").textContent = "Copied servers.json snippet to clipboard.";
+    } catch (_) {}
+  });
+
+  // --- Opt-In Token-Gated Override Modal ---
+  const ovModal = document.getElementById("override-modal");
+  function openOverrideModal(serverName) {
+    overrideTargetServer = serverName;
+    document.getElementById("override-title").textContent = `Temporary Override — ${serverName}`;
+    document.getElementById("ov-token").value = sessionStorage.getItem("dmfc-ctrl-token") || "";
+    document.getElementById("ov-ttl").value = (latestStatus && latestStatus.override_ttl_minutes) || 120;
+    document.getElementById("ov-status").textContent = "";
+    ovModal.classList.add("open");
+  }
+  document.getElementById("btn-close-override").addEventListener("click", () => ovModal.classList.remove("open"));
+  ovModal.addEventListener("click", (e) => { if (e.target === ovModal) ovModal.classList.remove("open"); });
+  document.getElementById("btn-apply-override").addEventListener("click", async () => {
+    const token = document.getElementById("ov-token").value.trim();
+    const profile = document.getElementById("ov-profile").value;
+    const ttl_minutes = Math.max(1, Math.min(1440, Number(document.getElementById("ov-ttl").value) || 120));
+    const statusEl = document.getElementById("ov-status");
+    if (!token) { statusEl.textContent = "Bearer token is required."; return; }
+    sessionStorage.setItem("dmfc-ctrl-token", token);
+    try {
+      const res = await fetch("/api/override", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        body: JSON.stringify({ server: overrideTargetServer, profile, ttl_minutes }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      statusEl.textContent = `Applied '${data.profile}' for ${overrideTargetServer}.`;
+      setTimeout(() => { ovModal.classList.remove("open"); refreshAll(false); }, 600);
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  // --- Diagnostics / GitHub Report Modal ---
   const modal = document.getElementById("report-modal");
   const mdArea = document.getElementById("report-markdown");
   const approveChk = document.getElementById("chk-review-approved");
@@ -1656,9 +2233,7 @@ body {
 
   function openReportModal(mode = "probe", hostIndex = null) {
     setReportMode(mode);
-    if (hostIndex != null) {
-      document.getElementById("probe-host-select").value = String(hostIndex);
-    }
+    if (hostIndex != null) document.getElementById("probe-host-select").value = String(hostIndex);
     approveChk.checked = false;
     updateSubmitEnabled();
     modal.classList.add("open");
@@ -1749,8 +2324,8 @@ body {
     window.open(`${REPO_URL}/issues/new?${params.toString()}`, "_blank", "noopener,noreferrer");
   });
 
-  refreshAll();
-  refreshTimer = setInterval(refreshAll, 5000);
+  refreshAll(true);
+  refreshTimer = setInterval(() => refreshAll(false), currentPollMs);
 })();
 </script>
 </body>
