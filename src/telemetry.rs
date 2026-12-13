@@ -73,6 +73,11 @@ pub struct HostTickSnapshot {
     pub max_fan_rpm: Option<u32>,
     pub last_change_epoch: f64,
     pub loops_since_reassert: u32,
+    pub adaptive_damping_level: u8,
+    pub effective_hysteresis_c: i32,
+    pub effective_dwell_seconds: u64,
+    pub reversals_1h: usize,
+    pub tuning_suggestion: Option<String>,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -96,6 +101,13 @@ pub struct LiveHostSnapshot {
     pub last_change_epoch: f64,
     pub min_step_hold_seconds: u64,
     pub hysteresis_down_c: i32,
+    pub effective_hysteresis_c: i32,
+    pub effective_dwell_seconds: u64,
+    pub adaptive_damping_level: u8,
+    pub auto_damp_hunting: bool,
+    pub max_step_down_bands: Option<usize>,
+    pub reversals_1h: usize,
+    pub tuning_suggestion: Option<String>,
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
     pub force_static_mode: bool,
@@ -107,6 +119,10 @@ pub struct LiveHostSnapshot {
     pub fan_curve: Vec<FanBandDto>,
     pub last_error: Option<String>,
     pub warnings: Vec<HostWarning>,
+    pub ipmi_errors_total: u64,
+    pub rpm_guard_reasserts_total: u64,
+    pub band_ups_total: u64,
+    pub band_downs_total: u64,
     #[serde(skip_serializing)]
     pub history: VecDeque<HistoryPoint>,
 }
@@ -134,6 +150,13 @@ impl LiveHostSnapshot {
             last_change_epoch: 0.0,
             min_step_hold_seconds: server.min_step_hold_seconds,
             hysteresis_down_c: server.hysteresis_down_c,
+            effective_hysteresis_c: server.hysteresis_down_c,
+            effective_dwell_seconds: server.min_step_hold_seconds,
+            adaptive_damping_level: 0,
+            auto_damp_hunting: server.auto_damp_hunting,
+            max_step_down_bands: server.max_step_down_bands,
+            reversals_1h: 0,
+            tuning_suggestion: None,
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
             force_static_mode: server.force_static_mode,
@@ -152,11 +175,15 @@ impl LiveHostSnapshot {
                 .collect(),
             last_error: None,
             warnings: Vec::new(),
+            ipmi_errors_total: 0,
+            rpm_guard_reasserts_total: 0,
+            band_ups_total: 0,
+            band_downs_total: 0,
             history: VecDeque::new(),
         }
     }
 
-    pub fn recompute_warnings(&mut self, now_epoch: f64) {
+    pub fn recompute_warnings(&mut self) {
         let mut warnings = Vec::new();
 
         if self.mode == "error" {
@@ -201,23 +228,30 @@ impl LiveHostSnapshot {
             });
         }
 
-        // Count band transitions in the last 60 minutes to flag potential hunting.
-        let one_hour_ago = now_epoch - 3600.0;
-        let recent_transitions = self
-            .history
-            .iter()
-            .filter(|pt| {
-                pt.epoch >= one_hour_ago && (pt.reason == "band up" || pt.reason == "band down")
-            })
-            .count();
-        if recent_transitions >= 6 {
-            warnings.push(HostWarning {
-                level: "warn".to_string(),
-                code: "band-hunting".to_string(),
-                message: format!(
-                    "{recent_transitions} band transitions in the last hour — consider increasing hysteresis or adding an intermediate band"
-                ),
-            });
+        // Direction-reversal hunting detection (eliminates false positives on monotonic workload ramps).
+        if self.reversals_1h >= 3 {
+            if self.adaptive_damping_level > 0 {
+                warnings.push(HostWarning {
+                    level: "info".to_string(),
+                    code: "adaptive-damping".to_string(),
+                    message: format!(
+                        "Adaptive anti-hunting active (L{}: {}C hyst, {}s dwell) after {} reversals in the last hour",
+                        self.adaptive_damping_level,
+                        self.effective_hysteresis_c,
+                        self.effective_dwell_seconds,
+                        self.reversals_1h
+                    ),
+                });
+            } else {
+                warnings.push(HostWarning {
+                    level: "warn".to_string(),
+                    code: "band-hunting".to_string(),
+                    message: format!(
+                        "{} up/down band reversals in the last hour — consider increasing hysteresis or enabling auto_damp_hunting",
+                        self.reversals_1h
+                    ),
+                });
+            }
         }
 
         if self.mode == "skip" {
@@ -243,7 +277,9 @@ impl LiveHostSnapshot {
 pub struct TelemetryState {
     pub version: String,
     pub started_at_epoch: f64,
+    pub last_activity_epoch: f64,
     pub loop_interval_seconds: u64,
+    pub max_host_timeout_seconds: u64,
     pub max_runtime_minutes: u64,
     pub debug_log_path: Option<String>,
     pub debug_log_writable: bool,
@@ -262,8 +298,11 @@ impl TelemetryState {
     ) -> Self {
         let mut servers = Vec::with_capacity(enabled_servers.len());
         let mut name_to_index = HashMap::with_capacity(enabled_servers.len());
+        let mut max_host_timeout = controller_config.command_timeout_seconds;
 
         for (idx, srv) in enabled_servers.iter().enumerate() {
+            max_host_timeout = max_host_timeout
+                .max(srv.effective_timeout(controller_config.command_timeout_seconds));
             servers.push(LiveHostSnapshot::from_config(idx, srv));
             name_to_index.insert(srv.name.clone(), idx);
         }
@@ -271,7 +310,9 @@ impl TelemetryState {
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at_epoch,
+            last_activity_epoch: 0.0,
             loop_interval_seconds: controller_config.loop_interval_seconds,
+            max_host_timeout_seconds: max_host_timeout,
             max_runtime_minutes: controller_config.max_runtime_minutes,
             debug_log_path: controller_config.debug_log_path.clone(),
             debug_log_writable: true,
@@ -361,9 +402,19 @@ impl TelemetryState {
         };
         let ts = timestamp_now();
         let prev_mode = self.servers[idx].mode.clone();
+        self.last_activity_epoch = self.last_activity_epoch.max(now_epoch);
 
         {
             let host = &mut self.servers[idx];
+            if tick.reason == "band up" {
+                host.band_ups_total += 1;
+            } else if tick.reason == "band down" {
+                host.band_downs_total += 1;
+            }
+            if tick.reason.contains("rpm-guard-reassert") {
+                host.rpm_guard_reasserts_total += 1;
+            }
+
             host.mode = tick.mode.clone();
             host.reason = tick.reason.clone();
             host.last_updated_ts = Some(ts.clone());
@@ -379,6 +430,11 @@ impl TelemetryState {
             host.max_fan_rpm = tick.max_fan_rpm;
             host.last_change_epoch = tick.last_change_epoch;
             host.loops_since_reassert = tick.loops_since_reassert;
+            host.adaptive_damping_level = tick.adaptive_damping_level;
+            host.effective_hysteresis_c = tick.effective_hysteresis_c;
+            host.effective_dwell_seconds = tick.effective_dwell_seconds;
+            host.reversals_1h = tick.reversals_1h;
+            host.tuning_suggestion = tick.tuning_suggestion;
             host.last_error = None;
 
             host.push_history(HistoryPoint {
@@ -401,7 +457,7 @@ impl TelemetryState {
                 },
                 max_fan_rpm: tick.max_fan_rpm,
             });
-            host.recompute_warnings(now_epoch);
+            host.recompute_warnings();
         }
 
         if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
@@ -444,9 +500,11 @@ impl TelemetryState {
         };
         let sanitized = sanitize_command_error(raw_err);
         let ts = timestamp_now();
+        self.last_activity_epoch = self.last_activity_epoch.max(now_epoch);
 
         {
             let host = &mut self.servers[idx];
+            host.ipmi_errors_total += 1;
             host.mode = "error".to_string();
             host.reason = "ipmi-error".to_string();
             host.last_updated_ts = Some(ts.clone());
@@ -465,7 +523,7 @@ impl TelemetryState {
                 band_index: None,
                 max_fan_rpm: None,
             });
-            host.recompute_warnings(now_epoch);
+            host.recompute_warnings();
         }
 
         self.push_event(TimelineEvent {
@@ -487,7 +545,254 @@ impl TelemetryState {
         self.events.push_front(event);
     }
 
-    /// Generate a scrubbed Markdown summary directly from in-memory ring-buffer history (or JSONL fallback).
+    /// Loop-liveness evaluation for `GET /healthz`.
+    /// Returns `(true, payload)` for `200 OK`, or `(false, payload)` for `503 Service Unavailable`.
+    pub fn liveness_check(&self, now_epoch: f64) -> (bool, Value) {
+        let stale_after = (self.loop_interval_seconds.saturating_mul(4))
+            .max(self.max_host_timeout_seconds.saturating_mul(2))
+            .max(120);
+        let uptime_seconds = (now_epoch - self.started_at_epoch).max(0.0) as u64;
+
+        if self.demo_mode {
+            return (
+                true,
+                json!({
+                    "status": "ok",
+                    "version": self.version,
+                    "demo_mode": true,
+                    "uptime_seconds": uptime_seconds,
+                    "stale_threshold_seconds": stale_after,
+                }),
+            );
+        }
+
+        if self.last_activity_epoch <= 0.0 {
+            let healthy = uptime_seconds < stale_after;
+            return (
+                healthy,
+                json!({
+                    "status": if healthy { "starting" } else { "stale" },
+                    "version": self.version,
+                    "uptime_seconds": uptime_seconds,
+                    "last_activity_age_seconds": null,
+                    "stale_threshold_seconds": stale_after,
+                }),
+            );
+        }
+
+        let age_seconds = (now_epoch - self.last_activity_epoch).max(0.0) as u64;
+        let healthy = age_seconds <= stale_after;
+        (
+            healthy,
+            json!({
+                "status": if healthy { "ok" } else { "stale" },
+                "version": self.version,
+                "uptime_seconds": uptime_seconds,
+                "last_activity_age_seconds": age_seconds,
+                "stale_threshold_seconds": stale_after,
+            }),
+        )
+    }
+
+    /// Render read-only, credential-free Prometheus exposition metrics (`GET /metrics`).
+    pub fn prometheus_metrics(&self, now_epoch: f64) -> String {
+        let mut out = String::new();
+        let (healthy, _) = self.liveness_check(now_epoch);
+        let uptime = (now_epoch - self.started_at_epoch).max(0.0) as u64;
+
+        out.push_str("# HELP dmfc_up Whether the dell-multi-fan-controller loop is healthy (1=ok, 0=stale).\n");
+        out.push_str("# TYPE dmfc_up gauge\n");
+        out.push_str(&format!("dmfc_up {}\n", i32::from(healthy)));
+
+        out.push_str("# HELP dmfc_uptime_seconds Controller process uptime in seconds.\n");
+        out.push_str("# TYPE dmfc_uptime_seconds gauge\n");
+        out.push_str(&format!("dmfc_uptime_seconds {uptime}\n"));
+
+        out.push_str("# HELP dmfc_debug_log_writable Whether the configured JSONL debug log is writable (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_debug_log_writable gauge\n");
+        out.push_str(&format!(
+            "dmfc_debug_log_writable {}\n",
+            i32::from(self.debug_log_writable)
+        ));
+
+        out.push_str(
+            "# HELP dmfc_server_cpu_temp_celsius Max CPU-zone temperature reported by iDRAC.\n",
+        );
+        out.push_str("# TYPE dmfc_server_cpu_temp_celsius gauge\n");
+        for host in &self.servers {
+            if let Some(t) = host.cpu_temp_c {
+                out.push_str(&format!(
+                    "dmfc_server_cpu_temp_celsius{{server=\"{}\"}} {t}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_inlet_temp_celsius Inlet/ambient temperature reported by iDRAC.\n",
+        );
+        out.push_str("# TYPE dmfc_server_inlet_temp_celsius gauge\n");
+        for host in &self.servers {
+            if let Some(t) = host.inlet_temp_c {
+                out.push_str(&format!(
+                    "dmfc_server_inlet_temp_celsius{{server=\"{}\"}} {t}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_exhaust_temp_celsius Exhaust temperature reported by iDRAC.\n",
+        );
+        out.push_str("# TYPE dmfc_server_exhaust_temp_celsius gauge\n");
+        for host in &self.servers {
+            if let Some(t) = host.exhaust_temp_c {
+                out.push_str(&format!(
+                    "dmfc_server_exhaust_temp_celsius{{server=\"{}\"}} {t}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_fan_duty_percent Target static fan duty percentage.\n");
+        out.push_str("# TYPE dmfc_server_fan_duty_percent gauge\n");
+        for host in &self.servers {
+            if host.mode == "static" || host.mode == "dell-dynamic" {
+                out.push_str(&format!(
+                    "dmfc_server_fan_duty_percent{{server=\"{}\"}} {}\n",
+                    prom_escape(&host.name),
+                    host.fan_pct
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_band_index Active fan curve band index.\n");
+        out.push_str("# TYPE dmfc_server_band_index gauge\n");
+        for host in &self.servers {
+            if host.mode == "static" || host.mode == "dell-dynamic" {
+                out.push_str(&format!(
+                    "dmfc_server_band_index{{server=\"{}\"}} {}\n",
+                    prom_escape(&host.name),
+                    host.band_index
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_max_fan_rpm Maximum chassis fan RPM reported by iDRAC.\n");
+        out.push_str("# TYPE dmfc_server_max_fan_rpm gauge\n");
+        for host in &self.servers {
+            if let Some(rpm) = host.max_fan_rpm {
+                out.push_str(&format!(
+                    "dmfc_server_max_fan_rpm{{server=\"{}\"}} {rpm}\n",
+                    prom_escape(&host.name)
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_fan_rpm Individual chassis fan RPM reported by iDRAC.\n");
+        out.push_str("# TYPE dmfc_server_fan_rpm gauge\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            for fan in &host.fans {
+                out.push_str(&format!(
+                    "dmfc_server_fan_rpm{{server=\"{srv_label}\",fan=\"{}\"}} {}\n",
+                    prom_escape(&fan.name),
+                    fan.rpm
+                ));
+            }
+        }
+
+        out.push_str("# HELP dmfc_server_emergency_active Whether thermal emergency handling is active (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_server_emergency_active gauge\n");
+        for host in &self.servers {
+            let emerg = host.mode == "dell-dynamic"
+                || host.reason.contains("emergency")
+                || host
+                    .cpu_temp_c
+                    .is_some_and(|t| t >= host.emergency_threshold_c);
+            out.push_str(&format!(
+                "dmfc_server_emergency_active{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(emerg)
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_adaptive_damping_level Current adaptive anti-hunting damping level (0=off, 1=L1, 2=L2).\n");
+        out.push_str("# TYPE dmfc_server_adaptive_damping_level gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_adaptive_damping_level{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                host.adaptive_damping_level
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_reversals_1h Number of up/down band reversals in the last 60 minutes.\n");
+        out.push_str("# TYPE dmfc_server_reversals_1h gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_reversals_1h{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                host.reversals_1h
+            ));
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_mode Active controller mode per host (1 for current mode).\n",
+        );
+        out.push_str("# TYPE dmfc_server_mode gauge\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            for m in ["initializing", "static", "dell-dynamic", "skip", "error"] {
+                out.push_str(&format!(
+                    "dmfc_server_mode{{server=\"{srv_label}\",mode=\"{m}\"}} {}\n",
+                    i32::from(host.mode == m)
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_ipmi_errors_total Total IPMI cycle errors since startup.\n",
+        );
+        out.push_str("# TYPE dmfc_server_ipmi_errors_total counter\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_ipmi_errors_total{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                host.ipmi_errors_total
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_rpm_guard_reasserts_total Total RPM-guard static reasserts since startup.\n");
+        out.push_str("# TYPE dmfc_server_rpm_guard_reasserts_total counter\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_rpm_guard_reasserts_total{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                host.rpm_guard_reasserts_total
+            ));
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_band_transitions_total Total band transitions since startup.\n",
+        );
+        out.push_str("# TYPE dmfc_server_band_transitions_total counter\n");
+        for host in &self.servers {
+            let srv_label = prom_escape(&host.name);
+            out.push_str(&format!(
+                "dmfc_server_band_transitions_total{{server=\"{srv_label}\",direction=\"up\"}} {}\n",
+                host.band_ups_total
+            ));
+            out.push_str(&format!(
+                "dmfc_server_band_transitions_total{{server=\"{srv_label}\",direction=\"down\"}} {}\n",
+                host.band_downs_total
+            ));
+        }
+
+        out
+    }
+
+    /// Generate a scrubbed Markdown summary directly from in-memory ring-buffer history.
     pub fn build_scrubbed_summary(&self, configs: &[ServerConfig]) -> String {
         let mut jsonl = String::new();
         for host in &self.servers {
@@ -635,6 +940,12 @@ impl TelemetryState {
             "points": points,
         }))
     }
+}
+
+fn prom_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {

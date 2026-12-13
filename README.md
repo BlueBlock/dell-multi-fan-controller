@@ -19,11 +19,12 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 
 **`dell-multi-fan-controller`** manages your entire fleet from **one ~25 MB Alpine container** (a ~700 KB stripped Rust binary + `ipmitool`, running as non-root UID 1000) or as a standalone Linux binary:
 
-- **Built-in read-only Web UI (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors per chassis fan, interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, and a one-click **"Review & Submit to GitHub"** scrubbed report modal. Enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`) for ultra-minimal headless deployments.
+- **Built-in read-only Web UI & Prometheus observability (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors per chassis fan, interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, one-click **"Review & Submit to GitHub"** scrubbed report modal, read-only Prometheus `GET /metrics`, and loop-liveness `GET /healthz`. Enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`) for ultra-minimal headless deployments.
+- **Concurrent per-host polling:** Each enabled server runs on its own independent worker thread so a slow WAN iDRAC or unreachable host timeout never stalls thermal reactions on healthy local hosts.
 - **Per-host multi-band curves:** Map CPU-zone temperatures to exact static fan percentages per server.
-- **Anti-oscillation damping:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied.
-- **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), configurable `shutdown_fan_pct`, optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
-- **Prompt graceful shutdown:** Interruptible sleep wakes immediately on `SIGTERM`/`SIGINT` (no waiting out a 30s sleep and getting `SIGKILL`ed by Docker) and applies each host's shutdown safety profile cleanly.
+- **Smart anti-oscillation & adaptive anti-hunting:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied, with optional gradual step-down (`max_step_down_bands`) and automatic runtime anti-hunting damping (`auto_damp_hunting: true`) that temporarily widens down-step damping when rapid up/down reversals occur and decays cleanly once calm.
+- **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
+- **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
 - **Real-world fleet resilience:** Skips powered-off hosts without error spam, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
@@ -36,15 +37,17 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 - **Dark Mode default + Light Mode toggle** (persisted in `localStorage`).
 - **Animated SVG Fan Array:** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`.
 - **Interactive Fan Curve & History Charts:** Stepped temperature-to-duty curve with live operating-point marker, plus hoverable `15m` / `1h` / `6h` / `24h` CPU/inlet/fan-duty charts (pre-seeded from JSONL logs on startup).
-- **Live Warnings & Timeline:** Highlights thermal emergencies, RPM-guard reasserts, possible band hunting, IPMI errors, and unwritable `/logs` directories.
+- **Live Warnings, Adaptive Anti-Hunting & Tuning Hints:** Highlights thermal emergencies, RPM-guard reasserts, direction-reversal band hunting (`DAMP L1`/`L2` badge + inline copy-paste curve tuning suggestions), IPMI errors, and unwritable `/logs` directories.
+- **Prometheus `/metrics` & Liveness `/healthz`:** Scrape `GET /metrics` directly from Prometheus/Grafana (`dmfc_*` gauges & counters, strictly credential-free) and point container/uptime monitors at `GET /healthz` (`200` when the control loop is actively progressing, `503` if stale).
 - **One-Click "Review & Submit to GitHub":** Runs a read-only scrubbed probe or history summary right in the browser, lets you review/edit every line, requires explicit confirmation, and opens a pre-filled GitHub issue (no GitHub tokens stored in the container).
-- **Screenshot-safe & disableable:** Never exposes iDRAC IPs, usernames, or passwords in `/api/*`. To run completely headless with zero HTTP sockets or threads, set `"web_ui_enabled": false`, `WEB_UI_ENABLED=false`, or pass `--no-web-ui`.
+- **Screenshot-safe & disableable:** Never exposes iDRAC IPs, usernames, or passwords in `/api/*` or `/metrics`. To run completely headless with zero HTTP sockets or threads, set `"web_ui_enabled": false`, `WEB_UI_ENABLED=false`, or pass `--no-web-ui`.
 
 **Try the UI locally without a Dell server (simulated fleet):**
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.3.0 --demo-ui --web-ui-bind 0.0.0.0:8080
-# or from source:
+# Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+# or directly from source on localhost:
 cargo run -- --demo-ui
 ```
 
@@ -79,7 +82,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.2.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.4.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -143,7 +146,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.3.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -180,8 +183,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.3.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.3`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.4.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.4`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -297,11 +300,13 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `fan_curve` | array | *required* | Non-empty list of `{ "temp_gte_c": int, "fan_pct": int (1..100) }` (auto-sorted ascending) |
 | `hysteresis_down_c` | integer | `2` | Degrees C below current band floor required before stepping down |
 | `min_step_hold_seconds` | integer | `180` | Minimum dwell seconds in the current band before stepping down |
+| `max_step_down_bands` | integer / null | `null` | Optional maximum bands to step down per dwell period (`>= 1`, e.g. `1` for gradual cooldown; `null` = unlimited). Step-up is always immediate |
+| `auto_damp_hunting` | boolean | `true` | Automatically widen down-step hysteresis (`+1C`/`+2C`) and dwell (`2x`/`3x`, max `600s`) if `>= 3` up/down reversals occur in 60m; decays back to baseline when calm |
 | `reassert_static_every_loops` | integer | `10` | Loops between periodic static refreshes (`1` = every loop) |
 | `emergency_threshold_c` | integer | `72` | CPU temperature (C) triggering emergency handling |
 | `emergency_release_delta_c` | integer | `4` | Cooldown margin (C) below `emergency_threshold_c` to exit Dell dynamic mode |
 | `force_static_mode` | boolean | `false` | If `true`, never hand back to Dell auto (recommended with non-Dell PCIe/NVMe hardware) |
-| `shutdown_fan_pct` | integer / null | `null` | Static fan % applied on graceful stop when `force_static_mode: true` (defaults to `fan_curve[0].fan_pct`) |
+| `shutdown_fan_pct` | integer / null | `null` | Static fan % applied on graceful stop when `force_static_mode: true` (when omitted, preserves the host's active `fan_pct`, floored at `fan_curve[0].fan_pct`) |
 | `max_fan_rpm_guard` | integer / null | `null` | Optional RPM threshold; immediately reasserts static control if any fan exceeds it |
 | `command_timeout_seconds` | integer / null | `null` | Optional per-host IPMI timeout override (useful over WAN/VPN links) |
 | `pre_static_raw_commands` | array of arrays | `[]` | Optional hex-byte sequences (e.g. `0x30`) sent via `ipmitool raw` before manual fan writes |

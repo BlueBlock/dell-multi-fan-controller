@@ -51,6 +51,8 @@ pub struct ServerConfig {
     pub shutdown_fan_pct: Option<u8>,
     pub max_fan_rpm_guard: Option<u32>,
     pub command_timeout_seconds: Option<u64>,
+    pub max_step_down_bands: Option<usize>,
+    pub auto_damp_hunting: bool,
     pub fan_curve: Vec<FanBand>,
 }
 
@@ -163,6 +165,10 @@ struct RawServer {
     max_fan_rpm_guard: Option<i64>,
     #[serde(default)]
     command_timeout_seconds: Option<i64>,
+    #[serde(default)]
+    max_step_down_bands: Option<i64>,
+    #[serde(default = "default_true")]
+    auto_damp_hunting: bool,
     #[serde(default)]
     fan_curve: Vec<RawFanBand>,
 }
@@ -470,6 +476,12 @@ where
             _ => None,
         };
 
+        let max_step_down_bands = match item.max_step_down_bands {
+            Some(v) if v >= 1 => Some(v as usize),
+            Some(v) => return Err(format!("{name}: max_step_down_bands must be >= 1, got {v}")),
+            None => None,
+        };
+
         let idrac_password = if require_credentials {
             resolve_password(&item, &name, item.enabled, &env_lookup)?
         } else {
@@ -493,6 +505,8 @@ where
             shutdown_fan_pct,
             max_fan_rpm_guard,
             command_timeout_seconds,
+            max_step_down_bands,
+            auto_damp_hunting: item.auto_damp_hunting,
             fan_curve,
         });
     }

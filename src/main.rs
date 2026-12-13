@@ -2,8 +2,8 @@ use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, FanBand, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety, control_server_with_snapshot, initial_state, log_line, DebugLogger,
-    ServerState,
+    apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, log_line,
+    DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::ipmi::IpmitoolRunner;
 use dell_multi_fan_controller::probe::run_probe;
@@ -169,6 +169,8 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
         shutdown_fan_pct: None,
         max_fan_rpm_guard: None,
         command_timeout_seconds: Some(timeout_seconds),
+        max_step_down_bands: None,
+        auto_damp_hunting: false,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 20,
@@ -176,7 +178,7 @@ fn run_standalone_probe(host: String, user: String, timeout_seconds: u64) -> Exi
     };
 
     eprintln!("Running read-only scrubbed hardware probe (timeout={timeout_seconds}s)...");
-    let runner = IpmitoolRunner;
+    let runner = IpmitoolRunner::default();
     let report = run_probe(&runner, &server, timeout_seconds);
 
     if !report.has_any_data() {
@@ -221,7 +223,7 @@ fn run_config_probe(config_path: &Path, server_filter: Option<&str>) -> ExitCode
         return ExitCode::FAILURE;
     }
 
-    let runner = IpmitoolRunner;
+    let runner = IpmitoolRunner::default();
     let mut any_succeeded = false;
 
     for (idx, server) in targets.iter().enumerate() {
@@ -460,13 +462,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut states: HashMap<String, ServerState> = enabled_servers
-        .iter()
-        .map(|s| (s.name.clone(), initial_state(s)))
-        .collect();
+    let states = Arc::new(Mutex::new(
+        enabled_servers
+            .iter()
+            .map(|s| (s.name.clone(), initial_state(s)))
+            .collect::<HashMap<String, ServerState>>(),
+    ));
 
     log_line(&format!(
-        "Controller starting. servers={} loop_interval={}s timeout={}s",
+        "Controller starting (concurrent per-host workers). servers={} loop_interval={}s timeout={}s",
         enabled_servers.len(),
         controller_config.loop_interval_seconds,
         controller_config.command_timeout_seconds
@@ -526,13 +530,13 @@ fn main() -> ExitCode {
         (None, None)
     };
 
-    let runner = IpmitoolRunner;
-    let mut debug_logger = DebugLogger::with_options(
+    let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&stop_requested)));
+    let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
         controller_config.debug_log_max_bytes(),
         controller_config.debug_log_max_files,
         controller_config.debug_log_mode,
-    );
+    )));
     let start_instant = Instant::now();
     let max_runtime = if controller_config.max_runtime_minutes > 0 {
         Some(Duration::from_secs(
@@ -543,67 +547,119 @@ fn main() -> ExitCode {
     };
     let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
 
+    // Spawn one independent worker thread per enabled host so a slow WAN iDRAC or timeout
+    // never stalls thermal reactions on healthy local hosts.
+    let mut worker_handles = Vec::with_capacity(enabled_servers.len());
+    for server in enabled_servers.iter().cloned() {
+        let stop = Arc::clone(&stop_requested);
+        let wake = Arc::clone(&wake_pair);
+        let runner = Arc::clone(&loop_runner);
+        let logger = Arc::clone(&debug_logger);
+        let shared_states = Arc::clone(&states);
+        let telemetry = telemetry_store.clone();
+        let default_timeout = controller_config.command_timeout_seconds;
+
+        worker_handles.push(std::thread::spawn(move || {
+            let mut local_state = initial_state(&server);
+            let host_timeout = server.effective_timeout(default_timeout);
+
+            while !stop.load(Ordering::SeqCst) {
+                let now = now_epoch_seconds();
+                let mut tmp_logger = DebugLogger::buffered();
+                let cycle_res = control_server_with_snapshot(
+                    runner.as_ref(),
+                    &server,
+                    &local_state,
+                    host_timeout,
+                    &mut tmp_logger,
+                    now,
+                );
+
+                // If shutdown arrived mid-IPMI call, exit cleanly without logging a spurious error.
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+
+                match cycle_res {
+                    Ok((next_state, snapshot)) => {
+                        local_state = next_state.clone();
+                        if let Ok(mut map) = shared_states.lock() {
+                            map.insert(server.name.clone(), next_state);
+                        }
+                        let buffered = tmp_logger.take_buffered();
+                        let log_writable = if let Ok(mut log_guard) = logger.lock() {
+                            for payload in buffered {
+                                log_guard.write_event(payload);
+                            }
+                            log_guard.is_writable()
+                        } else {
+                            true
+                        };
+                        if let Some(ref store) = telemetry {
+                            if let Ok(mut guard) = store.write() {
+                                guard.debug_log_writable = log_writable;
+                                guard.record_tick(&server.name, snapshot, now);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        log_line(&format!("[{}] error={err}", server.name));
+                        let log_writable = if let Ok(mut log_guard) = logger.lock() {
+                            log_guard.write_error_event(&server.name, &err);
+                            log_guard.is_writable()
+                        } else {
+                            true
+                        };
+                        if let Some(ref store) = telemetry {
+                            if let Ok(mut guard) = store.write() {
+                                guard.debug_log_writable = log_writable;
+                                guard.record_error(&server.name, &err, now);
+                            }
+                        }
+                    }
+                }
+
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                wait_interruptible(loop_interval, &stop, &wake);
+            }
+        }));
+    }
+
+    // Coordinator loop: waits for SIGTERM/SIGINT or max_runtime_minutes canary limit.
     while !stop_requested.load(Ordering::SeqCst) {
-        for server in enabled_servers.iter() {
-            if stop_requested.load(Ordering::SeqCst) {
-                break;
-            }
-            let current_state = &states[&server.name];
-            let host_timeout = server.effective_timeout(controller_config.command_timeout_seconds);
-            let now = now_epoch_seconds();
-            match control_server_with_snapshot(
-                &runner,
-                server,
-                current_state,
-                host_timeout,
-                &mut debug_logger,
-                now,
-            ) {
-                Ok((next_state, snapshot)) => {
-                    states.insert(server.name.clone(), next_state);
-                    if let Some(ref store) = telemetry_store {
-                        if let Ok(mut guard) = store.write() {
-                            guard.debug_log_writable = debug_logger.is_writable();
-                            guard.record_tick(&server.name, snapshot, now);
-                        }
-                    }
-                }
-                Err(err) => {
-                    log_line(&format!("[{}] error={err}", server.name));
-                    debug_logger.write_error_event(&server.name, &err);
-                    if let Some(ref store) = telemetry_store {
-                        if let Ok(mut guard) = store.write() {
-                            guard.debug_log_writable = debug_logger.is_writable();
-                            guard.record_error(&server.name, &err, now);
-                        }
-                    }
-                }
-            }
-        }
-
-        if stop_requested.load(Ordering::SeqCst) {
-            break;
-        }
-
         if let Some(limit) = max_runtime {
             if start_instant.elapsed() >= limit {
                 stop_requested.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*wake_pair;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                    cvar.notify_all();
+                }
                 break;
             }
             let remaining = limit.saturating_sub(start_instant.elapsed());
-            wait_interruptible(loop_interval.min(remaining), &stop_requested, &wake_pair);
-            if start_instant.elapsed() >= limit {
-                stop_requested.store(true, Ordering::SeqCst);
-                break;
-            }
+            wait_interruptible(
+                remaining.min(Duration::from_secs(1)),
+                &stop_requested,
+                &wake_pair,
+            );
         } else {
-            wait_interruptible(loop_interval, &stop_requested, &wake_pair);
+            wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
         }
     }
 
-    apply_shutdown_safety(
-        &runner,
+    for handle in worker_handles {
+        let _ = handle.join();
+    }
+
+    let final_states = states.lock().map(|g| g.clone()).unwrap_or_default();
+    let shutdown_runner = IpmitoolRunner::default();
+    apply_shutdown_safety_parallel(
+        &shutdown_runner,
         &enabled_servers,
+        &final_states,
         controller_config.command_timeout_seconds,
     );
     if let Some(handle) = web_handle {

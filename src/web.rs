@@ -35,6 +35,21 @@ impl HttpResponse {
         }
     }
 
+    pub fn text(
+        status_code: u16,
+        status_text: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> Self {
+        Self {
+            status_code,
+            status_text,
+            content_type,
+            cache_control: "no-store",
+            body: body.into_bytes(),
+        }
+    }
+
     pub fn json(status_code: u16, status_text: &'static str, payload: &Value) -> Self {
         Self {
             status_code,
@@ -194,6 +209,8 @@ fn demo_probe_report(server_index: usize) -> ProbeReport {
         shutdown_fan_pct: Some(25),
         max_fan_rpm_guard: Some(9000),
         command_timeout_seconds: None,
+        max_step_down_bands: None,
+        auto_damp_hunting: true,
         fan_curve: vec![FanBand {
             temp_gte_c: 0,
             fan_pct: 10,
@@ -222,11 +239,24 @@ pub fn route_request<R: IpmiRunner>(
 
     match path {
         "/" | "/index.html" => HttpResponse::html(EMBEDDED_INDEX_HTML),
-        "/healthz" => HttpResponse::json(
-            200,
-            "OK",
-            &json!({"status": "ok", "version": env!("CARGO_PKG_VERSION")}),
-        ),
+        "/healthz" => {
+            let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
+            let (healthy, payload) = guard.liveness_check(now);
+            if healthy {
+                HttpResponse::json(200, "OK", &payload)
+            } else {
+                HttpResponse::json(503, "Service Unavailable", &payload)
+            }
+        }
+        "/metrics" => {
+            let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
+            HttpResponse::text(
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                guard.prometheus_metrics(now),
+            )
+        }
         "/api/status" => {
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             HttpResponse::json(200, "OK", &guard.status_json(now))
@@ -335,7 +365,7 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
 
-    let runner = IpmitoolRunner;
+    let runner = IpmitoolRunner::default();
     let resp = route_request(method, target, &ctx, &runner);
     let bytes = resp.to_http_bytes(method == "HEAD");
     let _ = stream.write_all(&bytes);
@@ -413,6 +443,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             shutdown_fan_pct: Some(25),
             max_fan_rpm_guard: Some(9000),
             command_timeout_seconds: None,
+            max_step_down_bands: Some(1),
+            auto_damp_hunting: true,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -462,6 +494,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             shutdown_fan_pct: Some(30),
             max_fan_rpm_guard: Some(11500),
             command_timeout_seconds: None,
+            max_step_down_bands: Some(1),
+            auto_damp_hunting: true,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -502,6 +536,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             shutdown_fan_pct: None,
             max_fan_rpm_guard: Some(9000),
             command_timeout_seconds: Some(45),
+            max_step_down_bands: None,
+            auto_damp_hunting: true,
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -657,6 +693,11 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             fans: c1_fans,
             last_change_epoch: now - 75.0,
             loops_since_reassert: (tick % 10) as u32,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: 2,
+            effective_dwell_seconds: 180,
+            reversals_1h: 0,
+            tuning_suggestion: None,
         },
         now,
     );
@@ -720,6 +761,13 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             fans: c2_fans,
             last_change_epoch: now - 240.0,
             loops_since_reassert: 0,
+            adaptive_damping_level: 1,
+            effective_hysteresis_c: 3,
+            effective_dwell_seconds: 360,
+            reversals_1h: 3,
+            tuning_suggestion: Some(
+                "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
+            ),
         },
         now,
     );
@@ -751,6 +799,11 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
             fans: c3_fans,
             last_change_epoch: 0.0,
             loops_since_reassert: 0,
+            adaptive_damping_level: 0,
+            effective_hysteresis_c: 2,
+            effective_dwell_seconds: 180,
+            reversals_1h: 0,
+            tuning_suggestion: None,
         },
         now,
     );

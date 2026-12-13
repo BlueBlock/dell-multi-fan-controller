@@ -1,9 +1,9 @@
 use crate::config::ServerConfig;
-use crate::controller::rotated_log_path;
+use crate::controller::{build_hunting_suggestion, rotated_log_path};
 use crate::probe::sanitize_command_error;
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +27,9 @@ struct HostStats {
     hold_down_count: usize,
     rpm_guard_count: usize,
     emergency_count: usize,
+    last_band_idx: Option<usize>,
+    last_step_dir: i8,
+    reversals: VecDeque<(f64, usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -219,12 +222,41 @@ impl LogSummary {
                 stats.fan_rpms.push(rpm as u32);
             }
 
+            let band_idx_opt = obj
+                .get("band_index")
+                .and_then(Value::as_u64)
+                .map(|b| b as usize);
+
             if reason == "band up" {
                 stats.band_up_count += 1;
+                if let Some(cur) = band_idx_opt {
+                    if stats.last_step_dir == -1 {
+                        let prev = stats.last_band_idx.unwrap_or_else(|| cur.saturating_sub(1));
+                        stats
+                            .reversals
+                            .push_back((0.0, prev.min(cur), prev.max(cur)));
+                    }
+                    stats.last_band_idx = Some(cur);
+                }
+                stats.last_step_dir = 1;
             } else if reason == "band down" {
                 stats.band_down_count += 1;
+                if let Some(cur) = band_idx_opt {
+                    if stats.last_step_dir == 1 {
+                        let prev = stats.last_band_idx.unwrap_or(cur + 1);
+                        stats
+                            .reversals
+                            .push_back((0.0, prev.min(cur), prev.max(cur)));
+                    }
+                    stats.last_band_idx = Some(cur);
+                }
+                stats.last_step_dir = -1;
             } else if reason.starts_with("hold down") {
                 stats.hold_down_count += 1;
+            } else if reason == "startup-init" {
+                if let Some(cur) = band_idx_opt {
+                    stats.last_band_idx = Some(cur);
+                }
             }
 
             if reason.contains("rpm-guard-reassert") {
@@ -331,14 +363,20 @@ impl LogSummary {
             }
 
             let transitions = stats.band_up_count + stats.band_down_count;
+            let rev_count = stats.reversals.len();
             let rate_note = if duration_secs >= 900 {
                 let hours = duration_secs as f64 / 3600.0;
+                let rev_per_hour = rev_count as f64 / hours;
                 let per_hour = transitions as f64 / hours;
-                if per_hour > 6.0 {
-                    format!(" (`{per_hour:.1}/hr` — possible band hunting)")
+                if rev_count >= 3 && rev_per_hour >= 3.0 {
+                    format!(
+                        " (`{per_hour:.1}/hr`, `{rev_count}` reversals - possible band hunting)"
+                    )
                 } else {
-                    format!(" (`{per_hour:.1}/hr`)")
+                    format!(" (`{per_hour:.1}/hr`, `{rev_count}` reversals)")
                 }
+            } else if rev_count >= 3 {
+                format!(" (`{rev_count}` reversals - possible band hunting)")
             } else {
                 String::new()
             };
@@ -387,21 +425,26 @@ impl LogSummary {
                     .map(|b| format!("{}C->{}%", b.temp_gte_c, b.fan_pct))
                     .collect();
                 let shutdown_desc = if cfg.force_static_mode {
-                    format!(
-                        "{}% static",
-                        cfg.shutdown_fan_pct.unwrap_or(cfg.fan_curve[0].fan_pct)
-                    )
+                    match cfg.shutdown_fan_pct {
+                        Some(explicit) => format!("{explicit}% static"),
+                        None => "preserve-active static".to_string(),
+                    }
                 } else {
                     "dell-dynamic".to_string()
                 };
                 let rpm_guard_desc = cfg
                     .max_fan_rpm_guard
                     .map_or_else(|| "none".to_string(), |rpm| format!("{rpm} RPM"));
+                let step_down_desc = cfg
+                    .max_step_down_bands
+                    .map_or_else(|| "unlimited".to_string(), |n| format!("{n} band(s)"));
                 out.push_str(&format!(
-                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
+                    "- **Sanitized curve profile:** `{}` | `hysteresis={}C` · `dwell={}s` · `max_step_down={}` · `auto_damp={}` · `reassert_every={}` · `emergency={}C (-{}C)` · `force_static={}` · `shutdown={}` · `rpm_guard={}` · `pre_static_cmds={}`\n",
                     curve.join(", "),
                     cfg.hysteresis_down_c,
                     cfg.min_step_hold_seconds,
+                    step_down_desc,
+                    cfg.auto_damp_hunting,
                     cfg.reassert_static_every_loops,
                     cfg.emergency_threshold_c,
                     cfg.emergency_release_delta_c,
@@ -410,6 +453,9 @@ impl LogSummary {
                     rpm_guard_desc,
                     cfg.pre_static_raw_commands.len(),
                 ));
+                if let Some(suggestion) = build_hunting_suggestion(cfg, &stats.reversals) {
+                    out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
+                }
             }
         }
 
