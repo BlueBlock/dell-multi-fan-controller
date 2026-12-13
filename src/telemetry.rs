@@ -1,3 +1,4 @@
+use crate::advisor::{compute_curve_advice, CurveAdvice, ThermalSample};
 use crate::config::{ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
 use crate::probe::sanitize_command_error;
@@ -78,6 +79,8 @@ pub struct HostTickSnapshot {
     pub effective_dwell_seconds: u64,
     pub reversals_1h: usize,
     pub tuning_suggestion: Option<String>,
+    pub temp_slope_c_per_min: f64,
+    pub inlet_boost_active: bool,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -108,6 +111,10 @@ pub struct LiveHostSnapshot {
     pub max_step_down_bands: Option<usize>,
     pub reversals_1h: usize,
     pub tuning_suggestion: Option<String>,
+    pub temp_slope_c_per_min: f64,
+    pub inlet_boost_active: bool,
+    pub control_strategy: String,
+    pub curve_advice: Option<CurveAdvice>,
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
     pub force_static_mode: bool,
@@ -157,6 +164,10 @@ impl LiveHostSnapshot {
             max_step_down_bands: server.max_step_down_bands,
             reversals_1h: 0,
             tuning_suggestion: None,
+            temp_slope_c_per_min: 0.0,
+            inlet_boost_active: false,
+            control_strategy: server.control_strategy.as_str().to_string(),
+            curve_advice: None,
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
             force_static_mode: server.force_static_mode,
@@ -449,6 +460,8 @@ impl TelemetryState {
             host.effective_dwell_seconds = tick.effective_dwell_seconds;
             host.reversals_1h = tick.reversals_1h;
             host.tuning_suggestion = tick.tuning_suggestion;
+            host.temp_slope_c_per_min = (tick.temp_slope_c_per_min * 100.0).round() / 100.0;
+            host.inlet_boost_active = tick.inlet_boost_active;
             host.last_error = None;
 
             host.push_history(HistoryPoint {
@@ -561,6 +574,69 @@ impl TelemetryState {
 
     /// Loop-liveness evaluation for `GET /healthz`.
     /// Returns `(true, payload)` for `200 OK`, or `(false, payload)` for `503 Service Unavailable`.
+    /// Refresh curve advice for a host from its in-memory history buffer.
+    pub fn refresh_curve_advice(&mut self, server: &ServerConfig) {
+        let Some(&idx) = self.name_to_index.get(&server.name) else {
+            return;
+        };
+        let host = &mut self.servers[idx];
+        let samples: Vec<ThermalSample> = host
+            .history
+            .iter()
+            .filter_map(|pt| {
+                Some(ThermalSample {
+                    cpu_temp_c: pt.cpu_temp_c?,
+                    inlet_temp_c: pt.inlet_temp_c,
+                    fan_pct: pt.fan_pct?,
+                })
+            })
+            .collect();
+        host.curve_advice = compute_curve_advice(server, &samples);
+    }
+
+    /// Update per-host UI metadata in-place during a zero-downtime config hot-reload
+    /// without clearing historical chart points or counters.
+    pub fn apply_hot_reload_configs(&mut self, updated_servers: &[ServerConfig], now_epoch: f64) {
+        for srv in updated_servers {
+            if let Some(&idx) = self.name_to_index.get(&srv.name) {
+                let host = &mut self.servers[idx];
+                host.min_step_hold_seconds = srv.min_step_hold_seconds;
+                host.hysteresis_down_c = srv.hysteresis_down_c;
+                host.auto_damp_hunting = srv.auto_damp_hunting;
+                host.max_step_down_bands = srv.max_step_down_bands;
+                host.emergency_threshold_c = srv.emergency_threshold_c;
+                host.emergency_release_delta_c = srv.emergency_release_delta_c;
+                host.force_static_mode = srv.force_static_mode;
+                host.shutdown_fan_pct = srv.shutdown_fan_pct;
+                host.max_fan_rpm_guard = srv.max_fan_rpm_guard;
+                host.reassert_static_every_loops = srv.reassert_static_every_loops;
+                host.pre_static_raw_commands_count = srv.pre_static_raw_commands.len();
+                host.control_strategy = srv.control_strategy.as_str().to_string();
+                host.fan_curve = srv
+                    .fan_curve
+                    .iter()
+                    .map(|b| FanBandDto {
+                        temp_gte_c: b.temp_gte_c,
+                        fan_pct: b.fan_pct,
+                    })
+                    .collect();
+            }
+        }
+        self.push_event(TimelineEvent {
+            ts: timestamp_now(),
+            epoch: now_epoch,
+            server_index: 0,
+            server: "config-reloader".to_string(),
+            level: "info".to_string(),
+            mode: "reload".to_string(),
+            reason: "config-hot-reload".to_string(),
+            detail: format!(
+                "Hot-reloaded curves & tuning for {} server(s) with zero downtime",
+                updated_servers.len()
+            ),
+        });
+    }
+
     /// Update HA hot-standby / failover status for Web UI, `/healthz`, and Prometheus `/metrics`.
     pub fn update_ha_status(
         &mut self,
@@ -849,6 +925,26 @@ impl TelemetryState {
                 "dmfc_server_reversals_1h{{server=\"{}\"}} {}\n",
                 prom_escape(&host.name),
                 host.reversals_1h
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_cpu_temp_slope_c_per_min Smoothed CPU temperature velocity in C per minute.\n");
+        out.push_str("# TYPE dmfc_server_cpu_temp_slope_c_per_min gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_cpu_temp_slope_c_per_min{{server=\"{}\"}} {:.2}\n",
+                prom_escape(&host.name),
+                host.temp_slope_c_per_min
+            ));
+        }
+
+        out.push_str("# HELP dmfc_server_inlet_boost_active Whether ambient inlet temperature fan boost is active (1=yes, 0=no).\n");
+        out.push_str("# TYPE dmfc_server_inlet_boost_active gauge\n");
+        for host in &self.servers {
+            out.push_str(&format!(
+                "dmfc_server_inlet_boost_active{{server=\"{}\"}} {}\n",
+                prom_escape(&host.name),
+                i32::from(host.inlet_boost_active)
             ));
         }
 

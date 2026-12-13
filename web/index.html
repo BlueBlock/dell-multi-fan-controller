@@ -1245,6 +1245,17 @@ body {
           <strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span>
         </div>`);
     }
+    if (server.curve_advice) {
+      warnItems.push(`
+        <details class="host-warn-pill info" style="display:block;cursor:pointer">
+          <summary style="font-weight:600">Learned Curve Advisor (${server.curve_advice.samples} samples · click for suggested JSON)</summary>
+          <div style="margin-top:6px;line-height:1.45">${esc(server.curve_advice.summary)}</div>
+          <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <code style="font-family:var(--font-mono);font-size:0.72rem;word-break:break-all">${esc(server.curve_advice.suggested_json)}</code>
+            <button type="button" class="btn btn-sm" data-copy-curve="${esc(server.curve_advice.suggested_json)}">Copy JSON</button>
+          </div>
+        </details>`);
+    }
     const warningsHtml = warnItems.length
       ? `<div class="host-warnings">${warnItems.join("")}</div>`
       : "";
@@ -1259,6 +1270,8 @@ body {
               <h3 class="server-name">${esc(server.name)}</h3>
               ${statusBadge(server)}
               ${server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
+              ${server.control_strategy === "pid" ? `<span class="badge badge-accent" title="Smooth bounded Target-Temp PID control">PID</span>` : ""}
+              ${server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
               ${server.adaptive_damping_level > 0 ? `<span class="badge badge-accent" title="Adaptive anti-hunting active">DAMP L${server.adaptive_damping_level}</span>` : ""}
             </div>
             <div class="server-meta">
@@ -1274,7 +1287,7 @@ body {
           <div class="metric-box">
             <div class="label">CPU Max Temp</div>
             <div class="val" style="color:${tCol}">${server.cpu_temp_c != null ? `${server.cpu_temp_c}°C` : "--"}</div>
-            <div class="sub">Emerg ${server.emergency_threshold_c}°C</div>
+            <div class="sub">Emerg ${server.emergency_threshold_c}°C${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${(server.temp_slope_c_per_min > 0 ? "+" : "")}${Number(server.temp_slope_c_per_min).toFixed(1)}°C/m` : ""}</div>
             <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
           </div>
           <div class="metric-box">
@@ -1448,6 +1461,19 @@ body {
       btn.addEventListener("click", () => {
         const idx = btn.getAttribute("data-probe-idx");
         openReportModal("probe", idx);
+      });
+    });
+    grid.querySelectorAll("[data-copy-curve]").forEach(btn => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const text = btn.dataset.copyCurve || "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => {
+            const orig = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => { btn.textContent = orig; }, 1600);
+          }).catch(() => {});
+        }
       });
     });
   }

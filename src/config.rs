@@ -33,6 +33,86 @@ pub struct FanBand {
     pub fan_pct: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlStrategy {
+    #[default]
+    Curve,
+    Pid,
+}
+
+impl ControlStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ControlStrategy::Curve => "curve",
+            ControlStrategy::Pid => "pid",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "curve" => Ok(ControlStrategy::Curve),
+            "pid" => Ok(ControlStrategy::Pid),
+            other => Err(format!(
+                "control_strategy must be 'curve' or 'pid', got '{other}'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PidConfig {
+    pub target_temp_c: i32,
+    pub min_fan_pct: u8,
+    pub max_fan_pct: u8,
+    pub deadband_c: i32,
+    pub kp: f64,
+    pub ki: f64,
+    pub kd: f64,
+    pub max_step_up_pct: u8,
+    pub max_step_down_pct: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WebhookFormat {
+    #[default]
+    Generic,
+    Ntfy,
+    Gotify,
+}
+
+impl WebhookFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WebhookFormat::Generic => "generic",
+            WebhookFormat::Ntfy => "ntfy",
+            WebhookFormat::Gotify => "gotify",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "generic" => Ok(WebhookFormat::Generic),
+            "ntfy" => Ok(WebhookFormat::Ntfy),
+            "gotify" => Ok(WebhookFormat::Gotify),
+            other => Err(format!(
+                "webhook.format must be 'generic', 'ntfy', or 'gotify', got '{other}'"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebhookConfig {
+    pub name: String,
+    pub enabled: bool,
+    pub url: String,
+    pub format: WebhookFormat,
+    pub cooldown_seconds: u64,
+    pub timeout_seconds: u64,
+    pub auth_header: Option<String>,
+    pub token: Option<SecretString>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub name: String,
@@ -53,6 +133,11 @@ pub struct ServerConfig {
     pub command_timeout_seconds: Option<u64>,
     pub max_step_down_bands: Option<usize>,
     pub auto_damp_hunting: bool,
+    pub predictive_lead_seconds: u64,
+    pub inlet_temp_boost_threshold_c: Option<i32>,
+    pub inlet_fan_offset_pct: u8,
+    pub control_strategy: ControlStrategy,
+    pub pid: Option<PidConfig>,
     pub fan_curve: Vec<FanBand>,
 }
 
@@ -157,8 +242,10 @@ pub struct ControllerConfig {
     pub debug_log_mode: DebugLogMode,
     pub web_ui_enabled: bool,
     pub web_ui_bind: String,
+    pub config_watch_seconds: u64,
     pub mqtt: Option<MqttConfig>,
     pub ha: HaConfig,
+    pub webhooks: Vec<WebhookConfig>,
 }
 
 impl ControllerConfig {
@@ -210,6 +297,49 @@ struct RawHaConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawWebhookConfig {
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default = "default_webhook_cooldown")]
+    cooldown_seconds: i64,
+    #[serde(default = "default_ha_primary_timeout")]
+    timeout_seconds: i64,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPidConfig {
+    target_temp_c: i32,
+    min_fan_pct: i64,
+    max_fan_pct: i64,
+    #[serde(default = "default_pid_deadband")]
+    deadband_c: i32,
+    #[serde(default = "default_pid_kp")]
+    kp: f64,
+    #[serde(default = "default_pid_ki")]
+    ki: f64,
+    #[serde(default = "default_pid_kd")]
+    kd: f64,
+    #[serde(default = "default_pid_max_step_up")]
+    max_step_up_pct: i64,
+    #[serde(default = "default_pid_max_step_down")]
+    max_step_down_pct: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_loop_interval")]
     loop_interval_seconds: i64,
@@ -229,10 +359,14 @@ struct RawConfig {
     web_ui_enabled: bool,
     #[serde(default = "default_web_ui_bind")]
     web_ui_bind: String,
+    #[serde(default = "default_config_watch_seconds")]
+    config_watch_seconds: i64,
     #[serde(default)]
     mqtt: Option<RawMqttConfig>,
     #[serde(default)]
     ha: Option<RawHaConfig>,
+    #[serde(default)]
+    webhooks: Vec<RawWebhookConfig>,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -282,6 +416,16 @@ struct RawServer {
     max_step_down_bands: Option<i64>,
     #[serde(default = "default_true")]
     auto_damp_hunting: bool,
+    #[serde(default)]
+    predictive_lead_seconds: i64,
+    #[serde(default)]
+    inlet_temp_boost_threshold_c: Option<i32>,
+    #[serde(default = "default_inlet_fan_offset")]
+    inlet_fan_offset_pct: i64,
+    #[serde(default)]
+    control_strategy: Option<String>,
+    #[serde(default)]
+    pid: Option<RawPidConfig>,
     #[serde(default)]
     fan_curve: Vec<RawFanBand>,
 }
@@ -336,6 +480,42 @@ fn default_ha_failback_delay() -> i64 {
 
 fn default_ha_primary_timeout() -> i64 {
     5
+}
+
+fn default_config_watch_seconds() -> i64 {
+    15
+}
+
+fn default_inlet_fan_offset() -> i64 {
+    5
+}
+
+fn default_webhook_cooldown() -> i64 {
+    300
+}
+
+fn default_pid_deadband() -> i32 {
+    2
+}
+
+fn default_pid_kp() -> f64 {
+    1.2
+}
+
+fn default_pid_ki() -> f64 {
+    0.04
+}
+
+fn default_pid_kd() -> f64 {
+    0.35
+}
+
+fn default_pid_max_step_up() -> i64 {
+    8
+}
+
+fn default_pid_max_step_down() -> i64 {
+    2
 }
 
 fn default_true() -> bool {
@@ -640,6 +820,105 @@ where
     Ok(cfg)
 }
 
+fn resolve_webhooks<F>(
+    raw_list: Vec<RawWebhookConfig>,
+    env_lookup: &F,
+    require_credentials: bool,
+) -> Result<Vec<WebhookConfig>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = Vec::with_capacity(raw_list.len());
+    for (idx, raw) in raw_list.into_iter().enumerate() {
+        let name = if raw.name.trim().is_empty() {
+            format!("webhook-{}", idx + 1)
+        } else {
+            raw.name.trim().to_string()
+        };
+        let format = match raw.format.as_deref() {
+            Some(f) => WebhookFormat::parse(f)?,
+            None => WebhookFormat::Generic,
+        };
+        if raw.cooldown_seconds < 0 {
+            return Err(format!("webhooks[{name}]: cooldown_seconds must be >= 0"));
+        }
+        if raw.timeout_seconds < 1 {
+            return Err(format!("webhooks[{name}]: timeout_seconds must be >= 1"));
+        }
+        let url = raw.url.trim().to_string();
+        if raw.enabled {
+            if url.is_empty() {
+                return Err(format!(
+                    "webhooks[{name}]: url cannot be empty when enabled"
+                ));
+            }
+            crate::ha::parse_http_url(&url).map_err(|e| format!("webhooks[{name}]: {e}"))?;
+        }
+        let auth_header = raw
+            .auth_header
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        if let Some(ref h) = auth_header {
+            if h.contains('\r') || h.contains('\n') || h.contains(':') {
+                return Err(format!(
+                    "webhooks[{name}]: auth_header contains invalid characters"
+                ));
+            }
+        }
+        let token = if require_credentials && raw.enabled {
+            if let Some(env_var) = &raw.token_env {
+                let env_name = env_var.trim();
+                if env_name.is_empty() {
+                    return Err(format!("webhooks[{name}]: token_env cannot be empty"));
+                }
+                let val = env_lookup(env_name).unwrap_or_default();
+                if val.is_empty() {
+                    return Err(format!(
+                        "webhooks[{name}]: environment variable '{env_name}' is not set or empty"
+                    ));
+                }
+                Some(SecretString::new(val))
+            } else if let Some(tok_file) = &raw.token_file {
+                let file_path = tok_file.trim();
+                if file_path.is_empty() {
+                    return Err(format!("webhooks[{name}]: token_file cannot be empty"));
+                }
+                let content = fs::read_to_string(file_path).map_err(|e| {
+                    format!("webhooks[{name}]: unable to read token file '{file_path}': {e}")
+                })?;
+                let val = content.trim().to_string();
+                if val.is_empty() {
+                    return Err(format!(
+                        "webhooks[{name}]: token file '{file_path}' is empty"
+                    ));
+                }
+                Some(SecretString::new(val))
+            } else if let Some(direct) = &raw.token {
+                if direct.is_empty() {
+                    return Err(format!("webhooks[{name}]: token cannot be empty"));
+                }
+                Some(SecretString::new(direct.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        out.push(WebhookConfig {
+            name,
+            enabled: raw.enabled,
+            url,
+            format,
+            cooldown_seconds: raw.cooldown_seconds as u64,
+            timeout_seconds: raw.timeout_seconds as u64,
+            auth_header,
+            token,
+        });
+    }
+    Ok(out)
+}
+
 pub fn load_config(config_path: &Path) -> Result<(ControllerConfig, Vec<ServerConfig>), String> {
     load_config_with_env(config_path, |key| std::env::var(key).ok())
 }
@@ -711,8 +990,12 @@ where
         return Err("web_ui_bind cannot be empty".to_string());
     }
 
+    if raw.config_watch_seconds < 0 {
+        return Err("config_watch_seconds must be >= 0".to_string());
+    }
     let mqtt = resolve_mqtt_config(raw.mqtt, &env_lookup, require_credentials)?;
     let ha = resolve_ha_config(raw.ha, &env_lookup)?;
+    let webhooks = resolve_webhooks(raw.webhooks, &env_lookup, require_credentials)?;
 
     let controller_config = ControllerConfig {
         loop_interval_seconds: raw.loop_interval_seconds as u64,
@@ -724,8 +1007,10 @@ where
         debug_log_mode,
         web_ui_enabled: raw.web_ui_enabled,
         web_ui_bind,
+        config_watch_seconds: raw.config_watch_seconds as u64,
         mqtt,
         ha,
+        webhooks,
     };
 
     if raw.servers.is_empty() {
@@ -738,6 +1023,54 @@ where
         let pre_static_raw_commands =
             parse_raw_sequences(item.pre_static_raw_commands.as_deref(), &name)?;
 
+        let control_strategy = match item.control_strategy.as_deref() {
+            Some(s) => ControlStrategy::parse(s).map_err(|e| format!("{name}: {e}"))?,
+            None => ControlStrategy::Curve,
+        };
+
+        let pid = match item.pid {
+            Some(ref p) => {
+                if !(1..=100).contains(&p.min_fan_pct) || !(1..=100).contains(&p.max_fan_pct) {
+                    return Err(format!("{name}: pid min/max_fan_pct must be 1..100"));
+                }
+                if p.min_fan_pct > p.max_fan_pct {
+                    return Err(format!(
+                        "{name}: pid min_fan_pct ({}) must be <= max_fan_pct ({})",
+                        p.min_fan_pct, p.max_fan_pct
+                    ));
+                }
+                if p.deadband_c < 0 {
+                    return Err(format!("{name}: pid deadband_c must be >= 0"));
+                }
+                if !(1..=50).contains(&p.max_step_up_pct)
+                    || !(1..=50).contains(&p.max_step_down_pct)
+                {
+                    return Err(format!("{name}: pid max_step_up/down_pct must be 1..50"));
+                }
+                if p.kp < 0.0 || p.ki < 0.0 || p.kd < 0.0 {
+                    return Err(format!("{name}: pid kp/ki/kd must be >= 0"));
+                }
+                Some(PidConfig {
+                    target_temp_c: p.target_temp_c,
+                    min_fan_pct: p.min_fan_pct as u8,
+                    max_fan_pct: p.max_fan_pct as u8,
+                    deadband_c: p.deadband_c,
+                    kp: p.kp,
+                    ki: p.ki,
+                    kd: p.kd,
+                    max_step_up_pct: p.max_step_up_pct as u8,
+                    max_step_down_pct: p.max_step_down_pct as u8,
+                })
+            }
+            None => None,
+        };
+
+        if control_strategy == ControlStrategy::Pid && pid.is_none() {
+            return Err(format!(
+                "{name}: 'pid' configuration block is required when control_strategy is 'pid'"
+            ));
+        }
+
         let mut raw_bands = Vec::with_capacity(item.fan_curve.len());
         for b in &item.fan_curve {
             if !(1..=100).contains(&b.fan_pct) {
@@ -748,7 +1081,33 @@ where
                 fan_pct: b.fan_pct as u8,
             });
         }
+        // In PID mode, fan_curve is optional — synthesize a safe 2-band fallback for UI/emergency/shutdown floor.
+        if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid {
+            if let Some(ref p) = pid {
+                raw_bands.push(FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: p.min_fan_pct,
+                });
+                raw_bands.push(FanBand {
+                    temp_gte_c: item.emergency_threshold_c,
+                    fan_pct: p.max_fan_pct,
+                });
+            }
+        }
         let fan_curve = sort_and_validate_bands(raw_bands, &name)?;
+
+        if item.predictive_lead_seconds < 0 || item.predictive_lead_seconds > 180 {
+            return Err(format!(
+                "{name}: predictive_lead_seconds must be 0..180, got {}",
+                item.predictive_lead_seconds
+            ));
+        }
+        if !(1..=50).contains(&item.inlet_fan_offset_pct) {
+            return Err(format!(
+                "{name}: inlet_fan_offset_pct must be 1..50, got {}",
+                item.inlet_fan_offset_pct
+            ));
+        }
 
         let shutdown_fan_pct = match item.shutdown_fan_pct {
             Some(val) if (1..=100).contains(&val) => Some(val as u8),
@@ -814,6 +1173,11 @@ where
             command_timeout_seconds,
             max_step_down_bands,
             auto_damp_hunting: item.auto_damp_hunting,
+            predictive_lead_seconds: item.predictive_lead_seconds as u64,
+            inlet_temp_boost_threshold_c: item.inlet_temp_boost_threshold_c,
+            inlet_fan_offset_pct: item.inlet_fan_offset_pct as u8,
+            control_strategy,
+            pid,
             fan_curve,
         });
     }

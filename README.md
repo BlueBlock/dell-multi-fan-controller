@@ -22,7 +22,9 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Built-in read-only Web UI, Prometheus & Home Assistant MQTT Auto-Discovery (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, live animated SVG fan rotors (with clickable low-bandwidth/RDP pause toggle), interactive stepped fan-curve overlays, dual-axis history charts (`15m`–`24h`), active warnings & event timeline, one-click **"Review & Submit to GitHub"** scrubbed report modal, read-only Prometheus `GET /metrics`, loop-liveness `GET /healthz`, and optional **native Home Assistant MQTT Auto-Discovery** (zero extra crates). Web UI is enabled by default on `:8080` and cleanly disableable (`web_ui_enabled: false` / `--no-web-ui` / `WEB_UI_ENABLED=false`); MQTT is opt-in.
 - **Concurrent per-host polling:** Each enabled server runs on its own independent worker thread so a slow WAN iDRAC or unreachable host timeout never stalls thermal reactions on healthy local hosts.
 - **Per-host multi-band curves:** Map CPU-zone temperatures to exact static fan percentages per server.
-- **Smart anti-oscillation & adaptive anti-hunting:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied, with optional gradual step-down (`max_step_down_bands`) and automatic runtime anti-hunting damping (`auto_damp_hunting: true`) that temporarily widens down-step damping when rapid up/down reversals occur and decays cleanly once calm.
+- **Smart anti-oscillation, predictive cooling & optional PID mode:** Step up **immediately** on heat spikes (with optional `predictive_lead_seconds` `dT/dt` lead-ahead and `inlet_temp_boost_threshold_c` ambient room protection); step down only after **both** hysteresis and dwell are satisfied (with optional `max_step_down_bands`, automatic `auto_damp_hunting: true`, and an optional hands-free bounded **Target-Temp PID** mode `control_strategy: "pid"`).
+- **Self-learning Curve Advisor & zero-downtime hot-reload:** Learns each server's observed thermal envelope and cooling gain to suggest a tailored copy-paste 5-band curve in the Web UI & `--summarize-log`, and automatically hot-reloads validated `servers.json` curve edits in-place (`config_watch_seconds: 15`) with zero downtime or lost chart history.
+- **Built-in alert webhooks:** Optional zero-dependency HTTP `POST` webhooks (`generic`, `ntfy`, `gotify`) with cooldown deduplication for thermal emergencies, RPM-guard events, prolonged IPMI outages, and HA failover/failback.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
 - **Optional Hot-Standby High Availability (`ha`):** Run a zero-dependency active-standby pair across two hosts using built-in HTTP `/healthz` peer monitoring (`0` IPMI writes while standing by, automatic failover after `90s`, clean failback without stomping Primary, and shared `servers.json` via `HA_ROLE` / `HA_PRIMARY_URL`).
@@ -64,7 +66,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.6.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.7.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -208,7 +210,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.6.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.7.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -272,7 +274,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.6.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.7.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -309,8 +311,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.6.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.6`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.7.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.7`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -410,8 +412,10 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `debug_log_mode` | string | `"all"` | `"all"` logs every loop tick; `"changes"` logs startup, band shifts, emergencies, reasserts, mode changes, and errors |
 | `web_ui_enabled` | boolean | `true` | Enable/disable the built-in read-only Web UI (also overridable via `WEB_UI_ENABLED=false` or `--no-web-ui`) |
 | `web_ui_bind` | string | `"0.0.0.0:8080"` | Bind `host:port` for the built-in Web UI (also overridable via `WEB_UI_BIND` or `--web-ui-bind`) |
+| `config_watch_seconds` | integer | `15` | Auto-reload validated `servers.json` curve/tuning edits in-place with zero downtime (`0` = disabled) |
 | `mqtt` | object / null | `null` | Optional Home Assistant MQTT Auto-Discovery config (see table below; overridable via `MQTT_ENABLED=false`) |
 | `ha` | object / null | `standalone` | Optional Hot-Standby HA config (see table below; overridable via `HA_ROLE` and `HA_PRIMARY_URL`) |
+| `webhooks` | array | `[]` | Optional alert webhooks (`name`, `enabled`, `url`, `format`: `"generic"` \| `"ntfy"` \| `"gotify"`, `cooldown_seconds`, `token_env`/`token_file`/`token`) |
 | `servers` | array | *required* | List of server objects (at least one enabled server required) |
 
 ### Optional `mqtt` Settings (Home Assistant Auto-Discovery)
@@ -457,6 +461,11 @@ See [config/servers.example.json](config/servers.example.json) for a complete, s
 | `min_step_hold_seconds` | integer | `180` | Minimum dwell seconds in the current band before stepping down |
 | `max_step_down_bands` | integer / null | `null` | Optional maximum bands to step down per dwell period (`>= 1`, e.g. `1` for gradual cooldown; `null` = unlimited). Step-up is always immediate |
 | `auto_damp_hunting` | boolean | `true` | Automatically widen down-step hysteresis (`+1C`/`+2C`) and dwell (`2x`/`3x`, max `600s`) if `>= 3` up/down reversals occur in 60m; decays back to baseline when calm |
+| `predictive_lead_seconds` | integer | `0` | Optional `dT/dt` lead-ahead seconds (`0..180`, e.g. `30`) to pre-emptively step up early on fast heat spikes (step-up only, capped at `+12C`) |
+| `inlet_temp_boost_threshold_c` | integer / null | `null` | Optional ambient `Inlet Temp` threshold (C) above which fan duty is boosted by `inlet_fan_offset_pct` |
+| `inlet_fan_offset_pct` | integer | `5` | Additional static fan % added when `inlet_temp_boost_threshold_c` is exceeded (`1..50`) |
+| `control_strategy` | string | `"curve"` | `"curve"` (multi-band step table) or `"pid"` (smooth bounded Target-Temp PI+D control) |
+| `pid` | object / null | `null` | Required when `control_strategy` is `"pid"`: `{ target_temp_c, min_fan_pct, max_fan_pct, deadband_c (2), kp (1.2), ki (0.04), kd (0.35), max_step_up_pct (8), max_step_down_pct (2) }` |
 | `reassert_static_every_loops` | integer | `10` | Loops between periodic static refreshes (`1` = every loop) |
 | `emergency_threshold_c` | integer | `72` | CPU temperature (C) triggering emergency handling |
 | `emergency_release_delta_c` | integer | `4` | Cooldown margin (C) below `emergency_threshold_c` to exit Dell dynamic mode |

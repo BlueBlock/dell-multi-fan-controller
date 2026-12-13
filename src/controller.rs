@@ -1,4 +1,4 @@
-use crate::config::{DebugLogMode, FanBand, ServerConfig};
+use crate::config::{ControlStrategy, DebugLogMode, FanBand, PidConfig, ServerConfig};
 use crate::ipmi::{
     apply_dell_dynamic, apply_user_static, parse_fan_rpms, parse_temperatures, IpmiRunner,
 };
@@ -45,6 +45,112 @@ pub struct ServerState {
     pub recent_reversals: VecDeque<(f64, usize, usize)>,
     /// Current runtime adaptive damping level (`0` = off, `1` = +1C / 2x dwell, `2` = +2C / 3x dwell).
     pub adaptive_damping_level: u8,
+    /// Previous CPU temperature reading for `dT/dt` thermal velocity calculation.
+    pub last_cpu_temp_c: Option<i32>,
+    /// Timestamp of previous CPU temperature reading.
+    pub last_sample_epoch: f64,
+    /// Exponentially smoothed CPU temperature velocity (`°C/min`).
+    pub temp_slope_c_per_min: f64,
+    /// Anti-windup integral accumulator for `ControlStrategy::Pid`.
+    pub pid_integral: f64,
+}
+
+/// Update exponentially smoothed CPU temperature velocity (`°C/min`, `alpha = 0.4`).
+pub fn update_temp_slope(state: &ServerState, current_cpu_c: i32, now_epoch: f64) -> f64 {
+    if let Some(prev_c) = state.last_cpu_temp_c {
+        let dt = now_epoch - state.last_sample_epoch;
+        if (1.0..=600.0).contains(&dt) {
+            let inst_slope = (f64::from(current_cpu_c - prev_c) / dt) * 60.0;
+            let ema = 0.4 * inst_slope + 0.6 * state.temp_slope_c_per_min;
+            return ema.clamp(-20.0, 30.0);
+        }
+    }
+    0.0
+}
+
+/// Project effective temperature ahead by `lead_seconds` when CPU temp is rising (`slope > 0`).
+/// Used ONLY for step-up evaluation (capped at `+12C`) so rapid spikes pre-emptively ramp fans.
+pub fn effective_predictive_temp(cpu_c: i32, slope_c_per_min: f64, lead_seconds: u64) -> i32 {
+    if lead_seconds == 0 || slope_c_per_min <= 0.0 {
+        return cpu_c;
+    }
+    let boost = ((slope_c_per_min / 60.0) * lead_seconds as f64)
+        .clamp(0.0, 12.0)
+        .round() as i32;
+    cpu_c + boost
+}
+
+/// Apply optional ambient inlet temperature fan boost (`+inlet_fan_offset_pct`, capped at 100%).
+pub fn apply_inlet_boost(
+    server: &ServerConfig,
+    base_fan_pct: u8,
+    inlet_temp_c: Option<i32>,
+) -> (u8, bool) {
+    if let (Some(thresh), Some(inlet)) = (server.inlet_temp_boost_threshold_c, inlet_temp_c) {
+        if inlet >= thresh {
+            return (
+                base_fan_pct
+                    .saturating_add(server.inlet_fan_offset_pct)
+                    .min(100),
+                true,
+            );
+        }
+    }
+    (base_fan_pct, false)
+}
+
+/// Bounded smooth PI+D fan controller for `ControlStrategy::Pid`.
+pub fn compute_pid_fan_pct(
+    pid: &PidConfig,
+    state: &ServerState,
+    cpu_c: i32,
+    slope_c_per_min: f64,
+    dt_secs: f64,
+) -> (u8, f64, &'static str) {
+    let error = f64::from(cpu_c - pid.target_temp_c);
+    if !state.initialized {
+        let initial = if error > 0.0 {
+            let bump = (pid.kp * error).round() as i32;
+            (i32::from(pid.min_fan_pct) + bump)
+                .clamp(i32::from(pid.min_fan_pct), i32::from(pid.max_fan_pct)) as u8
+        } else {
+            pid.min_fan_pct
+        };
+        return (initial, 0.0, "startup-init");
+    }
+
+    let current = state.fan_pct.clamp(pid.min_fan_pct, pid.max_fan_pct);
+    if error.abs() <= f64::from(pid.deadband_c) && slope_c_per_min <= 3.0 {
+        return (current, state.pid_integral * 0.95, "pid-hold");
+    }
+
+    let dt_min = (dt_secs / 60.0).clamp(0.05, 5.0);
+    let next_integral = (state.pid_integral + error * dt_min).clamp(-50.0, 50.0);
+    let p_term = pid.kp * error;
+    let i_term = pid.ki * next_integral;
+    let d_term = pid.kd * slope_c_per_min.max(0.0);
+
+    let mut delta = (p_term + i_term + d_term).round() as i32;
+    if delta == 0 && error > f64::from(pid.deadband_c) {
+        delta = 1;
+    } else if delta == 0 && error < -f64::from(pid.deadband_c) {
+        delta = -1;
+    }
+    delta = delta.clamp(
+        -i32::from(pid.max_step_down_pct),
+        i32::from(pid.max_step_up_pct),
+    );
+
+    let next_pct = (i32::from(current) + delta)
+        .clamp(i32::from(pid.min_fan_pct), i32::from(pid.max_fan_pct)) as u8;
+    let reason = if next_pct > current {
+        "pid-up"
+    } else if next_pct < current {
+        "pid-down"
+    } else {
+        "pid-hold"
+    };
+    (next_pct, next_integral, reason)
 }
 
 pub fn effective_damping(server: &ServerConfig, level: u8) -> (i32, u64) {
@@ -376,6 +482,10 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         last_step_direction: 0,
         recent_reversals: VecDeque::new(),
         adaptive_damping_level: 0,
+        last_cpu_temp_c: None,
+        last_sample_epoch: 0.0,
+        temp_slope_c_per_min: 0.0,
+        pid_integral: 0.0,
     }
 }
 
@@ -564,16 +674,26 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             effective_dwell_seconds: eff_dwell,
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
+            temp_slope_c_per_min: 0.0,
+            inlet_boost_active: false,
         };
         // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
         // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
         // since iDRAC resets fans to Dell automatic mode across power cycles.
         let mut next_state = state.clone();
         mark_state_for_reinit(&mut next_state);
+        next_state.last_cpu_temp_c = None;
+        next_state.temp_slope_c_per_min = 0.0;
         return Ok((next_state, snap));
     }
 
     let max_cpu = *cpu_temps.iter().max().expect("cpu_temps is non-empty");
+    let slope_c_per_min = update_temp_slope(state, max_cpu, now_epoch);
+    let dt_secs = if state.last_sample_epoch > 0.0 && now_epoch > state.last_sample_epoch {
+        now_epoch - state.last_sample_epoch
+    } else {
+        30.0
+    };
     let emergency_release_temp = server.emergency_threshold_c - server.emergency_release_delta_c;
 
     if max_cpu >= server.emergency_threshold_c {
@@ -611,6 +731,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_step_direction: 1,
                 recent_reversals: reversals.clone(),
                 adaptive_damping_level: damping_level,
+                last_cpu_temp_c: Some(max_cpu),
+                last_sample_epoch: now_epoch,
+                temp_slope_c_per_min: slope_c_per_min,
+                pid_integral: state.pid_integral,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -631,6 +755,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 effective_dwell_seconds: eff_dwell,
                 reversals_1h: reversals.len(),
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
+                temp_slope_c_per_min: slope_c_per_min,
+                inlet_boost_active: false,
             };
             return Ok((next, snap));
         }
@@ -666,6 +792,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_step_direction: state.last_step_direction,
                 recent_reversals: reversals.clone(),
                 adaptive_damping_level: damping_level,
+                last_cpu_temp_c: Some(max_cpu),
+                last_sample_epoch: now_epoch,
+                temp_slope_c_per_min: slope_c_per_min,
+                pid_integral: 0.0,
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
@@ -686,6 +816,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 effective_dwell_seconds: eff_dwell,
                 reversals_1h: reversals.len(),
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
+                temp_slope_c_per_min: slope_c_per_min,
+                inlet_boost_active: false,
             };
             return Ok((next, snap));
         }
@@ -728,19 +860,21 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             effective_dwell_seconds: eff_dwell,
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
+            temp_slope_c_per_min: slope_c_per_min,
+            inlet_boost_active: false,
         };
-        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
-        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
-        // since iDRAC resets fans to Dell automatic mode across power cycles.
         let mut next_state = state.clone();
-        mark_state_for_reinit(&mut next_state);
+        next_state.last_cpu_temp_c = Some(max_cpu);
+        next_state.last_sample_epoch = now_epoch;
+        next_state.temp_slope_c_per_min = slope_c_per_min;
         return Ok((next_state, snap));
     }
 
     if state.mode == ControlMode::DellDynamic {
         if max_cpu <= emergency_release_temp {
             let desired_idx = band_for_temp(max_cpu, &server.fan_curve);
-            let desired_fan = server.fan_curve[desired_idx].fan_pct;
+            let (desired_fan, inlet_boost_active) =
+                apply_inlet_boost(server, server.fan_curve[desired_idx].fan_pct, inlet_temp);
             apply_user_static(runner, server, desired_fan, timeout_seconds)?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-exit release<={}C",
@@ -773,6 +907,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 last_step_direction: 0,
                 recent_reversals: reversals.clone(),
                 adaptive_damping_level: damping_level,
+                last_cpu_temp_c: Some(max_cpu),
+                last_sample_epoch: now_epoch,
+                temp_slope_c_per_min: slope_c_per_min,
+                pid_integral: 0.0,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -793,6 +931,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
                 effective_dwell_seconds: eff_dwell,
                 reversals_1h: reversals.len(),
                 tuning_suggestion: build_hunting_suggestion(server, &reversals),
+                temp_slope_c_per_min: slope_c_per_min,
+                inlet_boost_active,
             };
             return Ok((next, snap));
         }
@@ -836,31 +976,70 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             effective_dwell_seconds: eff_dwell,
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
+            temp_slope_c_per_min: slope_c_per_min,
+            inlet_boost_active: false,
         };
-        // Reset `initialized` so the very first tick when CPU sensors return (after power-on or
-        // reboot) immediately re-applies `pre_static_raw_commands` and manual static fan control,
-        // since iDRAC resets fans to Dell automatic mode across power cycles.
         let mut next_state = state.clone();
-        mark_state_for_reinit(&mut next_state);
+        next_state.last_cpu_temp_c = Some(max_cpu);
+        next_state.last_sample_epoch = now_epoch;
+        next_state.temp_slope_c_per_min = slope_c_per_min;
         return Ok((next_state, snap));
     }
 
     let mut eval_state = state.clone();
     eval_state.adaptive_damping_level = damping_level;
-    let (desired_idx, base_reason) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
-    let desired_fan = server.fan_curve[desired_idx].fan_pct;
+    // Clamp band_index safely in case a hot-reload shortened `fan_curve`.
+    eval_state.band_index = eval_state.band_index.min(server.fan_curve.len() - 1);
+
+    let (desired_idx, raw_fan_pct, base_reason, next_pid_integral) =
+        if server.control_strategy == ControlStrategy::Pid {
+            if let Some(ref pid) = server.pid {
+                let (pid_pct, next_int, pid_reason) =
+                    compute_pid_fan_pct(pid, &eval_state, max_cpu, slope_c_per_min, dt_secs);
+                let idx = band_for_temp(max_cpu, &server.fan_curve);
+                (idx, pid_pct, pid_reason, next_int)
+            } else {
+                let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
+                (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+            }
+        } else {
+            let pred_temp =
+                effective_predictive_temp(max_cpu, slope_c_per_min, server.predictive_lead_seconds);
+            let pred_idx = band_for_temp(pred_temp, &server.fan_curve);
+            if eval_state.initialized && pred_temp > max_cpu && pred_idx > eval_state.band_index {
+                (
+                    pred_idx,
+                    server.fan_curve[pred_idx].fan_pct,
+                    "predictive band up",
+                    0.0,
+                )
+            } else {
+                let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
+                (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+            }
+        };
+
+    let (desired_fan, inlet_boost_active) = apply_inlet_boost(server, raw_fan_pct, inlet_temp);
+    let reason_with_inlet = if inlet_boost_active && !base_reason.contains("inlet") {
+        format!("{base_reason}+inlet-boost")
+    } else {
+        base_reason.to_string()
+    };
 
     if !state.initialized || desired_fan != state.fan_pct {
         let mut next_dir = state.last_step_direction;
-        if state.initialized && desired_idx != state.band_index {
-            let new_dir: i8 = if desired_idx > state.band_index {
+        if state.initialized
+            && server.control_strategy == ControlStrategy::Curve
+            && desired_idx != eval_state.band_index
+        {
+            let new_dir: i8 = if desired_idx > eval_state.band_index {
                 1
             } else {
                 -1
             };
             if state.last_step_direction != 0 && new_dir != state.last_step_direction {
-                let low = state.band_index.min(desired_idx);
-                let high = state.band_index.max(desired_idx);
+                let low = eval_state.band_index.min(desired_idx);
+                let high = eval_state.band_index.max(desired_idx);
                 reversals.push_back((now_epoch, low, high));
                 let new_level =
                     prune_and_evaluate_damping(server, &mut reversals, damping_level, now_epoch);
@@ -883,14 +1062,14 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         apply_user_static(runner, server, desired_fan, timeout_seconds)?;
         log_line(&format!(
             "[{}] temp={}C mode=static fan={}% reason={} band={}",
-            server.name, max_cpu, desired_fan, base_reason, desired_idx
+            server.name, max_cpu, desired_fan, reason_with_inlet, desired_idx
         ));
 
         let mut payload = Map::new();
         payload.insert("server".into(), Value::from(server.name.clone()));
         payload.insert("mode".into(), Value::from("static"));
         payload.insert("temp_c".into(), Value::from(max_cpu));
-        payload.insert("reason".into(), Value::from(base_reason));
+        payload.insert("reason".into(), Value::from(reason_with_inlet.clone()));
         payload.insert("fan_pct".into(), Value::from(desired_fan));
         payload.insert("band_index".into(), Value::from(desired_idx));
         payload.insert(
@@ -900,6 +1079,9 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
         if damping_level > 0 {
             payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
+        }
+        if inlet_boost_active {
+            payload.insert("inlet_boost".into(), Value::from(true));
         }
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
         debug_logger.write_event(payload);
@@ -914,10 +1096,14 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             last_step_direction: next_dir,
             recent_reversals: reversals.clone(),
             adaptive_damping_level: damping_level,
+            last_cpu_temp_c: Some(max_cpu),
+            last_sample_epoch: now_epoch,
+            temp_slope_c_per_min: slope_c_per_min,
+            pid_integral: next_pid_integral,
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
-            reason: base_reason.to_string(),
+            reason: reason_with_inlet,
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             inlet_temp_c: inlet_temp,
@@ -934,13 +1120,15 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
             effective_dwell_seconds: eff_dwell,
             reversals_1h: reversals.len(),
             tuning_suggestion: build_hunting_suggestion(server, &reversals),
+            temp_slope_c_per_min: slope_c_per_min,
+            inlet_boost_active,
         };
         return Ok((next, snap));
     }
 
     // Re-assert periodically to avoid drift while reducing unnecessary IPMI writes.
     let mut loops_since_reassert = state.loops_since_reassert + 1;
-    let mut reason = base_reason.to_string();
+    let mut reason = reason_with_inlet;
 
     if let (Some(guard), Some(rpm)) = (server.max_fan_rpm_guard, max_fan_rpm) {
         if rpm > guard {
@@ -967,21 +1155,24 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     payload.insert("temp_c".into(), Value::from(max_cpu));
     payload.insert("reason".into(), Value::from(reason.clone()));
     payload.insert("fan_pct".into(), Value::from(state.fan_pct));
-    payload.insert("band_index".into(), Value::from(state.band_index));
+    payload.insert("band_index".into(), Value::from(eval_state.band_index));
     payload.insert(
         "band_floor_c".into(),
-        Value::from(server.fan_curve[state.band_index].temp_gte_c),
+        Value::from(server.fan_curve[eval_state.band_index].temp_gte_c),
     );
     payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
     if damping_level > 0 {
         payload.insert("adaptive_damping_level".into(), Value::from(damping_level));
+    }
+    if inlet_boost_active {
+        payload.insert("inlet_boost".into(), Value::from(true));
     }
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
     debug_logger.write_event(payload);
 
     let next = ServerState {
         mode: state.mode,
-        band_index: state.band_index,
+        band_index: eval_state.band_index,
         fan_pct: state.fan_pct,
         last_change_epoch: state.last_change_epoch,
         loops_since_reassert,
@@ -989,6 +1180,10 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         last_step_direction: state.last_step_direction,
         recent_reversals: reversals.clone(),
         adaptive_damping_level: damping_level,
+        last_cpu_temp_c: Some(max_cpu),
+        last_sample_epoch: now_epoch,
+        temp_slope_c_per_min: slope_c_per_min,
+        pid_integral: next_pid_integral,
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -998,8 +1193,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         inlet_temp_c: inlet_temp,
         exhaust_temp_c: exhaust_temp,
         fan_pct: state.fan_pct,
-        band_index: state.band_index,
-        band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+        band_index: eval_state.band_index,
+        band_floor_c: server.fan_curve[eval_state.band_index].temp_gte_c,
         fans: fan_readings,
         max_fan_rpm,
         last_change_epoch: state.last_change_epoch,
@@ -1009,6 +1204,8 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
         effective_dwell_seconds: eff_dwell,
         reversals_1h: reversals.len(),
         tuning_suggestion: build_hunting_suggestion(server, &reversals),
+        temp_slope_c_per_min: slope_c_per_min,
+        inlet_boost_active,
     };
     Ok((next, snap))
 }
