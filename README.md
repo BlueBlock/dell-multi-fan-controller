@@ -25,16 +25,33 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Smart anti-oscillation & adaptive anti-hunting:** Step up **immediately** on heat spikes; step down only after **both** a temperature hysteresis drop and a minimum dwell timer are satisfied, with optional gradual step-down (`max_step_down_bands`) and automatic runtime anti-hunting damping (`auto_damp_hunting: true`) that temporarily widens down-step damping when rapid up/down reversals occur and decays cleanly once calm.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
-- **Real-world fleet resilience:** Skips powered-off hosts without error spam, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
+- **Real-world fleet resilience:** Skips powered-off hosts without error spam, immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Hardened credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), and supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
 ---
 
 ## Built-In Web UI
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/webui-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/webui-light.png">
+    <img alt="dell-multi-fan-controller built-in Web UI (Dark Mode)" src="docs/images/webui-dark.png" width="100%">
+  </picture>
+</p>
+
+<details>
+  <summary>Preview both Dark Mode (default) and Light Mode screenshots</summary>
+  <br>
+  <p><strong>Dark Mode (default):</strong></p>
+  <img alt="Web UI Dark Mode" src="docs/images/webui-dark.png" width="100%">
+  <p><strong>Light Mode (toggle in top-right or <code>?theme=light</code>):</strong></p>
+  <img alt="Web UI Light Mode" src="docs/images/webui-light.png" width="100%">
+</details>
+
 The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on port **`8080`** (enabled by default):
 
-- **Dark Mode default + Light Mode toggle** (persisted in `localStorage`).
+- **Dark Mode default + Light Mode toggle** (persisted in `localStorage`, or pass `?theme=light` / `?theme=dark`).
 - **Animated SVG Fan Array:** Every fan reported by `ipmitool sdr type fan` renders as an animated impeller whose spin speed and RPM ring dynamically reflect live RPM and proximity to `max_fan_rpm_guard`.
 - **Interactive Fan Curve & History Charts:** Stepped temperature-to-duty curve with live operating-point marker, plus hoverable `15m` / `1h` / `6h` / `24h` CPU/inlet/fan-duty charts (pre-seeded from JSONL logs on startup).
 - **Live Warnings, Adaptive Anti-Hunting & Tuning Hints:** Highlights thermal emergencies, RPM-guard reasserts, direction-reversal band hunting (`DAMP L1`/`L2` badge + inline copy-paste curve tuning suggestions), IPMI errors, and unwritable `/logs` directories.
@@ -46,9 +63,67 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.4.1 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
+```
+
+---
+
+## Monitoring: Prometheus & Home Assistant
+
+When the built-in HTTP server is enabled (default `:8080`), it exposes strictly read-only, credential-free endpoints ready for Prometheus, Grafana, Uptime Kuma, and Home Assistant:
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, CPU/inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
+| `GET /healthz` | Loop-liveness JSON probe (`200 OK` when active/starting; `503 Service Unavailable` if stale past `max(loop_interval * 4, max_host_timeout * 2, 120)`s) |
+| `GET /api/status` | Sanitized live JSON fleet & per-server snapshot (no iDRAC IPs, usernames, or passwords) |
+
+### Prometheus Scrape Config
+
+```yaml
+scrape_configs:
+  - job_name: dell-multi-fan-controller
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["192.0.2.50:8080"]
+```
+
+### Home Assistant (`configuration.yaml` REST Integration)
+
+Pull fleet and per-server telemetry straight into Home Assistant using its built-in `rest` integration (zero extra containers or custom components required):
+
+```yaml
+rest:
+  - resource: http://192.0.2.50:8080/api/status
+    scan_interval: 30
+    sensor:
+      - name: "Dell Fleet Peak CPU Temp"
+        unique_id: dmfc_fleet_peak_cpu_temp
+        unit_of_measurement: "°C"
+        device_class: temperature
+        value_template: "{{ value_json.fleet.peak_cpu_temp_c }}"
+      - name: "Dell Fleet Peak Fan RPM"
+        unique_id: dmfc_fleet_peak_fan_rpm
+        unit_of_measurement: "RPM"
+        value_template: "{{ value_json.fleet.peak_fan_rpm }}"
+      - name: "Dell Compute-01 CPU Temp"
+        unique_id: dmfc_compute_01_cpu_temp
+        unit_of_measurement: "°C"
+        device_class: temperature
+        value_template: >
+          {{ (value_json.servers | selectattr('name', 'eq', 'compute-1u-01') | first).cpu_temp_c }}
+      - name: "Dell Compute-01 Fan Duty"
+        unique_id: dmfc_compute_01_fan_duty
+        unit_of_measurement: "%"
+        value_template: >
+          {{ (value_json.servers | selectattr('name', 'eq', 'compute-1u-01') | first).fan_pct }}
+    binary_sensor:
+      - name: "Dell Fleet Emergency Active"
+        unique_id: dmfc_fleet_emergency
+        device_class: problem
+        value_template: "{{ value_json.fleet.emergency_servers | int(0) > 0 }}"
 ```
 
 ---
@@ -82,7 +157,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.4.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.4.1 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -146,7 +221,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.4.1
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -183,7 +258,7 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.4.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y.Z`** (e.g. `:1.4.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
 - **`:X.Y`** (e.g. `:1.4`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 

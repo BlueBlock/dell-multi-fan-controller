@@ -913,8 +913,11 @@ body {
   let activeReportMode = "probe";
   let refreshTimer = null;
 
-  // Theme initialization (Dark Mode default)
-  const savedTheme = localStorage.getItem("dmfc-theme") || "dark";
+  // Theme initialization (Dark Mode default; supports ?theme=light|dark)
+  const urlTheme = new URLSearchParams(window.location.search).get("theme");
+  const savedTheme = (urlTheme === "light" || urlTheme === "dark")
+    ? urlTheme
+    : (localStorage.getItem("dmfc-theme") || "dark");
   applyTheme(savedTheme);
 
   function applyTheme(theme) {

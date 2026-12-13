@@ -4,6 +4,19 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-13
+
+### Fixed
+- **Immediate static recovery after host reboot or iDRAC outage:** Resetting `initialized = false` whenever a server enters `skip` (`no-cpu-sensors` during power-off/reboot POST) or encounters an IPMI outage ensures the **very first healthy poll** immediately re-sends `pre_static_raw_commands` and manual static fan mode (`startup-init`), rather than waiting up to `reassert_static_every_loops` loops while iDRAC runs Dell automatic curves.
+- **Reduced stdout log spam for long-offline hosts:** Consecutive IPMI error logs for an unreachable server now print on failures 1–3 and every 10th cycle thereafter (with an immediate recovery log once back), while every tick continues updating Web UI telemetry, JSONL logs, and Prometheus counters.
+
+### Added
+- **Web UI `?theme=light|dark` query parameter** support for direct theme links.
+- **Documentation:** Embedded Dark & Light Mode Web UI screenshots (`docs/images/webui-dark.png`, `docs/images/webui-light.png`) and added ready-to-use Prometheus + Home Assistant `rest` integration snippets to `README.md`.
+
+### Tests
+- Expanded test suite to 50 unit & integration tests verifying post-reboot `skip` -> immediate static re-init and error recovery state reset.
+
 ## [1.4.0] - 2026-12-13
 
 ### Added
