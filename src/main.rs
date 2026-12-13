@@ -773,9 +773,15 @@ fn spawn_active_workers(
     let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&cycle_stop)));
     let loop_interval = Duration::from_secs(controller_config.loop_interval_seconds);
     let default_timeout = controller_config.command_timeout_seconds;
+    let server_count = enabled_servers.len();
+    let stagger_step_secs = if server_count > 1 {
+        (controller_config.loop_interval_seconds / server_count as u64).clamp(1, 3)
+    } else {
+        0
+    };
 
-    let mut worker_handles = Vec::with_capacity(enabled_servers.len());
-    for server in enabled_servers.iter().cloned() {
+    let mut worker_handles = Vec::with_capacity(server_count);
+    for (idx, server) in enabled_servers.iter().cloned().enumerate() {
         let stop = Arc::clone(&cycle_stop);
         let wake = Arc::clone(&cycle_wake);
         let runner = Arc::clone(&loop_runner);
@@ -783,11 +789,21 @@ fn spawn_active_workers(
         let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
+        // Micro-stagger startup-init (250ms per host) so initial protection is near-instant,
+        // then apply full phase offset after tick 0 so steady-state ipmitool forks never burst in lockstep.
+        let startup_micro_stagger = Duration::from_millis((idx as u64).saturating_mul(250));
+        let steady_phase_offset =
+            Duration::from_secs((idx as u64).saturating_mul(stagger_step_secs));
 
         worker_handles.push(std::thread::spawn(move || {
             let mut local_state = initial_state(&server);
             let mut consecutive_errors: u32 = 0;
+            let mut first_cycle = true;
             let host_timeout = server.effective_timeout(default_timeout);
+
+            if !startup_micro_stagger.is_zero() {
+                wait_interruptible(startup_micro_stagger, &stop, &wake);
+            }
 
             while !stop.load(Ordering::SeqCst) {
                 let now = now_epoch_seconds();
@@ -875,7 +891,13 @@ fn spawn_active_workers(
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                wait_interruptible(loop_interval, &stop, &wake);
+                let next_sleep = if first_cycle {
+                    first_cycle = false;
+                    loop_interval.saturating_add(steady_phase_offset)
+                } else {
+                    loop_interval
+                };
+                wait_interruptible(next_sleep, &stop, &wake);
             }
         }));
     }

@@ -77,6 +77,44 @@ fn percentile_i32(sorted: &[i32], pct: f64) -> i32 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+fn format_temp_range(min: i32, max: i32) -> String {
+    if min == max {
+        format!("{min}C")
+    } else {
+        format!("{min}C-{max}C")
+    }
+}
+
+/// Find the 60-minute (3600s) sliding window containing the maximum number of reversals.
+/// If timestamps are unavailable (all `0.0`), treats all reversals as a single window.
+fn peak_reversals_window_1h(
+    reversals: &VecDeque<(f64, usize, usize)>,
+) -> VecDeque<(f64, usize, usize)> {
+    if reversals.is_empty() {
+        return VecDeque::new();
+    }
+    let items: Vec<(f64, usize, usize)> = reversals.iter().copied().collect();
+    let has_ts = items.iter().any(|(ts, _, _)| *ts > 0.0);
+    if !has_ts {
+        return reversals.clone();
+    }
+
+    let mut best_start = 0usize;
+    let mut best_end = 0usize;
+    let mut left = 0usize;
+    for right in 0..items.len() {
+        while left < right && (items[right].0 - items[left].0) > 3600.0 {
+            left += 1;
+        }
+        if (right + 1 - left) > (best_end - best_start) {
+            best_start = left;
+            best_end = right + 1;
+        }
+    }
+
+    items[best_start..best_end].iter().copied().collect()
+}
+
 /// Discover rotated log files (`<base>.N ... <base>.1`) plus `<base>` in chronological order.
 pub fn discover_log_files(base_path: &Path) -> Vec<PathBuf> {
     let mut backups: Vec<(u32, PathBuf)> = Vec::new();
@@ -159,11 +197,11 @@ impl LogSummary {
             let stats = self.hosts.entry(server_name.to_string()).or_default();
             stats.total_events += 1;
 
-            if let Some(ts_epoch) = obj
+            let ts_epoch_opt = obj
                 .get("ts")
                 .and_then(Value::as_str)
-                .and_then(parse_ts_epoch)
-            {
+                .and_then(parse_ts_epoch);
+            if let Some(ts_epoch) = ts_epoch_opt {
                 stats.first_ts_epoch = Some(match stats.first_ts_epoch {
                     Some(prev) => prev.min(ts_epoch),
                     None => ts_epoch,
@@ -173,6 +211,7 @@ impl LogSummary {
                     None => ts_epoch,
                 });
             }
+            let ts_f64 = ts_epoch_opt.unwrap_or(0) as f64;
 
             let mode = obj.get("mode").and_then(Value::as_str).unwrap_or_default();
             let reason = obj
@@ -234,7 +273,7 @@ impl LogSummary {
                         let prev = stats.last_band_idx.unwrap_or_else(|| cur.saturating_sub(1));
                         stats
                             .reversals
-                            .push_back((0.0, prev.min(cur), prev.max(cur)));
+                            .push_back((ts_f64, prev.min(cur), prev.max(cur)));
                     }
                     stats.last_band_idx = Some(cur);
                 }
@@ -246,14 +285,16 @@ impl LogSummary {
                         let prev = stats.last_band_idx.unwrap_or(cur + 1);
                         stats
                             .reversals
-                            .push_back((0.0, prev.min(cur), prev.max(cur)));
+                            .push_back((ts_f64, prev.min(cur), prev.max(cur)));
                     }
                     stats.last_band_idx = Some(cur);
                 }
                 stats.last_step_dir = -1;
             } else if reason.starts_with("hold down") {
                 stats.hold_down_count += 1;
-            } else if reason == "startup-init" {
+            } else if reason == "startup-init" || mode == "skip" {
+                // Do not stitch direction reversals across container restarts or power-off gaps.
+                stats.last_step_dir = 0;
                 if let Some(cur) = band_idx_opt {
                     stats.last_band_idx = Some(cur);
                 }
@@ -333,13 +374,19 @@ impl LogSummary {
             if !stats.inlet_temps.is_empty() {
                 let min = *stats.inlet_temps.iter().min().unwrap();
                 let max = *stats.inlet_temps.iter().max().unwrap();
-                out.push_str(&format!("| Inlet / ambient temp | `{min}C-{max}C` |\n"));
+                out.push_str(&format!(
+                    "| Inlet / ambient temp | `{}` |\n",
+                    format_temp_range(min, max)
+                ));
             }
 
             if !stats.exhaust_temps.is_empty() {
                 let min = *stats.exhaust_temps.iter().min().unwrap();
                 let max = *stats.exhaust_temps.iter().max().unwrap();
-                out.push_str(&format!("| Exhaust temp | `{min}C-{max}C` |\n"));
+                out.push_str(&format!(
+                    "| Exhaust temp | `{}` |\n",
+                    format_temp_range(min, max)
+                ));
             }
 
             if !stats.fan_pcts.is_empty() {
@@ -363,20 +410,23 @@ impl LogSummary {
             }
 
             let transitions = stats.band_up_count + stats.band_down_count;
-            let rev_count = stats.reversals.len();
+            let total_rev_count = stats.reversals.len();
+            let peak_window = peak_reversals_window_1h(&stats.reversals);
+            let peak_rev_1h = peak_window.len();
+            let hunting_detected = peak_rev_1h >= 3;
+
             let rate_note = if duration_secs >= 900 {
                 let hours = duration_secs as f64 / 3600.0;
-                let rev_per_hour = rev_count as f64 / hours;
                 let per_hour = transitions as f64 / hours;
-                if rev_count >= 3 && rev_per_hour >= 3.0 {
+                if hunting_detected {
                     format!(
-                        " (`{per_hour:.1}/hr`, `{rev_count}` reversals - possible band hunting)"
+                        " (`{per_hour:.1}/hr`, `{total_rev_count}` reversals, peak `{peak_rev_1h}/hr` - possible band hunting)"
                     )
                 } else {
-                    format!(" (`{per_hour:.1}/hr`, `{rev_count}` reversals)")
+                    format!(" (`{per_hour:.1}/hr`, `{total_rev_count}` reversals, peak `{peak_rev_1h}/hr`)")
                 }
-            } else if rev_count >= 3 {
-                format!(" (`{rev_count}` reversals - possible band hunting)")
+            } else if hunting_detected {
+                format!(" (`{total_rev_count}` reversals - possible band hunting)")
             } else {
                 String::new()
             };
@@ -402,6 +452,12 @@ impl LogSummary {
                 ));
             }
 
+            let has_footer_bullets =
+                !stats.band_counts.is_empty() || server_map.contains_key(real_name.as_str());
+            if has_footer_bullets {
+                out.push('\n');
+            }
+
             if !stats.band_counts.is_empty() {
                 let total_band_ticks: usize = stats.band_counts.values().sum();
                 let parts: Vec<String> = stats
@@ -412,10 +468,7 @@ impl LogSummary {
                         format!("Band {band} ({pct}%): {share:.1}%")
                     })
                     .collect();
-                out.push_str(&format!(
-                    "\n- **Band distribution:** {}\n",
-                    parts.join(" · ")
-                ));
+                out.push_str(&format!("- **Band distribution:** {}\n", parts.join(" · ")));
             }
 
             if let Some(cfg) = server_map.get(real_name.as_str()) {
@@ -453,8 +506,10 @@ impl LogSummary {
                     rpm_guard_desc,
                     cfg.pre_static_raw_commands.len(),
                 ));
-                if let Some(suggestion) = build_hunting_suggestion(cfg, &stats.reversals) {
-                    out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
+                if hunting_detected {
+                    if let Some(suggestion) = build_hunting_suggestion(cfg, &peak_window) {
+                        out.push_str(&format!("- **Tuning suggestion:** {suggestion}\n"));
+                    }
                 }
             }
         }

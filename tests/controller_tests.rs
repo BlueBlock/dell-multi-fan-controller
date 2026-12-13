@@ -2447,3 +2447,53 @@ fn test_ha_standby_healthz_metrics_and_status_never_leak_primary_url() {
     assert!(status_body.contains("HOT STANDBY"));
     assert!(!status_body.contains("198.51.100.99"));
 }
+
+#[test]
+fn test_summarize_log_sliding_window_prevents_false_hunting_and_formats_standby_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("soak_calm.jsonl");
+
+    // 4 reversals spread gently over 5 hours (1 reversal every ~75 min -> peak 1/hr, NOT hunting!)
+    // Plus a startup-init restart in the middle and a powered-off host with constant 24C inlet.
+    let lines = [
+        json!({"ts":"2026-12-13T10:00:00+00:00","server":"calm-host","mode":"static","reason":"startup-init","temp_c":50,"inlet_temp_c":24,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T10:10:00+00:00","server":"calm-host","mode":"static","reason":"band up","temp_c":56,"inlet_temp_c":24,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+        json!({"ts":"2026-12-13T11:25:00+00:00","server":"calm-host","mode":"static","reason":"band down","temp_c":52,"inlet_temp_c":24,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        // Container upgrade restart should reset step direction
+        json!({"ts":"2026-12-13T12:00:00+00:00","server":"calm-host","mode":"static","reason":"startup-init","temp_c":52,"inlet_temp_c":24,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T12:40:00+00:00","server":"calm-host","mode":"static","reason":"band up","temp_c":56,"inlet_temp_c":24,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+        json!({"ts":"2026-12-13T14:00:00+00:00","server":"calm-host","mode":"static","reason":"band down","temp_c":52,"inlet_temp_c":24,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T15:15:00+00:00","server":"calm-host","mode":"static","reason":"band up","temp_c":56,"inlet_temp_c":24,"fan_pct":15,"band_index":1,"max_fan_rpm":3600}).to_string(),
+        // Powered-off host (0 active ticks) with constant 24C inlet temp
+        json!({"ts":"2026-12-13T10:00:00+00:00","server":"off-host","mode":"skip","reason":"no-cpu-sensors","inlet_temp_c":24}).to_string(),
+        json!({"ts":"2026-12-13T15:15:00+00:00","server":"off-host","mode":"skip","reason":"no-cpu-sensors","inlet_temp_c":24}).to_string(),
+    ];
+    fs::write(&log_file, lines.join("\n") + "\n").unwrap();
+
+    let mut s1 = make_server();
+    s1.name = "calm-host".to_string();
+    let mut s2 = make_server();
+    s2.name = "off-host".to_string();
+
+    let md = summarize_log_path(&log_file)
+        .unwrap()
+        .to_markdown(Some(&[s1, s2]));
+
+    // Calm host over 5h has peak < 3 reversals/hr -> MUST NOT flag hunting or emit tuning suggestion!
+    assert!(
+        !md.contains("possible band hunting"),
+        "calm host spread over 5h must not false-positive hunting:\n{md}"
+    );
+    assert!(
+        !md.contains("**Tuning suggestion:**"),
+        "calm host spread over 5h must not emit tuning suggestion:\n{md}"
+    );
+    // Constant ambient temp formats as `24C`, not `24C-24C`
+    assert!(md.contains("| Inlet / ambient temp | `24C` |"));
+    assert!(!md.contains("24C-24C"));
+    // Powered-off host has blank line between table and Sanitized curve profile
+    assert!(
+        md.contains("| Safety events | `0 emergency`, `0 RPM-guard reasserts` |\n\n- **Sanitized curve profile:**"),
+        "expected blank line between table and profile on 0-active host:\n{md}"
+    );
+}
