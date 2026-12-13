@@ -2,7 +2,7 @@ use crate::config::{ControllerConfig, ServerConfig};
 use crate::controller::timestamp_now;
 use crate::probe::sanitize_command_error;
 use crate::summary::{discover_log_files, LogSummary};
-use chrono::{Local, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -652,7 +652,11 @@ fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
 }
 
 fn parse_local_ts_to_epoch(raw: &str) -> Option<f64> {
-    let naive = NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()?;
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp() as f64);
+    }
+    let naive = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S").ok()?;
     let dt = Local
         .from_local_datetime(&naive)
         .earliest()

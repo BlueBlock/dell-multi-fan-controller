@@ -4,7 +4,7 @@ use crate::ipmi::{
 };
 use crate::probe::sanitize_command_error;
 use crate::telemetry::{FanReading, HostTickSnapshot};
-use chrono::Local;
+use chrono::{Local, SecondsFormat};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -38,6 +38,11 @@ pub struct ServerState {
 
 pub fn timestamp_now() -> String {
     Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Timezone-aware RFC 3339 timestamp for JSONL telemetry (immune to TZ changes and DST shifts).
+pub fn timestamp_rfc3339_now() -> String {
+    Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
 pub fn log_line(msg: &str) {
@@ -185,7 +190,7 @@ impl DebugLogger {
 
             payload
                 .entry("ts".to_string())
-                .or_insert_with(|| Value::String(timestamp_now()));
+                .or_insert_with(|| Value::String(timestamp_rfc3339_now()));
 
             let line = serde_json::to_string(&Value::Object(payload))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

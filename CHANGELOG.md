@@ -16,7 +16,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - **One-click "Review & Submit to GitHub" modal:** generates scrubbed hardware probe or tuning summary Markdown right in the browser, requires explicit user review/approval, and opens a pre-filled GitHub issue (with clipboard copy fallback and zero stored GitHub tokens).
   - **Strictly read-only & screenshot-safe:** `GET`/`HEAD` only (`405` on mutations), never exposes iDRAC IPs, usernames, or passwords in API responses.
 - **`--demo-ui` mode:** preview and develop the Web UI locally with realistic simulated Dell PowerEdge servers without live iDRAC hardware.
-- **Tests:** Expanded to 36 unit & integration tests including HTTP routing, read-only enforcement, secret redaction, live `TcpListener` round-trip, and config toggles.
+- **Live-verified PowerEdge compatibility entries:** Documented verified `PowerEdge R630`, `PowerEdge R730xd`, and `PowerEdge R230` (iDRAC8 `2.86`, IPMI `2.0`) baselines in `COMPATIBILITY.md`.
+
+### Fixed
+- **Clean `rpm_guard` formatting in `--summarize-log`:** Replaced Rust `Debug` formatting (`Some(9000)` / `None`) with `9000 RPM` / `none`.
+- **Disambiguated `Product Name` in `--probe`:** Omits redundant `Unknown (...)` BMC product names when FRU `Product Name` is present, and otherwise labels the BMC row `BMC Product Name`.
+- **Plain ASCII ranges:** Replaced Unicode en-dash (`U+2013`) with plain ASCII `-` in `--probe` and `--summarize-log` output so non-UTF8 terminals and Windows pipes stay clean.
+- **Timezone/DST-safe JSONL timestamps:** JSONL telemetry now writes RFC 3339 timestamps with explicit timezone offsets (e.g., `2026-12-13T13:05:00-05:00`), while `--summarize-log` and Web UI history seeding remain backward-compatible with legacy naive `YYYY-MM-DD HH:MM:SS` logs.
+
+### Tests
+- Expanded to 38 unit & integration tests including HTTP routing, read-only enforcement, secret redaction, live `TcpListener` round-trip, RFC 3339 cross-timezone log spans, and probe/summary output formatting.
 
 ## [1.2.0] - 2026-12-13
 

@@ -710,8 +710,12 @@ fn test_probe_is_strictly_read_only_and_parses_all_fields() {
     assert!(md.contains("PowerEdge R730xd"));
     assert!(md.contains("2.86"));
     assert!(md.contains("54C, 58C"));
-    assert!(md.contains("3480–3720 RPM"));
+    assert!(md.contains("3480-3720 RPM"));
     assert!(md.contains("disabled / off"));
+    // Plain ASCII dash only (no en-dash) and no duplicate "Unknown (0x100)" Product Name row
+    assert!(!md.contains('\u{2013}'));
+    assert!(!md.contains("Unknown (0x100)"));
+    assert_eq!(md.matches("| Product Name |").count(), 1);
 }
 
 #[test]
@@ -991,8 +995,11 @@ fn test_summarize_log_reads_rotated_files_scrubs_names_and_flags_hunting() {
     assert!(md.contains("#### Host #1"));
     assert!(md.contains("40m"));
     assert!(md.contains("`7 active`, `1 skipped`, `1 errors`"));
-    assert!(md.contains("21C–25C"));
-    assert!(md.contains("24C–36C"));
+    assert!(md.contains("21C-25C"));
+    assert!(md.contains("24C-36C"));
+    assert!(!md.contains('\u{2013}'));
+    assert!(md.contains("rpm_guard=9000 RPM"));
+    assert!(!md.contains("Some("));
     assert!(md.contains("1 hold-down saves"));
     assert!(md.contains("1 emergency"));
     assert!(md.contains("1 RPM-guard reasserts"));
@@ -1264,4 +1271,51 @@ fn test_demo_fixture_populates_servers_fans_history_and_warnings() {
     assert_eq!(state.servers[1].fans.len(), 6);
     assert!(state.servers[0].history.len() >= 120);
     assert!(!state.servers[1].warnings.is_empty());
+}
+
+#[test]
+fn test_probe_disambiguates_non_unknown_bmc_product_name() {
+    let srv = make_server();
+    let mc_named = "\
+Firmware Revision : 2.86
+Product Name      : iDRAC8 Enterprise
+";
+    let mock = MockIpmi::from_outputs(&[
+        mc_named,
+        SAMPLE_FRU_PRINT,
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 01 00 00\n",
+    ]);
+
+    let md = run_probe(&mock, &srv, 20).to_markdown("Host #1");
+    assert!(md.contains("| Product Name | `PowerEdge R730xd` |"));
+    assert!(md.contains("| BMC Product Name | `iDRAC8 Enterprise` |"));
+}
+
+#[test]
+fn test_summarize_log_handles_rfc3339_tz_change_and_none_rpm_guard() {
+    let tmp = TempDir::new().unwrap();
+    let log_file = tmp.path().join("tz_shift.jsonl");
+
+    // 18:00:00+00:00 (UTC) and 13:30:00-05:00 (EST) are exactly 30 minutes apart!
+    let lines = [
+        json!({"ts":"2026-12-13T18:00:00+00:00","server":"s1","mode":"static","reason":"startup-init","temp_c":50,"fan_pct":10,"band_index":0,"max_fan_rpm":3000}).to_string(),
+        json!({"ts":"2026-12-13T13:30:00-05:00","server":"s1","mode":"static","reason":"hold band","temp_c":52,"fan_pct":10,"band_index":0,"max_fan_rpm":3100}).to_string(),
+    ];
+    fs::write(&log_file, lines.join("\n") + "\n").unwrap();
+
+    let mut srv = make_server();
+    srv.name = "s1".to_string();
+    srv.max_fan_rpm_guard = None;
+
+    let md = summarize_log_path(&log_file)
+        .unwrap()
+        .to_markdown(Some(&[srv]));
+    assert!(
+        md.contains("`30m`"),
+        "expected exact 30m span across UTC->EST TZ switch:\n{md}"
+    );
+    assert!(md.contains("rpm_guard=none"));
+    assert!(!md.contains("rpm_guard=None"));
 }
