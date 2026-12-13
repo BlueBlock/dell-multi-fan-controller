@@ -9,7 +9,7 @@ COPY web ./web
 
 RUN cargo build --release --locked
 
-FROM alpine:3.21
+FROM alpine:3.25
 
 RUN apk add --no-cache ipmitool tzdata \
   && adduser -D -u 1000 -s /sbin/nologin appuser \
