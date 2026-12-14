@@ -8,6 +8,7 @@ This is a **public open-source repository**. Never commit or add:
 - Private/LAN IP addresses (`10.x`, `172.16-31.x`, `192.168.x`), internal hostnames, or personal domains.
 - Real credentials, tokens, passwords, or private deployment paths.
 - References to private homelab infrastructure.
+- Private deployment configs, private git remotes, or private branches — keep real deployment files in a separate private repository.
 
 Use [RFC 5737](https://datatracker.ietf.org/doc/html/rfc5737) documentation IPs (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`) in all examples, docs, and tests.
 
@@ -28,6 +29,15 @@ docker build -f deploy/Dockerfile -t dell-multi-fan-controller:local .
 docker run --rm dell-multi-fan-controller:local --version
 ```
 
+Run the Playwright Web UI E2E suite when touching `web/` or `src/web.rs` (auto-launches an ephemeral local `--demo-ui` unless `BASE_URL` is set):
+
+```bash
+cd tests/webui
+npm ci
+npx playwright install chromium
+npm test
+```
+
 ## Engineering Invariants
 
 - **100% safe Rust:** `Cargo.toml` enforces `unsafe_code = "forbid"`. Do not add `unsafe`.
@@ -35,4 +45,4 @@ docker run --rm dell-multi-fan-controller:local --version
 - **Schema backward compatibility (`v1.x`):** Keep existing `servers.json` configs working — including inline `idrac_password`, optional `shutdown_fan_pct`, explicit `force_static_mode`, and unknown/comment JSON fields.
 - **Thermal safety & test coverage:** Every change to SDR parsing, band hysteresis/dwell logic, emergency fallback, RPM guard, or shutdown safety must include unit/integration tests in `tests/controller_tests.rs` using `MockIpmi`.
 - **Keep dependencies minimal:** Prefer pure-Rust crates and stdlib so musl/Alpine builds stay small (~25 MB) and fast.
-- **Keep README Web UI screenshots current:** Before cutting any release, re-capture `docs/images/webui-dark.png` and `docs/images/webui-light.png` from `--demo-ui` so the embedded version badge and UI features in `README.md` always match the current release.
+- **Keep README Web UI screenshots current:** Before cutting any release, re-capture `docs/images/webui-dark.png` and `docs/images/webui-light.png` from `--demo-ui` (`cd tests/webui && npm run screenshots`) so the embedded version badge and UI features in `README.md` always match the current release.
