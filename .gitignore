@@ -10,6 +10,11 @@ logs/
 # Rust build artifacts
 /target/
 
+# Web UI E2E test artifacts
+tests/webui/node_modules/
+tests/webui/test-results/
+tests/webui/playwright-report/
+
 # Editor / OS
 .vscode/
 .idea/

@@ -1,0 +1,343 @@
+import { test, expect } from "@playwright/test";
+
+function parseRgb(colorStr) {
+  const m = colorStr.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+  if (!m) throw new Error(`Unrecognized CSS color: ${colorStr}`);
+  return {
+    r: Number(m[1]),
+    g: Number(m[2]),
+    b: Number(m[3]),
+    a: m[4] === undefined ? 1 : Number(m[4]),
+  };
+}
+
+function relLuminance({ r, g, b }) {
+  const toLinear = (c) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+function contrastRatio(fgStr, bgStr) {
+  const l1 = relLuminance(parseRgb(fgStr));
+  const l2 = relLuminance(parseRgb(bgStr));
+  const [hi, lo] = l1 >= l2 ? [l1, l2] : [l2, l1];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+async function waitForDashboardReady(page) {
+  await expect(page.locator("#version-badge")).toHaveText(/^v\d+\.\d+\.\d+/);
+  await expect(page.locator("#servers-grid .server-card")).toHaveCount(4);
+  await expect(page.locator("#server-0 svg.chart-svg")).toHaveCount(2);
+}
+
+function attachHealthMonitors(page) {
+  const consoleErrors = [];
+  const pageErrors = [];
+  const failedRequests = [];
+
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    pageErrors.push(String(err));
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400 && !res.url().includes("favicon.ico")) {
+      failedRequests.push(`${res.status()} ${res.url()}`);
+    }
+  });
+
+  return {
+    assertHealthy() {
+      expect(consoleErrors, "unexpected console errors").toEqual([]);
+      expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+      expect(failedRequests, "unexpected HTTP >=400 responses").toEqual([]);
+    },
+  };
+}
+
+test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
+  test("loads cleanly in Dark Mode with telemetry, KPIs, and zero console/network errors", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    await expect(page.locator("#demo-badge")).toBeVisible();
+    await expect(page.locator("#live-dot")).not.toHaveClass(/offline/);
+
+    await expect(page.locator("#kpi-fleet")).toHaveText(/\d+\s*\/\s*4/);
+    await expect(page.locator("#kpi-temp")).toContainText("°C");
+    await expect(page.locator("#kpi-rpm")).toContainText("RPM");
+
+    // Ambient Air metric box shows Exhaust + chassis rise instead of duplicating Inlet.
+    const ambientSub = page.locator("#server-0 .metric-box", { hasText: "Ambient Air" }).locator(".sub");
+    await expect(ambientSub).toContainText("Exhaust");
+    await expect(ambientSub).toContainText("rise");
+    await expect(ambientSub).not.toContainText("Inlet");
+
+    // Card visual hierarchy: INFO, TIP, and expandable Advisor drawer are distinct.
+    await expect(page.locator("#server-1 .host-warn-pill.tip")).toBeVisible();
+    await expect(page.locator("#server-0 details.advisor-drawer")).toBeVisible();
+
+    health.assertHealthy();
+  });
+
+  test("maintains WCAG AA contrast in both Dark and Light modes and persists theme", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    for (const expectedTheme of ["dark", "light"]) {
+      await expect(page.locator("html")).toHaveAttribute("data-theme", expectedTheme);
+
+      const pillColors = await page.locator("#range-pills .range-pill.active").evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fg: cs.color, bg: cs.backgroundColor };
+      });
+      const pillRatio = contrastRatio(pillColors.fg, pillColors.bg);
+      expect(
+        pillRatio,
+        `active range pill contrast in ${expectedTheme} mode (${pillColors.fg} on ${pillColors.bg})`
+      ).toBeGreaterThanOrEqual(4.5);
+
+      const badgeBorder = await page.locator("#server-0 .badge-ok").first().evaluate((el) => {
+        return getComputedStyle(el).borderColor;
+      });
+      expect(parseRgb(badgeBorder).a, `badge border opacity in ${expectedTheme} mode`).toBeGreaterThan(0.2);
+
+      // Open Diagnostics modal to verify primary button contrast as well.
+      await page.locator("#btn-contribute").click();
+      await expect(page.locator("#report-modal")).toHaveClass(/open/);
+      const primaryColors = await page.locator("#tab-probe").evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return { fg: cs.color, bg: cs.backgroundColor };
+      });
+      const primaryRatio = contrastRatio(primaryColors.fg, primaryColors.bg);
+      expect(
+        primaryRatio,
+        `primary button contrast in ${expectedTheme} mode (${primaryColors.fg} on ${primaryColors.bg})`
+      ).toBeGreaterThanOrEqual(4.5);
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#report-modal")).not.toHaveClass(/open/);
+
+      if (expectedTheme === "dark") {
+        await page.locator("#btn-theme").click();
+      }
+    }
+
+    // Reload preserves Light Mode via localStorage.
+    await page.reload();
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(page.locator("#btn-theme")).toHaveText("Dark Mode");
+
+    // URL query param overrides stored theme.
+    await page.goto("/?theme=dark");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+    health.assertHealthy();
+  });
+
+  test("renders undistorted responsive SVGs and interactive Fan Curve + History tooltips", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    // No SVG should stretch via preserveAspectRatio="none".
+    const distortedCount = await page.locator('svg[preserveAspectRatio="none"]').count();
+    expect(distortedCount).toBe(0);
+
+    // SVG viewBox width should match actual rendered width (1:1 aspect ratio).
+    const svgMetrics = await page.locator("svg.chart-svg").evaluateAll((svgs) =>
+      svgs.map((svg) => {
+        const rect = svg.getBoundingClientRect();
+        const vb = (svg.getAttribute("viewBox") || "").split(/\s+/).map(Number);
+        return { renderedW: rect.width, viewBoxW: vb[2] || 0 };
+      })
+    );
+    expect(svgMetrics.length).toBeGreaterThanOrEqual(7);
+    for (const m of svgMetrics) {
+      expect(Math.abs(m.renderedW - m.viewBoxW)).toBeLessThanOrEqual(4);
+    }
+
+    // Fan Curve hover tooltip + crosshair.
+    const curveWrap = page.locator('#server-0 [data-curve-host="0"]');
+    await curveWrap.scrollIntoViewIfNeeded();
+    const curveBox = await curveWrap.boundingBox();
+    expect(curveBox).not.toBeNull();
+    await page.mouse.move(curveBox.x + curveBox.width * 0.55, curveBox.y + curveBox.height * 0.5);
+    const curveTip = curveWrap.locator(".chart-tooltip");
+    await expect(curveTip).toBeVisible();
+    await expect(curveTip.locator(".tip-head")).toContainText("°C");
+    // Vertical SVG <line> has 0 bounding-box width (stroke excluded), so verify computed display + x1 coordinate and circle dot visibility.
+    await expect(curveWrap.locator(".chart-crosshair")).toHaveCSS("display", "inline");
+    expect(Number(await curveWrap.locator(".chart-crosshair").getAttribute("x1"))).toBeGreaterThan(30);
+    await expect(curveWrap.locator(".chart-hover-dot")).toBeVisible();
+    const curveTipBox = await curveTip.boundingBox();
+    expect(curveTipBox.x).toBeGreaterThanOrEqual(curveBox.x);
+    expect(curveTipBox.x + curveTipBox.width).toBeLessThanOrEqual(curveBox.x + curveBox.width + 2);
+
+    // History hover tooltip + crosshair.
+    const histWrap = page.locator('#server-0 [data-history-host="0"]');
+    await histWrap.scrollIntoViewIfNeeded();
+    const histBox = await histWrap.boundingBox();
+    expect(histBox).not.toBeNull();
+    await page.mouse.move(histBox.x + histBox.width * 0.75, histBox.y + histBox.height * 0.5);
+    const histTip = histWrap.locator(".chart-tooltip");
+    await expect(histTip).toBeVisible();
+    await expect(histTip.locator(".tip-head")).not.toBeEmpty();
+    await expect(histWrap.locator(".chart-crosshair")).toHaveCSS("display", "inline");
+    expect(Number(await histWrap.locator(".chart-crosshair").getAttribute("x1"))).toBeGreaterThan(30);
+    await expect(histWrap.locator(".chart-hover-dot")).toBeVisible();
+    const histTipBox = await histTip.boundingBox();
+    expect(histTipBox.x).toBeGreaterThanOrEqual(histBox.x);
+    expect(histTipBox.x + histTipBox.width).toBeLessThanOrEqual(histBox.x + histBox.width + 2);
+
+    // Leaving chart hides tooltip and crosshair.
+    await page.mouse.move(5, 5);
+    await expect(histTip).toBeHidden();
+    await expect(histWrap.locator(".chart-crosshair")).toHaveCSS("display", "none");
+    await expect(histWrap.locator(".chart-hover-dot")).toBeHidden();
+
+    health.assertHealthy();
+  });
+
+  test("toggles °F units, Table View, animation pause, history windows, and event filters", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    // Toggle to Fahrenheit and verify full card conversion.
+    await page.locator("#btn-unit").click();
+    await expect(page.locator("#btn-unit")).toHaveText("°F");
+    await expect(page.locator("#kpi-temp")).toContainText("°F");
+    await expect(page.locator("#server-1 .metrics-strip")).toContainText("°F/m");
+    await expect(page.locator("#server-1 .metrics-strip")).toContainText("Hyst -");
+    await expect(page.locator("#server-1 .metrics-strip")).not.toContainText("°C");
+
+    // Fan Curve X-axis should show round °F ticks (80°, 110°, 140°, 170°).
+    const curveText = await page.locator('#server-0 [data-slot="curve-svg"]').textContent();
+    expect(curveText).toContain("110°");
+    expect(curveText).toContain("140°");
+
+    // Toggle Table View <-> Card View.
+    await page.locator("#btn-view").click();
+    await expect(page.locator("#fleet-table-wrap")).toBeVisible();
+    await expect(page.locator("#servers-grid")).toBeHidden();
+    await expect(page.locator("#fleet-table-body tr")).toHaveCount(4);
+    await page.locator("#btn-view").click();
+    await expect(page.locator("#servers-grid")).toBeVisible();
+
+    // Pause and resume fan animations via brand icon.
+    await page.locator("#btn-animations").click();
+    await expect(page.locator("html")).toHaveAttribute("data-animations", "off");
+    await expect(page.locator("#anim-paused-note")).toBeVisible();
+    await page.locator("#btn-animations").click();
+    await expect(page.locator("html")).toHaveAttribute("data-animations", "on");
+
+    // History range pills & event filters.
+    await page.locator('#range-pills [data-mins="15"]').click();
+    await expect(page.locator('#server-0 [data-slot="hist-title"]')).toHaveText("History (15m)");
+    await page.locator('#range-pills [data-mins="60"]').click();
+    await expect(page.locator('#server-0 [data-slot="hist-title"]')).toHaveText("History (1h)");
+
+    await page.locator('#event-filters [data-filter="bands"]').click();
+    await page.locator('#event-filters [data-filter="all"]').click();
+
+    health.assertHealthy();
+  });
+
+  test("supports Learned Curve Advisor, Curve Sandbox, and Diagnostics modals with Escape", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    // Expand Learned Curve Advisor drawer.
+    const advisor = page.locator("#server-0 details.advisor-drawer");
+    await advisor.locator("summary").click();
+    await expect(advisor).toHaveAttribute("open", "");
+    await expect(advisor.locator("[data-copy-curve]")).toBeVisible();
+
+    // Open Curve Sandbox modal, check headers, add a band, validate JSON, close via Escape.
+    await page.locator('#server-0 [data-sandbox-idx="0"]').click();
+    const sbModal = page.locator("#sandbox-modal");
+    await expect(sbModal).toHaveClass(/open/);
+    await expect(sbModal.locator(".sandbox-band-head")).toContainText("CPU Temp ≥ (°C)");
+    await expect(sbModal.locator(".sandbox-band-head")).toContainText("Fan Duty (%)");
+
+    const initialBands = await sbModal.locator(".sandbox-band-row").count();
+    await page.locator("#sb-add-band").click();
+    await expect(sbModal.locator(".sandbox-band-row")).toHaveCount(initialBands + 1);
+    const snippet = await page.locator("#sb-json-out").inputValue();
+    const parsedSnippet = JSON.parse(snippet);
+    expect(parsedSnippet.fan_curve.length).toBe(initialBands + 1);
+
+    await page.keyboard.press("Escape");
+    await expect(sbModal).not.toHaveClass(/open/);
+
+    // Open Diagnostics modal, run demo probe, check privacy & review checkbox gate.
+    await page.locator("#btn-contribute").click();
+    const reportModal = page.locator("#report-modal");
+    await expect(reportModal).toHaveClass(/open/);
+    await expect(page.locator("#report-markdown")).not.toHaveValue("");
+    await expect(page.locator("#input-model")).toHaveValue(/PowerEdge/);
+
+    const probeMd = await page.locator("#report-markdown").inputValue();
+    expect(probeMd).not.toMatch(/\b(10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)\b/);
+
+    await expect(page.locator("#btn-open-github")).toBeDisabled();
+    await page.locator("#chk-review-approved").check();
+    await expect(page.locator("#btn-open-github")).toBeEnabled();
+
+    // Switch to History & Tuning Summary tab.
+    await page.locator("#tab-summary").click();
+    await expect(page.locator("#report-markdown")).not.toHaveValue("");
+
+    await page.keyboard.press("Escape");
+    await expect(reportModal).not.toHaveClass(/open/);
+
+    health.assertHealthy();
+  });
+
+  test("avoids horizontal overflow on tablet and mobile viewports in Dark and Light modes", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    for (const theme of ["dark", "light"]) {
+      if (theme === "light") {
+        await page.goto("/?theme=light");
+        await waitForDashboardReady(page);
+      }
+
+      for (const vp of [
+        { width: 900, height: 900 },
+        { width: 390, height: 844 },
+      ]) {
+        await page.setViewportSize(vp);
+        // Allow debounced resize handler (120ms) to re-size SVG viewBoxes.
+        await page.waitForTimeout(250);
+
+        const overflow = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        }));
+        expect(
+          overflow.scrollWidth,
+          `horizontal overflow at ${vp.width}x${vp.height} in ${theme} mode`
+        ).toBeLessThanOrEqual(overflow.innerWidth + 1);
+
+        const cardMaxRight = await page.locator(".server-card").evaluateAll((cards) =>
+          Math.max(...cards.map((c) => c.getBoundingClientRect().right))
+        );
+        expect(cardMaxRight).toBeLessThanOrEqual(vp.width + 1);
+      }
+    }
+
+    health.assertHealthy();
+  });
+});

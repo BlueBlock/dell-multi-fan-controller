@@ -155,11 +155,43 @@ jobs:
           docker run --rm dell-multi-fan-controller:ci --version
           docker run --rm dell-multi-fan-controller:ci --help >/dev/null
 
+  webui-e2e:
+    name: Web UI E2E (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [check]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      # `publish-ghcr` builds inside an isolated Docker container and never reads `rust-cache`.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build demo Web UI binary
+        run: cargo build --locked
+
+      - name: Install Playwright & Chromium
+        working-directory: tests/webui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright Web UI E2E tests
+        working-directory: tests/webui
+        run: npm test
+
   publish-ghcr:
     name: Publish image to GHCR
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    needs: [check, test, msrv, cargo-deny, docker-build]
+    needs: [check, test, msrv, cargo-deny, docker-build, webui-e2e]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
