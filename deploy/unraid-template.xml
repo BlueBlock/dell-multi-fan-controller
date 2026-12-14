@@ -9,6 +9,8 @@
   <ExtraParams>--user 99:100</ExtraParams>
   <Support>https://github.com/BlueBlock/dell-multi-fan-controller/issues</Support>
   <Project>https://github.com/BlueBlock/dell-multi-fan-controller</Project>
+  <ReadMe>https://github.com/BlueBlock/dell-multi-fan-controller#readme</ReadMe>
+  <Requires>Requires one or more Dell PowerEdge servers with IPMI-over-LAN enabled in iDRAC (or a local PowerEdge Unraid host passing through /dev/ipmi0).</Requires>
   <Overview>Lightweight single-container Rust + ipmitool fan controller for Dell PowerEdge iDRAC fleets (supports remote IPMI lanplus and local /dev/ipmi0 open interface, embedded Web UI with First-Time Setup mode, Prometheus /metrics, Home Assistant MQTT Auto-Discovery, schedules, and external GPU/NVMe/HDD sensors).</Overview>
   <Description>Manage custom temperature-to-fan curves across one or more Dell PowerEdge servers from a single ~25 MB Alpine container. On first launch without a servers.json file, the embedded Web UI opens in First-Time Setup mode on port 8080 with a starter configuration snippet and automatically begins fan control as soon as servers.json is saved in the mounted config directory.</Description>
   <Category>Tools:System Status:Stable</Category>
