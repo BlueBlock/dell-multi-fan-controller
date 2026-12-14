@@ -406,4 +406,42 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("works cleanly under a Home Assistant Ingress subpath and allows SAMEORIGIN framing", async ({ page, baseURL }) => {
+    const health = attachHealthMonitors(page);
+    const rootRes = await page.request.get("/");
+    expect(rootRes.headers()["x-frame-options"]).toBe("SAMEORIGIN");
+
+    const ingressPrefix = "/api/hassio_ingress/test-token";
+    const ingressApiHits = [];
+    const rootApiHits = [];
+
+    // Fail any unprefixed root /api/* calls while running under the Ingress subpath.
+    await page.route("**/api/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname.startsWith(ingressPrefix)) {
+        const stripped = url.pathname.slice(ingressPrefix.length) || "/";
+        if (stripped.startsWith("/api/")) ingressApiHits.push(stripped);
+        const upstream = await page.request.fetch(`${baseURL}${stripped}${url.search}`, {
+          method: route.request().method(),
+        });
+        await route.fulfill({
+          status: upstream.status(),
+          headers: upstream.headers(),
+          body: await upstream.body(),
+        });
+      } else {
+        rootApiHits.push(url.pathname);
+        await route.fulfill({ status: 404, body: "Root API path leaked outside Ingress subpath" });
+      }
+    });
+
+    await page.goto(`${ingressPrefix}/`);
+    await waitForDashboardReady(page);
+    expect(rootApiHits, "API requests must stay inside Ingress prefix").toEqual([]);
+    expect(ingressApiHits).toContain("/api/status");
+    expect(ingressApiHits).toContain("/api/events");
+    expect(ingressApiHits).toContain("/api/history");
+    health.assertHealthy();
+  });
 });

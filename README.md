@@ -71,6 +71,8 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.11.1 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
+# Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
+MQTT_HOST=192.0.2.50 MQTT_USERNAME=homeassistant MQTT_PASSWORD='<pw>' MQTT_ALLOW_CONTROL=true cargo run -- --demo-ui
 ```
 
 ---
@@ -95,9 +97,21 @@ scrape_configs:
       - targets: ["192.0.2.50:8080"]
 ```
 
-### Home Assistant — Option A: Native MQTT Auto-Discovery (Recommended, Zero HA YAML)
+### Home Assistant — Option A: Home Assistant Add-on (HAOS / Supervised, Ingress + Auto MQTT)
 
-Add an optional `"mqtt"` block to `servers.json` pointing at your Mosquitto / Home Assistant MQTT broker (off by default; zero extra containers or HA YAML needed):
+This repository is also a ready-to-use **Home Assistant Add-on Repository** ([repository.yaml](repository.yaml) + [dell-multi-fan-controller/](dell-multi-fan-controller/)):
+
+1. In Home Assistant, open **Settings -> Add-ons -> Add-on Store -> `⋮` -> Repositories** and add:
+   ```text
+   https://github.com/BlueBlock/dell-multi-fan-controller
+   ```
+2. Install **Dell Multi-Fan Controller** from the store.
+3. Either toggle **`Demo mode (simulated fleet)`** to preview the embedded **Ingress Web UI** and MQTT entities safely with zero hardware, or save your `servers.json` under `/addon_configs/<repo>_dell_multi_fan_controller/servers.json` (and place `IDRAC_PW_*` secrets in the add-on's masked `env_vars` list).
+4. If the official **Mosquitto broker** add-on is running, MQTT host, port, and credentials are auto-discovered from Supervisor automatically. See [dell-multi-fan-controller/DOCS.md](dell-multi-fan-controller/DOCS.md) and [docs/home-assistant-testing.md](docs/home-assistant-testing.md) for details.
+
+### Home Assistant — Option B: Native MQTT Auto-Discovery (Standalone Docker / Bare-Metal, Zero HA YAML)
+
+Add an optional `"mqtt"` block to `servers.json` pointing at your Mosquitto / Home Assistant MQTT broker (or pass `MQTT_HOST` / `MQTT_PORT` / `MQTT_USERNAME` / `MQTT_PASSWORD` / `MQTT_ALLOW_CONTROL` env vars when `"mqtt"` is omitted):
 
 ```json
 "mqtt": {
@@ -108,18 +122,20 @@ Add an optional `"mqtt"` block to `servers.json` pointing at your Mosquitto / Ho
   "password_env": "MQTT_PASSWORD",
   "discovery_prefix": "homeassistant",
   "topic_prefix": "dell_fan_controller",
-  "publish_individual_fans": true
+  "publish_individual_fans": true,
+  "allow_control": false
 }
 ```
 
-Each enabled Dell server automatically appears in **Home Assistant -> Settings -> Devices & Services -> MQTT** as its own native Device with:
+Each enabled Dell server automatically appears in **Home Assistant -> Settings -> Devices & Services -> MQTT** as its own native Device (`has_entity_name: true`) with:
 
-- **Sensors:** CPU Temperature (`°C`), Inlet Temperature (`°C`), Exhaust Temperature (`°C`), Fan Duty (`%`), Max Fan RPM (`RPM`), individual per-fan RPM sensors (`Fan1`, `Fan2`, ...), Active Band, Control Mode, and Adaptive Damping Level.
-- **Binary sensors:** Thermal Emergency (`heat`) and iDRAC Reachable (`connectivity`).
-- **Availability (LWT):** Publishes `online` / `offline` (retained) on `<topic_prefix>/status` with MQTT Last Will & Testament so entities mark `unavailable` cleanly if the container stops or crashes.
+- **Sensors:** CPU Temperature (`°C`), CPU Socket Skew (`°C`), Inlet Temperature (`°C`), Exhaust Temperature (`°C`), Fan Duty (`%`), Max Fan RPM (`RPM`), individual per-fan RPM sensors (`Fan1`, `Fan2`, ...), Failed Fans, Active Band, Control Mode, Adaptive Damping Level, and optional Power Consumption (`W` when `poll_power_watts: true`).
+- **Binary sensors:** Host Power (`power`), Thermal Emergency (`heat`), iDRAC Reachable (`connectivity`), and Inlet Boost Active.
+- **Controls (opt-in):** `Fan Profile` `select` (`Normal` / `Quiet` / `Turbo` / `Dell Auto`, bounded by `override_ttl_minutes`, skipped on `monitor_only` hosts) when `allow_control: true`.
+- **Availability (LWT) & HA Birth:** Publishes `online` / `offline` (retained) on `<topic_prefix>/status` with MQTT Last Will & Testament, and listens on `<discovery_prefix>/status` to re-publish discovery and state automatically whenever Home Assistant restarts.
 - **Safety & Privacy:** Runs on a non-blocking background thread (broker outages never stall IPMI fan control) and never publishes iDRAC IPs, usernames, or passwords.
 
-### Home Assistant — Option B: `configuration.yaml` REST Integration (No Broker Required)
+### Home Assistant — Option C: `configuration.yaml` REST Integration (No Broker Required)
 
 Pull fleet and per-server telemetry straight into Home Assistant using its built-in `rest` integration (zero extra containers or custom components required):
 
@@ -444,7 +460,8 @@ flowchart TD
 
 See [config/servers.example.json](config/servers.example.json) for a concise quick-start config using `defaults` and `preset`, [config/servers.full.example.json](config/servers.full.example.json) for a full all-options showcase (linear curves, schedules, GPU/NVMe external sensors, per-fan zones, PID, local `-I open` IPMI, webhooks, MQTT, and HA), and [config/servers.schema.json](config/servers.schema.json) for IDE autocomplete/validation.
 
-Ready-to-use deployment templates live in `deploy/`:
+Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controller/`:
+- **Home Assistant Add-on (HAOS / Supervised):** [repository.yaml](repository.yaml) & [dell-multi-fan-controller/](dell-multi-fan-controller/) (Ingress sidebar Web UI, `services: mqtt:want` Mosquitto auto-discovery, masked `env_vars`, and `demo_mode`)
 - **Docker Compose:** [deploy/docker-compose.yml](deploy/docker-compose.yml) (uses built-in `--healthcheck` Docker `HEALTHCHECK`)
 - **TrueNAS SCALE (24.10+):** [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
 - **Unraid Community Applications:** [BlueBlock/unraid-ca-templates](https://github.com/BlueBlock/unraid-ca-templates) (reference copy at [deploy/unraid-template.xml](deploy/unraid-template.xml), runs as `nobody:users` `99:100`)

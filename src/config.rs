@@ -1283,6 +1283,113 @@ where
     Ok(SecretString::new(String::new()))
 }
 
+fn parse_env_bool_value(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected true/false/1/0)"
+        )),
+    }
+}
+
+/// Build an optional [`MqttConfig`] purely from environment variables (`MQTT_HOST`, `MQTT_PORT`,
+/// `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_DISCOVERY_PREFIX`, `MQTT_TOPIC_PREFIX`,
+/// `MQTT_CLIENT_ID`, `MQTT_PUBLISH_INDIVIDUAL_FANS`, `MQTT_ALLOW_CONTROL`, `MQTT_ENABLED`).
+///
+/// Used both as a zero-config fallback when `servers.json` omits `"mqtt"` (e.g., Home Assistant
+/// Add-on auto-discovered Mosquitto service) and for optional MQTT publishing in `--demo-ui`.
+pub fn mqtt_config_from_env<F>(env_lookup: &F) -> Result<Option<MqttConfig>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw_enabled) = env_lookup("MQTT_ENABLED") {
+        if !raw_enabled.trim().is_empty() && !parse_env_bool_value(&raw_enabled)? {
+            return Ok(None);
+        }
+    }
+
+    let Some(host) = env_lookup("MQTT_HOST")
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let port: u16 = match env_lookup("MQTT_PORT").filter(|v| !v.trim().is_empty()) {
+        Some(raw_port) => raw_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| format!("MQTT_PORT must be 1..65535, got '{raw_port}'"))?,
+        None => 1883,
+    };
+
+    let discovery_prefix = env_lookup("MQTT_DISCOVERY_PREFIX")
+        .map(|v| v.trim().trim_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_mqtt_discovery_prefix);
+    if discovery_prefix.contains('#') || discovery_prefix.contains('+') {
+        return Err(
+            "MQTT_DISCOVERY_PREFIX must be non-empty and cannot contain '#' or '+'".to_string(),
+        );
+    }
+
+    let topic_prefix = env_lookup("MQTT_TOPIC_PREFIX")
+        .map(|v| v.trim().trim_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_mqtt_topic_prefix);
+    if topic_prefix.contains('#') || topic_prefix.contains('+') {
+        return Err(
+            "MQTT_TOPIC_PREFIX must be non-empty and cannot contain '#' or '+'".to_string(),
+        );
+    }
+
+    let client_id = env_lookup("MQTT_CLIENT_ID")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_mqtt_client_id);
+
+    let publish_individual_fans =
+        match env_lookup("MQTT_PUBLISH_INDIVIDUAL_FANS").filter(|v| !v.trim().is_empty()) {
+            Some(v) => parse_env_bool_value(&v)
+                .map_err(|e| format!("MQTT_PUBLISH_INDIVIDUAL_FANS: {e}"))?,
+            None => true,
+        };
+
+    let allow_control = match env_lookup("MQTT_ALLOW_CONTROL").filter(|v| !v.trim().is_empty()) {
+        Some(v) => parse_env_bool_value(&v).map_err(|e| format!("MQTT_ALLOW_CONTROL: {e}"))?,
+        None => false,
+    };
+
+    let username = env_lookup("MQTT_USERNAME")
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty());
+
+    let password = env_lookup("MQTT_PASSWORD")
+        .map(|p| p.trim_end_matches(['\r', '\n']).to_string())
+        .filter(|p| !p.is_empty())
+        .map(SecretString::new);
+
+    if password.is_some() && username.is_none() {
+        return Err("MQTT_USERNAME must be set when MQTT_PASSWORD is configured".to_string());
+    }
+
+    Ok(Some(MqttConfig {
+        enabled: true,
+        host,
+        port,
+        username,
+        password,
+        discovery_prefix,
+        topic_prefix,
+        client_id,
+        publish_individual_fans,
+        allow_control,
+    }))
+}
+
 fn resolve_mqtt_config<F>(
     raw: Option<RawMqttConfig>,
     env_lookup: &F,
@@ -1292,7 +1399,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let Some(raw) = raw else {
-        return Ok(None);
+        return mqtt_config_from_env(env_lookup);
     };
 
     if !(1..=65535).contains(&raw.port) {

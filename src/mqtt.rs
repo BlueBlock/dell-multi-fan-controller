@@ -238,6 +238,11 @@ fn availability_topic(cfg: &MqttConfig) -> String {
     format!("{}/status", cfg.topic_prefix)
 }
 
+/// Home Assistant MQTT birth/will topic (`<discovery_prefix>/status`).
+pub fn ha_birth_topic(cfg: &MqttConfig) -> String {
+    format!("{}/status", cfg.discovery_prefix)
+}
+
 pub fn server_state_topic(cfg: &MqttConfig, server_name: &str) -> String {
     format!(
         "{}/servers/{}/state",
@@ -318,7 +323,9 @@ pub fn build_server_discovery_messages_for_server(
             name: "CPU Socket Skew",
             value_template: "{{ value_json.cpu_socket_skew_c }}",
             unit: Some("°C"),
-            device_class: Some("temperature"),
+            // Omit `temperature` device_class for deltas so Imperial (°F) HA instances do not
+            // convert a 5°C skew into an absolute 41°F reading.
+            device_class: None,
             state_class: Some("measurement"),
             icon: Some("mdi:thermometer-lines"),
             entity_category: Some("diagnostic"),
@@ -481,6 +488,7 @@ pub fn build_server_discovery_messages_for_server(
         );
         let mut payload = Map::new();
         payload.insert("name".into(), Value::from(spec.name));
+        payload.insert("has_entity_name".into(), Value::from(true));
         payload.insert(
             "unique_id".into(),
             Value::from(format!("{node_id}_{}", spec.object_id)),
@@ -523,6 +531,7 @@ pub fn build_server_discovery_messages_for_server(
         );
         let payload = json!({
             "name": "Power Consumption",
+            "has_entity_name": true,
             "unique_id": format!("{node_id}_power_watts"),
             "state_topic": state_topic,
             "value_template": "{{ value_json.power_watts }}",
@@ -542,6 +551,7 @@ pub fn build_server_discovery_messages_for_server(
         let cmd_topic = server_profile_command_topic(cfg, server_name);
         let payload = json!({
             "name": "Fan Profile",
+            "has_entity_name": true,
             "unique_id": format!("{node_id}_profile"),
             "state_topic": state_topic,
             "value_template": "{{ value_json.profile }}",
@@ -575,9 +585,10 @@ pub fn build_fan_discovery_message(
     );
     let payload = json!({
         "name": format!("{fan_name} RPM"),
+        "has_entity_name": true,
         "unique_id": format!("{node_id}_{object_id}"),
         "state_topic": server_state_topic(cfg, server_name),
-        "value_template": format!("{{{{ value_json.fans.{fan_slug} | default(none) }}}}"),
+        "value_template": format!("{{{{ value_json.fans.{fan_slug} | default(none) if value_json.fans is mapping else none }}}}"),
         "unit_of_measurement": "RPM",
         "state_class": "measurement",
         "icon": "mdi:fan",
@@ -897,11 +908,62 @@ pub fn spawn_mqtt_client_full(
         }
     }
 
-    let sub_topics: Vec<String> = ext_topic_map
+    let birth_topic = ha_birth_topic(&cfg);
+    let mut sub_topics: Vec<String> = ext_topic_map
         .keys()
         .chain(cmd_topic_map.keys())
         .cloned()
         .collect();
+    if !sub_topics.contains(&birth_topic) {
+        sub_topics.push(birth_topic.clone());
+    }
+
+    fn publish_full_discovery(
+        sess: &mut MqttSession,
+        cfg: &MqttConfig,
+        server_metas: &[ServerMeta],
+        discovered_fans: &HashMap<String, HashSet<String>>,
+        latest_state_by_server: &HashMap<String, String>,
+    ) -> bool {
+        if sess
+            .publish(&availability_topic(cfg), "online", true)
+            .is_err()
+        {
+            return false;
+        }
+        for meta in server_metas {
+            for (topic, payload) in build_server_discovery_messages_for_server(
+                cfg,
+                &meta.name,
+                meta.monitor_only,
+                meta.poll_power_watts,
+            ) {
+                if sess.publish(&topic, &payload, true).is_err() {
+                    return false;
+                }
+            }
+            if cfg.publish_individual_fans {
+                if let Some(fans) = discovered_fans.get(&meta.name) {
+                    for fan_name in fans {
+                        let (topic, payload) =
+                            build_fan_discovery_message(cfg, &meta.name, fan_name);
+                        if sess.publish(&topic, &payload, true).is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if let Some(state_json) = latest_state_by_server.get(&meta.name) {
+                if sess
+                    .publish(&server_state_topic(cfg, &meta.name), state_json, true)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 
     let handle = thread::spawn(move || {
         let mut session: Option<MqttSession> = None;
@@ -923,11 +985,8 @@ pub fn spawn_mqtt_client_full(
                         backoff_secs = 2;
                         disconnect_logged = false;
 
-                        let mut init_ok = sess
-                            .publish(&availability_topic(&cfg), "online", true)
-                            .is_ok();
-
-                        if init_ok && !sub_topics.is_empty() {
+                        let mut init_ok = true;
+                        if !sub_topics.is_empty() {
                             let refs: Vec<&str> = sub_topics.iter().map(String::as_str).collect();
                             if sess.subscribe(&refs).is_err() {
                                 init_ok = false;
@@ -935,51 +994,13 @@ pub fn spawn_mqtt_client_full(
                         }
 
                         if init_ok {
-                            for meta in &server_metas {
-                                for (topic, payload) in build_server_discovery_messages_for_server(
-                                    &cfg,
-                                    &meta.name,
-                                    meta.monitor_only,
-                                    meta.poll_power_watts,
-                                ) {
-                                    if sess.publish(&topic, &payload, true).is_err() {
-                                        init_ok = false;
-                                        break;
-                                    }
-                                }
-                                if !init_ok {
-                                    break;
-                                }
-                                if cfg.publish_individual_fans {
-                                    if let Some(fans) = discovered_fans.get(&meta.name) {
-                                        for fan_name in fans {
-                                            let (topic, payload) = build_fan_discovery_message(
-                                                &cfg, &meta.name, fan_name,
-                                            );
-                                            if sess.publish(&topic, &payload, true).is_err() {
-                                                init_ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if init_ok {
-                                    if let Some(state_json) = latest_state_by_server.get(&meta.name)
-                                    {
-                                        if sess
-                                            .publish(
-                                                &server_state_topic(&cfg, &meta.name),
-                                                state_json,
-                                                true,
-                                            )
-                                            .is_err()
-                                        {
-                                            init_ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                            init_ok = publish_full_discovery(
+                                &mut sess,
+                                &cfg,
+                                &server_metas,
+                                &discovered_fans,
+                                &latest_state_by_server,
+                            );
                         }
 
                         if init_ok {
@@ -1008,12 +1029,30 @@ pub fn spawn_mqtt_client_full(
                 }
             }
 
-            // Poll incoming subscribed MQTT messages (external sensors + HA profile commands).
+            // Poll incoming subscribed MQTT messages (HA birth, external sensors, HA profile commands).
+            let mut drop_session = false;
             if let Some(ref mut sess) = session {
                 match sess.poll_incoming() {
                     Ok(messages) => {
                         let now = now_epoch_seconds();
                         for (topic, payload) in messages {
+                            if topic == birth_topic && payload.trim().eq_ignore_ascii_case("online")
+                            {
+                                log_line(
+                                    "Home Assistant MQTT birth detected; re-publishing discovery and latest state.",
+                                );
+                                if !publish_full_discovery(
+                                    sess,
+                                    &cfg,
+                                    &server_metas,
+                                    &discovered_fans,
+                                    &latest_state_by_server,
+                                ) {
+                                    drop_session = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             if let Some(bindings) = ext_topic_map.get(&topic) {
                                 if let Some(ref store) = external_store {
                                     for (srv_name, sensor_name, json_path) in bindings {
@@ -1051,6 +1090,38 @@ pub fn spawn_mqtt_client_full(
                                                 mode.as_label(),
                                                 override_ttl_minutes
                                             ));
+                                            // Immediately reflect the new profile in retained state so HA's
+                                            // `select` entity updates without waiting for the next poll tick.
+                                            if let Some(prev_json) =
+                                                latest_state_by_server.get(srv_name).cloned()
+                                            {
+                                                if let Ok(mut parsed) =
+                                                    serde_json::from_str::<Value>(&prev_json)
+                                                {
+                                                    if let Some(obj) = parsed.as_object_mut() {
+                                                        obj.insert(
+                                                            "profile".into(),
+                                                            Value::from(mode.as_label()),
+                                                        );
+                                                        let updated = parsed.to_string();
+                                                        latest_state_by_server.insert(
+                                                            srv_name.clone(),
+                                                            updated.clone(),
+                                                        );
+                                                        if sess
+                                                            .publish(
+                                                                &server_state_topic(&cfg, srv_name),
+                                                                &updated,
+                                                                true,
+                                                            )
+                                                            .is_err()
+                                                        {
+                                                            drop_session = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         Err(err) => {
                                             log_line(&format!(
@@ -1063,17 +1134,18 @@ pub fn spawn_mqtt_client_full(
                         }
                     }
                     Err(_) => {
-                        if !disconnect_logged {
-                            log_line(
-                                "Warning: MQTT broker disconnected; reconnecting in background.",
-                            );
-                            disconnect_logged = true;
-                        }
-                        session = None;
-                        next_retry = Instant::now() + Duration::from_secs(backoff_secs);
-                        backoff_secs = (backoff_secs * 2).min(30);
+                        drop_session = true;
                     }
                 }
+            }
+            if drop_session {
+                if !disconnect_logged {
+                    log_line("Warning: MQTT broker disconnected; reconnecting in background.");
+                    disconnect_logged = true;
+                }
+                session = None;
+                next_retry = Instant::now() + Duration::from_secs(backoff_secs);
+                backoff_secs = (backoff_secs * 2).min(30);
             }
 
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -1086,12 +1158,27 @@ pub fn spawn_mqtt_client_full(
                         } => (server_name, state_json, fan_names),
                         MqttUpdate::Error { server_name } => {
                             let err_json = json!({
+                                "cpu_temp_c": null,
+                                "cpu_temps_c": {},
+                                "cpu_socket_skew_c": null,
+                                "inlet_temp_c": null,
+                                "exhaust_temp_c": null,
+                                "power_watts": null,
+                                "fan_pct": null,
+                                "max_fan_rpm": null,
+                                "failed_fans_count": null,
+                                "band_index": null,
                                 "mode": "error",
                                 "reason": "ipmi-error",
+                                "profile": null,
+                                "adaptive_damping_level": null,
+                                "reversals_1h": null,
+                                "inlet_boost": "OFF",
                                 "emergency": "OFF",
                                 "online": "OFF",
                                 "chassis_power": null,
                                 "chassis_power_on": null,
+                                "fans": {},
                             })
                             .to_string();
                             (server_name, err_json, Vec::new())

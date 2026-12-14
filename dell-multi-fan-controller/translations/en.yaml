@@ -1,0 +1,32 @@
+configuration:
+  config_file:
+    name: Configuration file
+    description: >-
+      Filename inside this add-on's configuration folder (/addon_configs/.../servers.json).
+      Leave at servers.json for the default setup; if missing, the Web UI opens in First-Time Setup mode.
+  demo_mode:
+    name: Demo mode (simulated fleet)
+    description: >-
+      Launch with a simulated 4-server Dell PowerEdge fleet (no iDRAC or IPMI calls).
+      Great for previewing the Ingress Web UI and testing Home Assistant MQTT Auto-Discovery safely.
+  mqtt_auto_discover_broker:
+    name: Auto-discover Home Assistant MQTT broker
+    description: >-
+      Automatically read host, port, username, and password from Home Assistant's Mosquitto
+      add-on when servers.json does not define an explicit mqtt block.
+  mqtt_allow_control:
+    name: Allow Fan Profile control from Home Assistant
+    description: >-
+      Opt-in: expose a Fan Profile select entity (Normal / Quiet / Turbo / Dell Auto) per active
+      server in Home Assistant (skipped on monitor_only servers).
+  mqtt_discovery_prefix:
+    name: MQTT discovery prefix
+    description: Home Assistant MQTT Auto-Discovery topic prefix (default homeassistant).
+  mqtt_topic_prefix:
+    name: MQTT topic prefix
+    description: Base MQTT topic prefix for availability and server telemetry (default dell_fan_controller).
+  env_vars:
+    name: Secret environment variables
+    description: >-
+      Optional KEY/VALUE environment variables (masked in the UI) referenced by idrac_password_env,
+      web_ui_control_token_env, or webhook token_env in servers.json.

@@ -1,6 +1,7 @@
 target/
 .git/
 .github/
+dell-multi-fan-controller/
 config/servers.json
 .env
 *.env

@@ -4,7 +4,7 @@ use crate::config::{
 use crate::controller::log_line;
 use crate::ipmi::{IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
-use crate::schedule::{OverrideMode, OverrideStore};
+use crate::schedule::{apply_override_to_fan_pct, OverrideMode, OverrideStore};
 use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
@@ -73,7 +73,7 @@ impl HttpResponse {
              Content-Length: {}\r\n\
              Cache-Control: {}\r\n\
              X-Content-Type-Options: nosniff\r\n\
-             X-Frame-Options: DENY\r\n\
+             X-Frame-Options: SAMEORIGIN\r\n\
              Referrer-Policy: no-referrer\r\n\
              Connection: close\r\n\r\n",
             self.status_code,
@@ -924,19 +924,56 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
 }
 
 pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
+    let _ = tick_demo_state_with_overrides(state, tick, None);
+}
+
+/// Advance the simulated demo fleet by one tick, optionally applying live [`OverrideStore`]
+/// profiles (from HA MQTT `select` or Web UI) and returning each server's snapshot for MQTT.
+pub fn tick_demo_state_with_overrides(
+    state: &mut TelemetryState,
+    tick: u64,
+    overrides: Option<&OverrideStore>,
+) -> Vec<(String, HostTickSnapshot)> {
     let now = now_epoch_seconds();
     let phase = (tick as f64) * 0.35;
+    let mut snapshots = Vec::with_capacity(4);
 
     // Server 0: compute-1u-01 (6 dual-rotor 1U fans)
     let c1_temp = (56.0 + phase.sin() * 5.0).round() as i32;
-    let (c1_band, c1_pct, c1_floor) = if c1_temp >= 60 {
+    let (c1_band, mut c1_pct, c1_floor) = if c1_temp >= 60 {
         (2, 20, 60)
     } else if c1_temp >= 54 {
         (1, 14, 54)
     } else {
         (0, 10, 0)
     };
-    let c1_base_rpm = 2600 + u32::from(c1_pct) * 108;
+    let mut c1_mode = "static".to_string();
+    let mut c1_reason = if tick == 0 {
+        "startup-init".to_string()
+    } else if tick % 6 == 3 {
+        "band up".to_string()
+    } else {
+        "hold band".to_string()
+    };
+    let mut c1_active_override = None;
+    let mut c1_override_rem = None;
+    if let Some(ov) = overrides.and_then(|s| s.get_active("compute-1u-01", now)) {
+        let (adj_pct, use_dyn) = apply_override_to_fan_pct(ov.mode, c1_pct, 10, 38);
+        c1_pct = adj_pct;
+        if use_dyn {
+            c1_mode = "dell-dynamic".to_string();
+            c1_reason = "override:Dell Auto".to_string();
+        } else {
+            c1_reason = format!("override:{}", ov.mode.as_label());
+        }
+        c1_active_override = Some(ov.mode.as_label());
+        c1_override_rem = Some(ov.remaining_seconds(now));
+    }
+    let c1_base_rpm = if c1_mode == "dell-dynamic" {
+        7680
+    } else {
+        2600 + u32::from(c1_pct) * 108
+    };
     let c1_fans = vec![
         FanReading::ok("Fan1A", c1_base_rpm),
         FanReading::ok("Fan1B", c1_base_rpm + 120),
@@ -945,51 +982,66 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         FanReading::ok("Fan3A", c1_base_rpm + 120),
         FanReading::ok("Fan3B", c1_base_rpm),
     ];
-    let c1_reason = if tick == 0 {
-        "startup-init"
-    } else if tick % 6 == 3 {
-        "band up"
-    } else {
-        "hold band"
+    let c1_snap = HostTickSnapshot {
+        mode: c1_mode,
+        reason: c1_reason,
+        cpu_temp_c: Some(c1_temp),
+        cpu_temps: vec![c1_temp, c1_temp - 3],
+        cpu_temps_c: BTreeMap::from([
+            ("CPU1".to_string(), c1_temp),
+            ("CPU2".to_string(), c1_temp - 3),
+        ]),
+        inlet_temp_c: Some(23),
+        exhaust_temp_c: Some(32),
+        fan_pct: c1_pct,
+        band_index: c1_band,
+        band_floor_c: c1_floor,
+        max_fan_rpm: c1_fans.iter().map(|f| f.rpm).max(),
+        power_watts: Some(122 + u32::from(c1_pct) * 2),
+        fans: c1_fans,
+        last_change_epoch: now - 75.0,
+        loops_since_reassert: (tick % 10) as u32,
+        effective_hysteresis_c: 2,
+        effective_dwell_seconds: 180,
+        temp_slope_c_per_min: 0.4,
+        active_override: c1_active_override,
+        override_remaining_seconds: c1_override_rem,
+        ..HostTickSnapshot::default()
     };
-    state.record_tick(
-        "compute-1u-01",
-        HostTickSnapshot {
-            mode: "static".into(),
-            reason: c1_reason.into(),
-            cpu_temp_c: Some(c1_temp),
-            cpu_temps: vec![c1_temp, c1_temp - 3],
-            cpu_temps_c: BTreeMap::from([
-                ("CPU1".to_string(), c1_temp),
-                ("CPU2".to_string(), c1_temp - 3),
-            ]),
-            inlet_temp_c: Some(23),
-            exhaust_temp_c: Some(32),
-            fan_pct: c1_pct,
-            band_index: c1_band,
-            band_floor_c: c1_floor,
-            max_fan_rpm: c1_fans.iter().map(|f| f.rpm).max(),
-            power_watts: Some(122 + u32::from(c1_pct) * 2),
-            fans: c1_fans,
-            last_change_epoch: now - 75.0,
-            loops_since_reassert: (tick % 10) as u32,
-            effective_hysteresis_c: 2,
-            effective_dwell_seconds: 180,
-            temp_slope_c_per_min: 0.4,
-            ..HostTickSnapshot::default()
-        },
-        now,
-    );
+    state.record_tick("compute-1u-01", c1_snap.clone(), now);
+    snapshots.push(("compute-1u-01".to_string(), c1_snap));
 
     // Server 1: storage-2u-nvme (6 2U fans, occasional RPM-guard demonstration)
     let c2_temp = (62.0 + (phase + 0.8).cos() * 3.5).round() as i32;
-    let (c2_band, c2_pct, c2_floor) = if c2_temp >= 64 {
+    let (c2_band, mut c2_pct, c2_floor) = if c2_temp >= 64 {
         (3, 55, 64)
     } else {
         (2, 42, 58)
     };
     let guard_spike = tick == 0 || tick % 12 == 5;
-    let c2_base_rpm = if guard_spike {
+    let mut c2_mode = "static".to_string();
+    let mut c2_reason = if guard_spike {
+        "hold band-rpm-guard-reassert".to_string()
+    } else {
+        "hold band-reassert".to_string()
+    };
+    let mut c2_active_override = None;
+    let mut c2_override_rem = None;
+    if let Some(ov) = overrides.and_then(|s| s.get_active("storage-2u-nvme", now)) {
+        let (adj_pct, use_dyn) = apply_override_to_fan_pct(ov.mode, c2_pct, 25, 70);
+        c2_pct = adj_pct;
+        if use_dyn {
+            c2_mode = "dell-dynamic".to_string();
+            c2_reason = "override:Dell Auto".to_string();
+        } else {
+            c2_reason = format!("override:{}", ov.mode.as_label());
+        }
+        c2_active_override = Some(ov.mode.as_label());
+        c2_override_rem = Some(ov.remaining_seconds(now));
+    }
+    let c2_base_rpm = if c2_mode == "dell-dynamic" {
+        11280
+    } else if guard_spike && c2_active_override.is_none() {
         11880
     } else {
         3200 + u32::from(c2_pct) * 105
@@ -1002,42 +1054,38 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         FanReading::ok("Fan5", c2_base_rpm + 60),
         FanReading::ok("Fan6", c2_base_rpm - 60),
     ];
-    state.record_tick(
-        "storage-2u-nvme",
-        HostTickSnapshot {
-            mode: "static".into(),
-            reason: if guard_spike {
-                "hold band-rpm-guard-reassert".into()
-            } else {
-                "hold band-reassert".into()
-            },
-            cpu_temp_c: Some(c2_temp),
-            cpu_temps: vec![c2_temp, c2_temp - 5],
-            cpu_temps_c: BTreeMap::from([
-                ("CPU1".to_string(), c2_temp),
-                ("CPU2".to_string(), c2_temp - 5),
-            ]),
-            inlet_temp_c: Some(24),
-            exhaust_temp_c: Some(37),
-            fan_pct: c2_pct,
-            band_index: c2_band,
-            band_floor_c: c2_floor,
-            max_fan_rpm: c2_fans.iter().map(|f| f.rpm).max(),
-            power_watts: Some(184 + u32::from(c2_pct)),
-            fans: c2_fans,
-            last_change_epoch: now - 240.0,
-            adaptive_damping_level: 1,
-            effective_hysteresis_c: 3,
-            effective_dwell_seconds: 360,
-            reversals_1h: 3,
-            tuning_suggestion: Some(
-                "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
-            ),
-            temp_slope_c_per_min: 1.2,
-            ..HostTickSnapshot::default()
-        },
-        now,
-    );
+    let c2_snap = HostTickSnapshot {
+        mode: c2_mode,
+        reason: c2_reason,
+        cpu_temp_c: Some(c2_temp),
+        cpu_temps: vec![c2_temp, c2_temp - 5],
+        cpu_temps_c: BTreeMap::from([
+            ("CPU1".to_string(), c2_temp),
+            ("CPU2".to_string(), c2_temp - 5),
+        ]),
+        inlet_temp_c: Some(24),
+        exhaust_temp_c: Some(37),
+        fan_pct: c2_pct,
+        band_index: c2_band,
+        band_floor_c: c2_floor,
+        max_fan_rpm: c2_fans.iter().map(|f| f.rpm).max(),
+        power_watts: Some(184 + u32::from(c2_pct)),
+        fans: c2_fans,
+        last_change_epoch: now - 240.0,
+        adaptive_damping_level: 1,
+        effective_hysteresis_c: 3,
+        effective_dwell_seconds: 360,
+        reversals_1h: 3,
+        tuning_suggestion: Some(
+            "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
+        ),
+        temp_slope_c_per_min: 1.2,
+        active_override: c2_active_override,
+        override_remaining_seconds: c2_override_rem,
+        ..HostTickSnapshot::default()
+    };
+    state.record_tick("storage-2u-nvme", c2_snap.clone(), now);
+    snapshots.push(("storage-2u-nvme".to_string(), c2_snap));
 
     // Server 2: compute-14g-idrac9 (14G PowerEdge R740 on iDRAC9 7.00 in monitor-only mode)
     let c4_temp = (51.0 + (phase * 0.7 + 1.5).sin() * 3.0).round() as i32;
@@ -1050,48 +1098,46 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         FanReading::ok("Fan5", c4_base_rpm + 60),
         FanReading::ok("Fan6", c4_base_rpm - 60),
     ];
-    state.record_tick(
-        "compute-14g-idrac9",
-        HostTickSnapshot {
-            mode: "monitor-only".into(),
-            reason: "monitor-only".into(),
-            cpu_temp_c: Some(c4_temp),
-            cpu_temps: vec![c4_temp, c4_temp - 2],
-            cpu_temps_c: BTreeMap::from([
-                ("CPU1".to_string(), c4_temp),
-                ("CPU2".to_string(), c4_temp - 2),
-            ]),
-            inlet_temp_c: Some(22),
-            exhaust_temp_c: Some(34),
-            max_fan_rpm: c4_fans.iter().map(|f| f.rpm).max(),
-            power_watts: Some(156),
-            fans: c4_fans,
-            effective_hysteresis_c: 2,
-            effective_dwell_seconds: 180,
-            temp_slope_c_per_min: 0.2,
-            ..HostTickSnapshot::default()
-        },
-        now,
-    );
+    let c4_snap = HostTickSnapshot {
+        mode: "monitor-only".into(),
+        reason: "monitor-only".into(),
+        cpu_temp_c: Some(c4_temp),
+        cpu_temps: vec![c4_temp, c4_temp - 2],
+        cpu_temps_c: BTreeMap::from([
+            ("CPU1".to_string(), c4_temp),
+            ("CPU2".to_string(), c4_temp - 2),
+        ]),
+        inlet_temp_c: Some(22),
+        exhaust_temp_c: Some(34),
+        max_fan_rpm: c4_fans.iter().map(|f| f.rpm).max(),
+        power_watts: Some(156),
+        fans: c4_fans,
+        effective_hysteresis_c: 2,
+        effective_dwell_seconds: 180,
+        temp_slope_c_per_min: 0.2,
+        ..HostTickSnapshot::default()
+    };
+    state.record_tick("compute-14g-idrac9", c4_snap.clone(), now);
+    snapshots.push(("compute-14g-idrac9".to_string(), c4_snap));
 
     // Server 3: remote-standby-01 (host powered off, iDRAC reachable)
     let c3_fans = vec![FanReading::ok("Fan1", 1920), FanReading::ok("Fan2", 1920)];
-    state.record_tick(
-        "remote-standby-01",
-        HostTickSnapshot {
-            mode: "skip".into(),
-            reason: "host-powered-off".into(),
-            idrac_reachable: Some(true),
-            chassis_power: Some("off".into()),
-            inlet_temp_c: Some(21),
-            exhaust_temp_c: Some(23),
-            fan_pct: 10,
-            max_fan_rpm: Some(1920),
-            fans: c3_fans,
-            effective_hysteresis_c: 2,
-            effective_dwell_seconds: 180,
-            ..HostTickSnapshot::default()
-        },
-        now,
-    );
+    let c3_snap = HostTickSnapshot {
+        mode: "skip".into(),
+        reason: "host-powered-off".into(),
+        idrac_reachable: Some(true),
+        chassis_power: Some("off".into()),
+        inlet_temp_c: Some(21),
+        exhaust_temp_c: Some(23),
+        fan_pct: 10,
+        max_fan_rpm: Some(1920),
+        fans: c3_fans,
+        effective_hysteresis_c: 2,
+        effective_dwell_seconds: 180,
+        ..HostTickSnapshot::default()
+    };
+    state.record_tick("remote-standby-01", c3_snap.clone(), now);
+    snapshots.push(("remote-standby-01".to_string(), c3_snap));
+
+    snapshots
 }

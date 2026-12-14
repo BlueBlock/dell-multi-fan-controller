@@ -3,10 +3,11 @@ use dell_multi_fan_controller::advisor::{
     ThermalHealthSample, ThermalSample,
 };
 use dell_multi_fan_controller::config::{
-    load_config_metadata_only, load_config_with_env, parse_raw_sequences, ControlStrategy,
-    ControllerConfig, CurveInterpolation, DebugLogMode, ExternalSensorConfig, ExternalSensorFormat,
-    ExternalSensorSource, ExtraSdrSensorConfig, FanBand, FanZoneConfig, HaConfig, HaRole,
-    IpmiInterface, MqttConfig, PidConfig, SecretString, ServerConfig, WebhookConfig, WebhookFormat,
+    load_config_metadata_only, load_config_with_env, mqtt_config_from_env, parse_raw_sequences,
+    ControlStrategy, ControllerConfig, CurveInterpolation, DebugLogMode, ExternalSensorConfig,
+    ExternalSensorFormat, ExternalSensorSource, ExtraSdrSensorConfig, FanBand, FanZoneConfig,
+    HaConfig, HaRole, IpmiInterface, MqttConfig, PidConfig, SecretString, ServerConfig,
+    WebhookConfig, WebhookFormat,
 };
 use dell_multi_fan_controller::controller::{
     apply_inlet_boost, apply_inlet_boost_with_hysteresis, apply_shutdown_safety,
@@ -30,8 +31,9 @@ use dell_multi_fan_controller::ipmi::{
 use dell_multi_fan_controller::mqtt::{
     build_connect_packet, build_fan_discovery_message, build_publish_packet,
     build_server_discovery_messages, build_server_discovery_messages_for_server,
-    build_subscribe_packet, drain_incoming_mqtt_publishes, encode_remaining_length, parse_connack,
-    server_state_topic, slugify, spawn_mqtt_publisher,
+    build_subscribe_packet, drain_incoming_mqtt_publishes, encode_remaining_length, ha_birth_topic,
+    parse_connack, server_profile_command_topic, server_state_topic, slugify,
+    spawn_mqtt_client_full, spawn_mqtt_publisher,
 };
 use dell_multi_fan_controller::probe::{
     assess_manual_fan_support, parse_pcie_response_status, run_probe, sanitize_command_error,
@@ -43,7 +45,8 @@ use dell_multi_fan_controller::schedule::{
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
-    build_demo_fixture, route_request, route_request_with_body, spawn_web_server, WebContext,
+    build_demo_fixture, route_request, route_request_with_body, spawn_web_server,
+    tick_demo_state_with_overrides, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
     build_curl_stdin_config, build_webhook_payload, post_webhook, spawn_webhook_dispatcher,
@@ -1269,7 +1272,7 @@ fn test_web_ui_live_tcp_server_serves_and_stops_cleanly() {
     stream.read_to_string(&mut raw).unwrap();
 
     assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(raw.contains("X-Frame-Options: DENY"));
+    assert!(raw.contains("X-Frame-Options: SAMEORIGIN"));
     assert!(raw.contains("X-Content-Type-Options: nosniff"));
     assert!(raw.contains("\"status\":\"ok\""));
 
@@ -2099,6 +2102,13 @@ fn test_mqtt_discovery_payloads_are_valid_ha_schema_and_credential_free() {
         assert!(topic.starts_with("homeassistant/"));
         assert!(topic.ends_with("/config"));
         let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["has_entity_name"], true);
+        if topic.ends_with("/cpu_socket_skew/config") {
+            assert!(
+                parsed.get("device_class").is_none(),
+                "cpu_socket_skew must not use temperature device_class (prevents wrong F conversion)"
+            );
+        }
         assert!(parsed["unique_id"]
             .as_str()
             .unwrap()
@@ -2119,11 +2129,16 @@ fn test_mqtt_discovery_payloads_are_valid_ha_schema_and_credential_free() {
         "homeassistant/sensor/dmfc_compute_1u_01/fan_fan1a/config"
     );
     let fan_json: serde_json::Value = serde_json::from_str(&fan_body).unwrap();
+    assert_eq!(fan_json["has_entity_name"], true);
     assert_eq!(fan_json["unit_of_measurement"], "RPM");
     assert!(fan_json["value_template"]
         .as_str()
         .unwrap()
         .contains("value_json.fans.fan1a"));
+    assert!(fan_json["value_template"]
+        .as_str()
+        .unwrap()
+        .contains("value_json.fans is mapping"));
 }
 
 #[test]
@@ -5108,4 +5123,296 @@ fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
             .any(|a| a == &vec!["chassis", "power", "status"]),
         "active hosts must not issue an extra chassis power status IPMI call"
     );
+}
+
+#[test]
+fn test_mqtt_ha_birth_republish_error_payload_and_instant_profile_feedback() {
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn read_varint(stream: &mut TcpStream) -> Option<usize> {
+        let mut mult: usize = 1;
+        let mut val: usize = 0;
+        for _ in 0..4 {
+            let mut b = [0u8; 1];
+            stream.read_exact(&mut b).ok()?;
+            val += usize::from(b[0] & 0x7f) * mult;
+            if b[0] & 0x80 == 0 {
+                return Some(val);
+            }
+            mult *= 128;
+        }
+        None
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let mut srv = make_server();
+    srv.name = "compute-1u-01".to_string();
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "127.0.0.1".to_string(),
+        port,
+        username: Some("ha".to_string()),
+        password: Some(SecretString::new("mqtt_pw")),
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-ha-birth-test".to_string(),
+        publish_individual_fans: true,
+        allow_control: true,
+    };
+
+    let birth_topic = ha_birth_topic(&mqtt_cfg);
+    let profile_cmd_topic = server_profile_command_topic(&mqtt_cfg, &srv.name);
+    let state_topic = server_state_topic(&mqtt_cfg, &srv.name);
+    let birth_topic_clone = birth_topic.clone();
+    let profile_cmd_clone = profile_cmd_topic.clone();
+    let state_topic_clone = state_topic.clone();
+
+    let broker_handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        // Expect CONNECT
+        let mut hdr = [0u8; 1];
+        sock.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], 0x10);
+        let rem = read_varint(&mut sock).unwrap();
+        let mut connect_body = vec![0u8; rem];
+        sock.read_exact(&mut connect_body).unwrap();
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap();
+
+        let mut subscribed: Vec<String> = Vec::new();
+        let mut published: Vec<(String, String, bool)> = Vec::new();
+        let mut sent_profile_cmd = false;
+        let mut sent_ha_birth = false;
+
+        while sock.read_exact(&mut hdr).is_ok() {
+            let ptype = hdr[0] & 0xf0;
+            let retain = (hdr[0] & 0x01) != 0;
+            let Some(len) = read_varint(&mut sock) else {
+                break;
+            };
+            let mut body = vec![0u8; len];
+            if len > 0 && sock.read_exact(&mut body).is_err() {
+                break;
+            }
+            match ptype {
+                0x80 => {
+                    // SUBSCRIBE: 2-byte pkt_id followed by (utf8 topic + qos byte) pairs
+                    let mut idx = 2usize;
+                    while idx + 2 <= body.len() {
+                        let tlen = u16::from_be_bytes([body[idx], body[idx + 1]]) as usize;
+                        idx += 2;
+                        if idx + tlen < body.len() {
+                            subscribed
+                                .push(String::from_utf8(body[idx..idx + tlen].to_vec()).unwrap());
+                            idx += tlen + 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                0x30 => {
+                    let tlen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let topic = String::from_utf8(body[2..2 + tlen].to_vec()).unwrap();
+                    let payload = String::from_utf8(body[2 + tlen..].to_vec()).unwrap();
+                    published.push((topic.clone(), payload.clone(), retain));
+
+                    // Once the first state tick lands, simulate HA sending a Fan Profile command.
+                    if !sent_profile_cmd && topic == state_topic_clone {
+                        sent_profile_cmd = true;
+                        let pkt =
+                            build_publish_packet(&profile_cmd_clone, b"Turbo", false).unwrap();
+                        sock.write_all(&pkt).unwrap();
+                    } else if sent_profile_cmd
+                        && !sent_ha_birth
+                        && topic == state_topic_clone
+                        && payload.contains("\"profile\":\"Turbo\"")
+                    {
+                        // Once instant profile echo lands, simulate HA restart birth message.
+                        sent_ha_birth = true;
+                        let pkt =
+                            build_publish_packet(&birth_topic_clone, b"online", false).unwrap();
+                        sock.write_all(&pkt).unwrap();
+                    }
+                }
+                0xC0 => {
+                    let _ = sock.write_all(&[0xD0, 0x00]);
+                }
+                0xE0 => break,
+                _ => {}
+            }
+        }
+        (subscribed, published)
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let overrides = OverrideStore::new();
+    let (publisher, mqtt_handle) = spawn_mqtt_client_full(
+        mqtt_cfg,
+        vec![srv.clone()],
+        Arc::clone(&stop),
+        Arc::new(AtomicBool::new(true)),
+        None,
+        Some(overrides.clone()),
+        60,
+    );
+
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let mut logger = DebugLogger::new(None);
+    let (_next, snap) =
+        control_server_with_snapshot(&mock, &srv, &initial_state(&srv), 20, &mut logger, 1000.0)
+            .unwrap();
+    publisher.publish_tick(&srv.name, &snap, srv.emergency_threshold_c);
+
+    // Wait for profile echo + HA birth re-publish, then send an IPMI error payload.
+    std::thread::sleep(Duration::from_millis(700));
+    publisher.publish_error(&srv.name);
+    std::thread::sleep(Duration::from_millis(350));
+
+    stop.store(true, Ordering::SeqCst);
+    mqtt_handle.join().unwrap();
+
+    let (subscribed, published) = broker_handle.join().unwrap();
+    assert!(subscribed.contains(&birth_topic));
+    assert!(subscribed.contains(&profile_cmd_topic));
+
+    // Verify immediate Turbo profile echo occurred on state_topic without another IPMI tick.
+    assert!(
+        published
+            .iter()
+            .any(|(t, p, r)| t == &state_topic && *r && p.contains("\"profile\":\"Turbo\"")),
+        "expected immediate retained state publish reflecting Turbo profile"
+    );
+
+    // Verify HA birth triggered a second discovery publish for both base & individual fan sensors.
+    let cpu_disc_count = published
+        .iter()
+        .filter(|(t, _, _)| t == "homeassistant/sensor/dmfc_compute_1u_01/cpu_temp/config")
+        .count();
+    assert!(
+        cpu_disc_count >= 2,
+        "expected >=2 cpu_temp discovery publishes (initial + HA birth), got {cpu_disc_count}"
+    );
+    let fan_disc_count = published
+        .iter()
+        .filter(|(t, _, _)| t == "homeassistant/sensor/dmfc_compute_1u_01/fan_fan1/config")
+        .count();
+    assert!(
+        fan_disc_count >= 2,
+        "expected >=2 individual fan discovery publishes (initial + HA birth), got {fan_disc_count}"
+    );
+
+    // Verify error payload contains explicit `fans: {}` and null numeric fields (no Jinja UndefinedError).
+    let err_payload = published
+        .iter()
+        .rev()
+        .find(|(t, p, _)| t == &state_topic && p.contains("\"mode\":\"error\""))
+        .map(|(_, p, _)| p.clone())
+        .expect("expected error state payload");
+    let err_json: serde_json::Value = serde_json::from_str(&err_payload).unwrap();
+    assert_eq!(err_json["online"], "OFF");
+    assert!(err_json["cpu_temp_c"].is_null());
+    assert!(err_json["fans"].is_object());
+    assert!(err_json["fans"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn test_mqtt_config_from_env_and_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("no_mqtt_block.json");
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "s1",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "pw",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 10}]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Auto-builds MQTT config from env vars when servers.json omits `"mqtt"`.
+    let (ctrl, _) = load_config_with_env(&cfg_path, |k| match k {
+        "MQTT_HOST" => Some("core-mosquitto".to_string()),
+        "MQTT_PORT" => Some("1884".to_string()),
+        "MQTT_USERNAME" => Some("addons".to_string()),
+        "MQTT_PASSWORD" => Some("ha-addon-secret".to_string()),
+        "MQTT_ALLOW_CONTROL" => Some("true".to_string()),
+        "MQTT_TOPIC_PREFIX" => Some("custom_prefix".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let mqtt = ctrl.mqtt.expect("env MQTT fallback should activate");
+    assert_eq!(mqtt.host, "core-mosquitto");
+    assert_eq!(mqtt.port, 1884);
+    assert_eq!(mqtt.username.as_deref(), Some("addons"));
+    assert_eq!(
+        mqtt.password.as_ref().map(|p| p.expose()),
+        Some("ha-addon-secret")
+    );
+    assert!(mqtt.allow_control);
+    assert_eq!(mqtt.topic_prefix, "custom_prefix");
+    assert!(!format!("{mqtt:?}").contains("ha-addon-secret"));
+
+    // 2. MQTT_ENABLED=false suppresses env fallback cleanly.
+    let disabled = mqtt_config_from_env(&|k| match k {
+        "MQTT_HOST" => Some("core-mosquitto".to_string()),
+        "MQTT_ENABLED" => Some("false".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(disabled.is_none());
+
+    // 3. Password without username is rejected.
+    let err = mqtt_config_from_env(&|k| match k {
+        "MQTT_HOST" => Some("core-mosquitto".to_string()),
+        "MQTT_PASSWORD" => Some("secret".to_string()),
+        _ => None,
+    })
+    .unwrap_err();
+    assert!(err.contains("MQTT_USERNAME"));
+}
+
+#[test]
+fn test_demo_state_applies_live_override_profiles() {
+    let (_ctrl, _servers, mut state) = build_demo_fixture();
+    let overrides = OverrideStore::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+
+    overrides.set("compute-1u-01", OverrideMode::Turbo, 3600, now, "mqtt-ha");
+    let snaps = tick_demo_state_with_overrides(&mut state, 1, Some(&overrides));
+    let c1 = snaps
+        .iter()
+        .find(|(n, _)| n == "compute-1u-01")
+        .map(|(_, s)| s)
+        .unwrap();
+    assert_eq!(c1.active_override.as_deref(), Some("Turbo"));
+    assert!(c1.fan_pct >= 38);
+    assert_eq!(c1.mode, "static");
+
+    overrides.set(
+        "compute-1u-01",
+        OverrideMode::DellAuto,
+        3600,
+        now,
+        "mqtt-ha",
+    );
+    let snaps2 = tick_demo_state_with_overrides(&mut state, 2, Some(&overrides));
+    let c1_auto = snaps2
+        .iter()
+        .find(|(n, _)| n == "compute-1u-01")
+        .map(|(_, s)| s)
+        .unwrap();
+    assert_eq!(c1_auto.active_override.as_deref(), Some("Dell Auto"));
+    assert_eq!(c1_auto.mode, "dell-dynamic");
 }

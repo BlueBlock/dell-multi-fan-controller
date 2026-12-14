@@ -1457,6 +1457,16 @@ summary:focus-visible,
 
   const urlParams = new URLSearchParams(window.location.search);
 
+  // Resolve API paths relative to the current pathname so the UI works both standalone (/)
+  // and behind subpath reverse proxies or Home Assistant Ingress (/api/hassio_ingress/<token>/).
+  const API_BASE = (() => {
+    const p = window.location.pathname || "/";
+    return p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
+  })();
+  function apiUrl(path) {
+    return API_BASE + String(path).replace(/^\/+/, "");
+  }
+
   // Theme initialization
   const urlTheme = urlParams.get("theme");
   const savedTheme = (urlTheme === "light" || urlTheme === "dark")
@@ -2684,8 +2694,8 @@ summary:focus-visible,
   async function refreshAll(forceFullHistory = false) {
     try {
       const [statusRes, eventsRes] = await Promise.all([
-        fetch("/api/status", { cache: "no-store" }),
-        fetch("/api/events", { cache: "no-store" }),
+        fetch(apiUrl("api/status"), { cache: "no-store" }),
+        fetch(apiUrl("api/events"), { cache: "no-store" }),
       ]);
       if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
       const status = await statusRes.json();
@@ -2705,7 +2715,7 @@ summary:focus-visible,
       const cutoff = (status.now_epoch || Date.now() / 1000) - historyMinutes * 60;
       await Promise.all((status.servers || []).map(async (srv) => {
         const since = !forceFullHistory && lastHistoryEpoch[srv.index] ? `&since_epoch=${lastHistoryEpoch[srv.index]}` : "";
-        const res = await fetch(`/api/history?server=${srv.index}&minutes=${historyMinutes}${since}`, { cache: "no-store" });
+        const res = await fetch(apiUrl(`api/history?server=${srv.index}&minutes=${historyMinutes}${since}`), { cache: "no-store" });
         if (res.ok) {
           const hist = await res.json();
           const pts = hist.points || [];
@@ -2943,7 +2953,7 @@ summary:focus-visible,
     if (!token) { statusEl.textContent = "Bearer token is required."; return; }
     sessionStorage.setItem("dmfc-ctrl-token", token);
     try {
-      const res = await fetch("/api/override", {
+      const res = await fetch(apiUrl("api/override"), {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
         body: JSON.stringify({ server: overrideTargetServer, profile, ttl_minutes }),
@@ -3001,7 +3011,7 @@ summary:focus-visible,
     try {
       if (activeReportMode === "probe") {
         const idx = document.getElementById("probe-host-select").value || "0";
-        const res = await fetch(`/api/probe/${idx}`, { cache: "no-store" });
+        const res = await fetch(apiUrl(`api/probe/${idx}`), { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         mdArea.value = data.markdown || "";
@@ -3009,7 +3019,7 @@ summary:focus-visible,
         if (data.idrac) document.getElementById("input-idrac").value = data.idrac;
         modalStatus.textContent = "Read-only probe complete. Review carefully before submitting.";
       } else {
-        const res = await fetch("/api/summary", { cache: "no-store" });
+        const res = await fetch(apiUrl("api/summary"), { cache: "no-store" });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
         mdArea.value = data.markdown || "";

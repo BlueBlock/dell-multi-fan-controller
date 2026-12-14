@@ -1,6 +1,6 @@
 use dell_multi_fan_controller::config::{
-    load_config, load_config_metadata_only, ControllerConfig, FanBand, HaRole, MqttConfig,
-    SecretString, ServerConfig,
+    load_config, load_config_metadata_only, mqtt_config_from_env, ControllerConfig, FanBand,
+    HaRole, MqttConfig, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_full, initial_state, log_line,
@@ -15,7 +15,7 @@ use dell_multi_fan_controller::schedule::OverrideStore;
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
-    build_demo_fixture, spawn_web_server, tick_demo_state, WebContext,
+    build_demo_fixture, spawn_web_server, tick_demo_state_with_overrides, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
     send_test_webhooks, spawn_webhook_dispatcher, AlertEvent, WebhookDispatcher,
@@ -199,17 +199,61 @@ fn run_test_webhooks(config_path: &Path) -> ExitCode {
 }
 
 fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
-    let (_ctrl, servers, state) = build_demo_fixture();
+    let (ctrl, servers, state) = build_demo_fixture();
     let bind_addr = cli_bind
         .or_else(|| std::env::var("WEB_UI_BIND").ok())
         .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+
+    let demo_mqtt = match mqtt_config_from_env(&|k| std::env::var(k).ok()) {
+        Ok(mut cfg) => {
+            if let Some(ref mut m) = cfg {
+                if std::env::var("MQTT_CLIENT_ID")
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    m.client_id = "dell-multi-fan-controller-demo".to_string();
+                }
+            }
+            cfg
+        }
+        Err(err) => {
+            log_line(&format!("Fatal demo MQTT configuration error: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
 
     let stop_requested = Arc::new(AtomicBool::new(false));
     let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
     install_signal_handler(&stop_requested, &wake_pair);
 
+    let override_store = OverrideStore::new();
+    let emergency_thresholds: HashMap<String, i32> = servers
+        .iter()
+        .map(|s| (s.name.clone(), s.emergency_threshold_c))
+        .collect();
+
+    let (mqtt_publisher, mqtt_handle) = if let Some(mqtt_cfg) = demo_mqtt {
+        log_line(&format!(
+            "Demo MQTT publishing enabled -> {}:{} (prefix '{}', allow_control={})",
+            mqtt_cfg.host, mqtt_cfg.port, mqtt_cfg.topic_prefix, mqtt_cfg.allow_control
+        ));
+        let (pub_handle, thread_handle) = spawn_mqtt_client_full(
+            mqtt_cfg,
+            servers.clone(),
+            Arc::clone(&stop_requested),
+            Arc::new(AtomicBool::new(true)),
+            None,
+            Some(override_store.clone()),
+            ctrl.override_ttl_minutes,
+        );
+        (Some(pub_handle), Some(thread_handle))
+    } else {
+        (None, None)
+    };
+
     let telemetry = Arc::new(RwLock::new(state));
     let mut ctx = WebContext::read_only(Arc::clone(&telemetry), Arc::new(servers), 20, true);
+    ctx.override_store = Some(override_store.clone());
     ctx.stop_flag = Some(Arc::clone(&stop_requested));
     let ctx = Arc::new(ctx);
 
@@ -218,6 +262,10 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
             Ok(res) => res,
             Err(err) => {
                 log_line(&format!("Fatal Web UI error: {err}"));
+                stop_requested.store(true, Ordering::SeqCst);
+                if let Some(h) = mqtt_handle {
+                    let _ = h.join();
+                }
                 return ExitCode::FAILURE;
             }
         };
@@ -226,6 +274,17 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
         "Demo Web UI running at http://{bound_addr} (simulated Dell servers, no IPMI calls). Press Ctrl+C to stop."
     ));
 
+    // Publish initial demo snapshots immediately if MQTT is enabled.
+    if let Some(ref pub_handle) = mqtt_publisher {
+        if let Ok(mut guard) = telemetry.write() {
+            let snaps = tick_demo_state_with_overrides(&mut guard, 0, Some(&override_store));
+            for (srv_name, snap) in snaps {
+                let thresh = emergency_thresholds.get(&srv_name).copied().unwrap_or(72);
+                pub_handle.publish_tick(&srv_name, &snap, thresh);
+            }
+        }
+    }
+
     let mut tick = 1u64;
     while !stop_requested.load(Ordering::SeqCst) {
         wait_interruptible(Duration::from_secs(5), &stop_requested, &wake_pair);
@@ -233,12 +292,21 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
             break;
         }
         if let Ok(mut guard) = telemetry.write() {
-            tick_demo_state(&mut guard, tick);
+            let snaps = tick_demo_state_with_overrides(&mut guard, tick, Some(&override_store));
+            if let Some(ref pub_handle) = mqtt_publisher {
+                for (srv_name, snap) in snaps {
+                    let thresh = emergency_thresholds.get(&srv_name).copied().unwrap_or(72);
+                    pub_handle.publish_tick(&srv_name, &snap, thresh);
+                }
+            }
         }
         tick += 1;
     }
 
     let _ = web_handle.join();
+    if let Some(h) = mqtt_handle {
+        let _ = h.join();
+    }
     log_line("Demo Web UI stopped.");
     ExitCode::SUCCESS
 }

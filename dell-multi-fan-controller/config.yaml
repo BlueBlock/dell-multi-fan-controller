@@ -1,0 +1,44 @@
+name: Dell Multi-Fan Controller
+version: "1.11.1"
+slug: dell_multi_fan_controller
+description: >-
+  Multi-server Dell PowerEdge iDRAC IPMI fan controller with embedded Web UI,
+  Prometheus metrics, and Home Assistant MQTT Auto-Discovery.
+url: https://github.com/BlueBlock/dell-multi-fan-controller
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8080
+panel_title: Dell Fan Control
+panel_icon: mdi:fan
+panel_admin: true
+ports:
+  8080/tcp: null
+ports_description:
+  8080/tcp: Optional direct Web UI, Prometheus /metrics, and /healthz port (Ingress works without exposing this port)
+services:
+  - mqtt:want
+map:
+  - addon_config:rw
+options:
+  config_file: servers.json
+  demo_mode: false
+  mqtt_auto_discover_broker: true
+  mqtt_allow_control: false
+  mqtt_discovery_prefix: homeassistant
+  mqtt_topic_prefix: dell_fan_controller
+  env_vars: []
+schema:
+  config_file: str
+  demo_mode: bool
+  mqtt_auto_discover_broker: bool
+  mqtt_allow_control: bool
+  mqtt_discovery_prefix: str
+  mqtt_topic_prefix: str
+  env_vars:
+    - name: str
+      value: password
