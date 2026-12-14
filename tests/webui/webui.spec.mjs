@@ -105,15 +105,18 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     for (const expectedTheme of ["dark", "light"]) {
       await expect(page.locator("html")).toHaveAttribute("data-theme", expectedTheme);
 
-      const pillColors = await page.locator("#range-pills .range-pill.active").evaluate((el) => {
-        const cs = getComputedStyle(el);
-        return { fg: cs.color, bg: cs.backgroundColor };
-      });
-      const pillRatio = contrastRatio(pillColors.fg, pillColors.bg);
-      expect(
-        pillRatio,
-        `active range pill contrast in ${expectedTheme} mode (${pillColors.fg} on ${pillColors.bg})`
-      ).toBeGreaterThanOrEqual(4.5);
+      await expect
+        .poll(
+          async () => {
+            const pillColors = await page.locator("#range-pills .range-pill.active").evaluate((el) => {
+              const cs = getComputedStyle(el);
+              return { fg: cs.color, bg: cs.backgroundColor };
+            });
+            return contrastRatio(pillColors.fg, pillColors.bg);
+          },
+          { message: `active range pill contrast in ${expectedTheme} mode` }
+        )
+        .toBeGreaterThanOrEqual(4.5);
 
       const badgeBorder = await page.locator("#server-0 .badge-ok").first().evaluate((el) => {
         return getComputedStyle(el).borderColor;
@@ -123,15 +126,18 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
       // Open Diagnostics modal to verify primary button contrast as well.
       await page.locator("#btn-contribute").click();
       await expect(page.locator("#report-modal")).toHaveClass(/open/);
-      const primaryColors = await page.locator("#tab-probe").evaluate((el) => {
-        const cs = getComputedStyle(el);
-        return { fg: cs.color, bg: cs.backgroundColor };
-      });
-      const primaryRatio = contrastRatio(primaryColors.fg, primaryColors.bg);
-      expect(
-        primaryRatio,
-        `primary button contrast in ${expectedTheme} mode (${primaryColors.fg} on ${primaryColors.bg})`
-      ).toBeGreaterThanOrEqual(4.5);
+      await expect
+        .poll(
+          async () => {
+            const primaryColors = await page.locator("#tab-probe").evaluate((el) => {
+              const cs = getComputedStyle(el);
+              return { fg: cs.color, bg: cs.backgroundColor };
+            });
+            return contrastRatio(primaryColors.fg, primaryColors.bg);
+          },
+          { message: `primary button contrast in ${expectedTheme} mode` }
+        )
+        .toBeGreaterThanOrEqual(4.5);
       await page.keyboard.press("Escape");
       await expect(page.locator("#report-modal")).not.toHaveClass(/open/);
 
