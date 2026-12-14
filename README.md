@@ -1,7 +1,7 @@
 <div align="center">
   <h1>dell-multi-fan-controller</h1>
   <p>
-    <a href="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml/badge.svg?branch=main"></a>
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
     <img alt="Rust 1.85+" src="https://img.shields.io/badge/rust-1.85%2B-orange.svg">
     <img alt="100% Safe Rust" src="https://img.shields.io/badge/unsafe-forbid-success.svg">
