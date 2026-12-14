@@ -360,7 +360,7 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          version: "1.12.0",
+          version: "1.13.0",
           demo_mode: false,
           awaiting_config: true,
           config_path: "/app/config/servers.json",
@@ -442,6 +442,80 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     expect(ingressApiHits).toContain("/api/status");
     expect(ingressApiHits).toContain("/api/events");
     expect(ingressApiHits).toContain("/api/history");
+    health.assertHealthy();
+  });
+
+  test("renders interactive First-Run Setup Wizard when config directory is writable", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          version: "1.13.0",
+          demo_mode: false,
+          awaiting_config: true,
+          settings_writable: true,
+          auth_configured: false,
+          encryption_at_rest: true,
+          config_path: "/app/config/servers.json",
+          config_error: null,
+          now_epoch: 1700000000,
+          uptime_seconds: 5,
+          loop_interval_seconds: 5,
+          max_runtime_minutes: 0,
+          canary_remaining_seconds: null,
+          debug_log_writable: true,
+          web_ui_control_enabled: false,
+          override_ttl_minutes: 120,
+          ha: { role: "standalone", active: false, primary_healthy: null, failover_active: false, failover_count: 0 },
+          fleet: {
+            total_servers: 0, active_servers: 0, monitor_only_servers: 0, standby_servers: 0,
+            error_servers: 0, emergency_servers: 0, peak_cpu_temp_c: null, peak_cpu_host: null,
+            peak_fan_rpm: null, avg_fan_pct: null, total_power_watts: null, warning_count: 0,
+          },
+          warnings: [],
+          servers: [],
+        }),
+      });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: false,
+          needs_setup: true,
+          authenticated: false,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+        }),
+      });
+    });
+    await page.route("**/api/auth/setup", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, authenticated: true }),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#setup-wizard-box")).toBeVisible();
+    await expect(page.locator("#setup-readonly-box")).toBeHidden();
+    await expect(page.locator("#setup-enc-badge")).toBeVisible();
+    await expect(page.locator("#wiz-step-1")).toBeVisible();
+
+    await page.locator("#wiz-setup-token").fill("dmfc-setup-demo");
+    await page.locator("#wiz-admin-pw").fill("StrongPass#2026");
+    await page.locator("#wiz-admin-pw2").fill("StrongPass#2026");
+    await page.locator("#btn-wiz-claim").click();
+
+    await expect(page.locator("#wiz-step-2")).toBeVisible();
+    await expect(page.locator("#wiz-provision-box")).toBeVisible();
+    await expect(page.locator("#btn-wiz-provision")).toBeVisible();
+
     health.assertHealthy();
   });
 });

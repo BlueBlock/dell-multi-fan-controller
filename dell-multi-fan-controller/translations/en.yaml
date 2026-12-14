@@ -3,7 +3,8 @@ configuration:
     name: Configuration file
     description: >-
       Filename inside this add-on's configuration folder (/addon_configs/.../servers.json).
-      Leave at servers.json for the default setup; if missing, the Web UI opens in First-Time Setup mode.
+      Leave at servers.json for the default setup; if missing, the Web UI opens the interactive
+      First-Time Setup Wizard.
   demo_mode:
     name: Demo mode (simulated fleet)
     description: >-
@@ -28,5 +29,6 @@ configuration:
   env_vars:
     name: Secret environment variables
     description: >-
-      Optional KEY/VALUE environment variables (masked in the UI) referenced by idrac_password_env,
-      web_ui_control_token_env, or webhook token_env in servers.json.
+      Optional KEY/VALUE environment variables (masked in the UI), such as DMFC_MASTER_KEY
+      (encrypts write-only .secrets/ files at rest) or IDRAC_PW_*, web_ui_control_token_env,
+      and webhook token_env referenced in servers.json.

@@ -1,10 +1,20 @@
+use crate::auth::{
+    build_clear_session_cookie, build_session_cookie, constant_time_eq, extract_cookie,
+    verify_csrf_and_origin, AuthManager, CSRF_HEADER_NAME, SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECS,
+};
 use crate::config::{
-    ControlStrategy, ControllerConfig, DebugLogMode, FanBand, HaConfig, SecretString, ServerConfig,
+    ControlStrategy, ControllerConfig, DebugLogMode, FanBand, HaConfig, IpmiInterface,
+    IpmiPrivilegeLevel, SecretString, ServerConfig,
 };
 use crate::controller::log_line;
-use crate::ipmi::{IpmiRunner, IpmitoolRunner};
+use crate::ipmi::{provision_dedicated_idrac_user, IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
 use crate::schedule::{apply_override_to_fan_pct, OverrideMode, OverrideStore};
+use crate::settings::{
+    GlobalSettingsUpdate, ProvisionUserRequest, ServerUpsertRequest, SettingsStore,
+    TestServerRequest, WizardCompleteRequest,
+};
 use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
@@ -12,13 +22,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
-const MAX_HTTP_BODY_BYTES: usize = 8192;
+const MAX_HTTP_BODY_BYTES: usize = 65536;
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -27,6 +37,7 @@ pub struct HttpResponse {
     pub status_text: &'static str,
     pub content_type: &'static str,
     pub cache_control: &'static str,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -37,6 +48,7 @@ impl HttpResponse {
             status_text: "OK",
             content_type: "text/html; charset=utf-8",
             cache_control: "no-cache",
+            extra_headers: Vec::new(),
             body: body.as_bytes().to_vec(),
         }
     }
@@ -52,6 +64,7 @@ impl HttpResponse {
             status_text,
             content_type,
             cache_control: "no-store",
+            extra_headers: Vec::new(),
             body: body.into_bytes(),
         }
     }
@@ -62,26 +75,35 @@ impl HttpResponse {
             status_text,
             content_type: "application/json; charset=utf-8",
             cache_control: "no-store",
+            extra_headers: Vec::new(),
             body: serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec()),
         }
     }
 
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
     pub fn to_http_bytes(&self, head_only: bool) -> Vec<u8> {
-        let header = format!(
+        let mut header = format!(
             "HTTP/1.1 {} {}\r\n\
              Content-Type: {}\r\n\
              Content-Length: {}\r\n\
              Cache-Control: {}\r\n\
              X-Content-Type-Options: nosniff\r\n\
              X-Frame-Options: SAMEORIGIN\r\n\
-             Referrer-Policy: no-referrer\r\n\
-             Connection: close\r\n\r\n",
+             Referrer-Policy: no-referrer\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
             self.body.len(),
             self.cache_control
         );
+        for (k, v) in &self.extra_headers {
+            header.push_str(&format!("{k}: {v}\r\n"));
+        }
+        header.push_str("Connection: close\r\n\r\n");
         let mut out = header.into_bytes();
         if !head_only {
             out.extend_from_slice(&self.body);
@@ -93,6 +115,7 @@ impl HttpResponse {
 pub struct WebContext {
     pub telemetry: Arc<RwLock<TelemetryState>>,
     pub servers: Arc<Vec<ServerConfig>>,
+    pub live_server_list: Option<Arc<RwLock<Vec<ServerConfig>>>>,
     pub live_configs: Option<Arc<RwLock<HashMap<String, ServerConfig>>>>,
     pub default_timeout_seconds: u64,
     pub demo_mode: bool,
@@ -101,6 +124,10 @@ pub struct WebContext {
     pub override_ttl_minutes: u64,
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
+    pub auth: Option<Arc<AuthManager>>,
+    pub settings: Option<Arc<SettingsStore>>,
+    pub reload_requested: Option<Arc<AtomicBool>>,
+    pub reload_wake: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
 
 impl WebContext {
@@ -113,6 +140,7 @@ impl WebContext {
         Self {
             telemetry,
             servers,
+            live_server_list: None,
             live_configs: None,
             default_timeout_seconds,
             demo_mode,
@@ -121,22 +149,57 @@ impl WebContext {
             override_ttl_minutes: 120,
             stop_flag: None,
             active_probes: Arc::new(Mutex::new(HashMap::new())),
+            auth: None,
+            settings: None,
+            reload_requested: None,
+            reload_wake: None,
         }
     }
 
-    /// Return the current effective server configs (reflecting hot-reloaded curves/settings).
+    /// Return the current effective server configs (reflecting hot-reloaded curves & added/removed servers).
     pub fn current_servers(&self) -> Vec<ServerConfig> {
+        let base: Vec<ServerConfig> = if let Some(ref list) = self.live_server_list {
+            list.read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| (*self.servers).clone())
+        } else {
+            (*self.servers).clone()
+        };
         if let Some(ref live) = self.live_configs {
             if let Ok(map) = live.read() {
-                return self
-                    .servers
+                return base
                     .iter()
                     .map(|s| map.get(&s.name).cloned().unwrap_or_else(|| s.clone()))
                     .collect();
             }
         }
-        (*self.servers).clone()
+        base
     }
+
+    pub fn notify_reload(&self) {
+        if let Some(ref flag) = self.reload_requested {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(ref wake) = self.reload_wake {
+            let (lock, cvar) = &**wake;
+            if let Ok(mut guard) = lock.lock() {
+                *guard = true;
+                cvar.notify_all();
+            }
+        }
+    }
+}
+
+/// Request headers & peer metadata passed into `route_request_full`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct HttpRequestMeta<'a> {
+    pub auth_header: Option<&'a str>,
+    pub cookie_header: Option<&'a str>,
+    pub csrf_header: Option<&'a str>,
+    pub origin_header: Option<&'a str>,
+    pub host_header: Option<&'a str>,
+    pub ingress_path: Option<&'a str>,
+    pub peer_ip: Option<&'a str>,
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -156,15 +219,46 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+fn status_text_for(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
     }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+}
+
+fn is_admin_authorized(ctx: &WebContext, meta: &HttpRequestMeta<'_>, now: f64) -> (bool, bool) {
+    let Some(ref auth) = ctx.auth else {
+        return (false, false);
+    };
+    if auth.is_verified_ha_ingress(meta.peer_ip, meta.ingress_path) {
+        return (true, true);
     }
-    diff == 0
+    if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
+        if auth.validate_session(&tok, now) {
+            return (true, false);
+        }
+    }
+    (false, false)
+}
+
+fn recommend_preset_for_model(model: Option<&str>) -> &'static str {
+    let lower = model.unwrap_or("").to_ascii_lowercase();
+    if lower.contains("t3") || lower.contains("t4") || lower.contains("t6") {
+        "tower-quiet"
+    } else if lower.contains("r7") || lower.contains("r5") {
+        "quiet-2u"
+    } else {
+        "balanced-1u"
+    }
 }
 
 fn extract_probe_hints(report: &ProbeReport) -> (Option<String>, Option<String>) {
@@ -297,8 +391,509 @@ pub fn route_request_with_body<R: IpmiRunner>(
     ctx: &WebContext,
     runner: &R,
 ) -> HttpResponse {
+    route_request_full(
+        method,
+        target,
+        HttpRequestMeta {
+            auth_header,
+            ..HttpRequestMeta::default()
+        },
+        body,
+        ctx,
+        runner,
+    )
+}
+
+/// Complete HTTP request router supporting read-only telemetry, token-gated fan overrides,
+/// and authenticated Setup Wizard & Settings management when `/app/config` is writable.
+pub fn route_request_full<R: IpmiRunner>(
+    method: &str,
+    target: &str,
+    meta: HttpRequestMeta<'_>,
+    body: Option<&str>,
+    ctx: &WebContext,
+    runner: &R,
+) -> HttpResponse {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let now = now_epoch_seconds();
+    let auth_header = meta.auth_header;
+
+    // --- Auth & Setup Status (GET) ---
+    if (method == "GET" || method == "HEAD") && path == "/api/auth/status" {
+        let (authenticated, via_ha_ingress) = is_admin_authorized(ctx, &meta, now);
+        let config_writable = ctx.settings.as_ref().is_some_and(|s| s.is_writable())
+            && ctx.auth.as_ref().is_some_and(|a| a.is_writable());
+        let auth_configured = ctx.auth.as_ref().is_some_and(|a| a.is_configured());
+        let needs_setup = ctx.auth.as_ref().is_some_and(|a| a.needs_setup());
+        let encryption_at_rest = ctx
+            .settings
+            .as_ref()
+            .is_some_and(|s| s.encryption_at_rest());
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "config_writable": config_writable,
+                "auth_configured": auth_configured,
+                "needs_setup": needs_setup,
+                "authenticated": authenticated,
+                "via_ha_ingress": via_ha_ingress,
+                "encryption_at_rest": encryption_at_rest,
+            }),
+        );
+    }
+
+    // --- Auth Mutations (CSRF + Origin verified) ---
+    if method == "POST"
+        && matches!(
+            path,
+            "/api/auth/setup"
+                | "/api/auth/login"
+                | "/api/auth/logout"
+                | "/api/auth/change-password"
+        )
+    {
+        if let Err(err) =
+            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+        {
+            return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+        }
+        let Some(ref auth) = ctx.auth else {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Settings & admin authentication are disabled in read-only mode"}),
+            );
+        };
+
+        if path == "/api/auth/logout" {
+            if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
+                auth.logout(&tok);
+            }
+            return HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": false}))
+                .with_header("Set-Cookie", build_clear_session_cookie());
+        }
+
+        let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("Invalid JSON body: {e}")}),
+                );
+            }
+        };
+
+        if path == "/api/auth/setup" {
+            let setup_token = parsed.get("setup_token").and_then(Value::as_str);
+            let password = parsed
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let via_ha = auth.is_verified_ha_ingress(meta.peer_ip, meta.ingress_path);
+            return match auth.setup_admin(setup_token, password, via_ha, now) {
+                Ok(session_tok) => {
+                    if let Ok(mut guard) = ctx.telemetry.write() {
+                        guard.auth_configured = true;
+                    }
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
+                        .with_header(
+                            "Set-Cookie",
+                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                        )
+                }
+                Err((code, msg)) => {
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
+                }
+            };
+        }
+
+        if path == "/api/auth/login" {
+            let password = parsed
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let client_ip = meta.peer_ip.unwrap_or("unknown");
+            return match auth.login(client_ip, password, now) {
+                Ok(session_tok) => {
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
+                        .with_header(
+                            "Set-Cookie",
+                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                        )
+                }
+                Err((code, msg)) => {
+                    let mut resp =
+                        HttpResponse::json(code, status_text_for(code), &json!({"error": msg}));
+                    if code == 429 {
+                        resp = resp.with_header("Retry-After", "60");
+                    }
+                    resp
+                }
+            };
+        }
+
+        if path == "/api/auth/change-password" {
+            let (authorized, _) = is_admin_authorized(ctx, &meta, now);
+            if !authorized {
+                return HttpResponse::json(
+                    401,
+                    "Unauthorized",
+                    &json!({"error": "Admin login required"}),
+                );
+            }
+            let current_pw = parsed
+                .get("current_password")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let new_pw = parsed
+                .get("new_password")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return match auth.change_password(current_pw, new_pw, now) {
+                Ok(session_tok) => {
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
+                        .with_header(
+                            "Set-Cookie",
+                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                        )
+                }
+                Err((code, msg)) => {
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
+                }
+            };
+        }
+    }
+
+    // --- Authenticated Settings & Setup Wizard Endpoints ---
+    if path == "/api/settings"
+        || path.starts_with("/api/settings/")
+        || path == "/api/wizard/complete"
+    {
+        let Some(ref settings) = ctx.settings else {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Settings management is disabled in read-only mode"}),
+            );
+        };
+
+        if method != "GET" && method != "HEAD" {
+            if let Err(err) =
+                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+            {
+                return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+            }
+        }
+
+        let (authorized, _) = is_admin_authorized(ctx, &meta, now);
+        if !authorized {
+            return HttpResponse::json(
+                401,
+                "Unauthorized",
+                &json!({"error": "Admin authentication required"}),
+            );
+        }
+
+        if (method == "GET" || method == "HEAD") && path == "/api/settings" {
+            return match settings.read_settings_view() {
+                Ok(view) => HttpResponse::json(200, "OK", &json!(view)),
+                Err(err) => {
+                    HttpResponse::json(500, "Internal Server Error", &json!({"error": err}))
+                }
+            };
+        }
+
+        if method == "POST" && path == "/api/settings/test-server" {
+            let req: TestServerRequest = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let test_srv = match settings.resolve_test_server_config(&req) {
+                Ok(s) => s,
+                Err(err) => {
+                    return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+                }
+            };
+            let timeout = test_srv.effective_timeout(ctx.default_timeout_seconds);
+            let report = run_probe(runner, &test_srv, timeout);
+            let (model, idrac) = extract_probe_hints(&report);
+            let recommended_monitor_only = report.manual_fan_support.starts_with("likely blocked");
+            let recommended_preset = recommend_preset_for_model(model.as_deref());
+            let pcie_response_enabled = report.pcie_response_status.starts_with("enabled");
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "reachable": report.has_any_data(),
+                    "model": model,
+                    "idrac_firmware": idrac,
+                    "manual_fan_support": report.manual_fan_support,
+                    "pcie_response_status": report.pcie_response_status,
+                    "pcie_response_enabled": pcie_response_enabled,
+                    "recommended_monitor_only": recommended_monitor_only,
+                    "recommended_preset": recommended_preset,
+                    "detected_cpu_temps": report.detected_cpu_temps,
+                    "all_temp_sensor_count": report.all_temp_sensor_count,
+                    "fan_count": report.fan_rpm_count,
+                    "fan_rpm_max": report.fan_rpm_max,
+                    "markdown": report.to_markdown("Test Probe"),
+                }),
+            );
+        }
+
+        if !settings.is_writable() {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Config directory is mounted read-only; mount /app/config as :rw to save settings from the Web UI"}),
+            );
+        }
+
+        if method == "POST" && path == "/api/settings/provision-user" {
+            let req: ProvisionUserRequest = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let server_name = req.server_name.trim();
+            let host = req.idrac_host.trim();
+            let admin_user = req.admin_username.trim();
+            if server_name.is_empty()
+                || host.is_empty()
+                || admin_user.is_empty()
+                || req.admin_password.is_empty()
+            {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "server_name, idrac_host, admin_username, and admin_password are required"}),
+                );
+            }
+            let priv_level = match req
+                .privilege_level
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match IpmiPrivilegeLevel::parse(raw) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+                    }
+                },
+                None => IpmiPrivilegeLevel::Operator,
+            };
+            let new_username = req
+                .new_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dmfc-fanctrl");
+            let timeout = req
+                .timeout_seconds
+                .unwrap_or(ctx.default_timeout_seconds)
+                .clamp(5, 60);
+
+            // Transient admin credentials live strictly in memory for this request and are
+            // discarded immediately — never logged, never saved to disk, never returned.
+            let admin_srv = ServerConfig {
+                name: server_name.to_string(),
+                ipmi_interface: IpmiInterface::Lanplus,
+                idrac_host: host.to_string(),
+                idrac_username: admin_user.to_string(),
+                idrac_password: SecretString::new(req.admin_password),
+                ipmi_port: req.ipmi_port,
+                ipmi_cipher_suite: req.ipmi_cipher_suite,
+                command_timeout_seconds: Some(timeout),
+                fan_curve: vec![FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 20,
+                }],
+                ..ServerConfig::default()
+            };
+
+            let provisioned = match provision_dedicated_idrac_user(
+                runner,
+                &admin_srv,
+                new_username,
+                priv_level,
+                timeout,
+            ) {
+                Ok(acct) => acct,
+                Err(err) => {
+                    return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+                }
+            };
+            // Drop transient root credentials immediately before writing secrets or probing.
+            drop(admin_srv);
+
+            if let Err(err) = settings.store_provisioned_secret(server_name, &provisioned.password)
+            {
+                return HttpResponse::json(500, "Internal Server Error", &json!({"error": err}));
+            }
+
+            // Run a read-only hardware probe using the NEW dedicated least-privilege account.
+            let dedicated_srv = ServerConfig {
+                name: server_name.to_string(),
+                ipmi_interface: IpmiInterface::Lanplus,
+                idrac_host: host.to_string(),
+                idrac_username: provisioned.username.clone(),
+                idrac_password: provisioned.password,
+                ipmi_port: req.ipmi_port,
+                ipmi_cipher_suite: req.ipmi_cipher_suite,
+                ipmi_privilege_level: Some(provisioned.privilege_level),
+                command_timeout_seconds: Some(timeout),
+                fan_curve: vec![FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 20,
+                }],
+                ..ServerConfig::default()
+            };
+            let report = run_probe(runner, &dedicated_srv, timeout);
+            let (model, idrac) = extract_probe_hints(&report);
+            let recommended_monitor_only = report.manual_fan_support.starts_with("likely blocked");
+            let recommended_preset = recommend_preset_for_model(model.as_deref());
+            let pcie_response_enabled = report.pcie_response_status.starts_with("enabled");
+
+            // Never return either the temporary admin password or the newly generated password!
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "slot": provisioned.slot,
+                    "username": provisioned.username,
+                    "privilege_level": provisioned.privilege_level.as_str(),
+                    "verified": provisioned.verified,
+                    "password_configured": true,
+                    "staged_secret": true,
+                    "root_discarded": true,
+                    "probe": {
+                        "reachable": report.has_any_data(),
+                        "model": model,
+                        "idrac_firmware": idrac,
+                        "manual_fan_support": report.manual_fan_support,
+                        "pcie_response_enabled": pcie_response_enabled,
+                        "recommended_monitor_only": recommended_monitor_only,
+                        "recommended_preset": recommended_preset,
+                        "fan_count": report.fan_rpm_count,
+                        "fan_rpm_max": report.fan_rpm_max,
+                    }
+                }),
+            );
+        }
+
+        if method == "PUT" && path == "/api/settings/server" {
+            let req: ServerUpsertRequest = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            return match settings.save_server(&req) {
+                Ok(view) => {
+                    ctx.notify_reload();
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        if method == "DELETE" && path == "/api/settings/server" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let name = parsed
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if name.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Server 'name' is required"}),
+                );
+            }
+            return match settings.delete_server(name) {
+                Ok(view) => {
+                    ctx.notify_reload();
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        if method == "PUT" && path == "/api/settings/global" {
+            let req: GlobalSettingsUpdate = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            return match settings.save_global_settings(&req) {
+                Ok(view) => {
+                    ctx.notify_reload();
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        if method == "POST" && path == "/api/wizard/complete" {
+            let req: WizardCompleteRequest = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            return match settings.save_wizard_config(&req) {
+                Ok(view) => {
+                    ctx.notify_reload();
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        return HttpResponse::json(
+            405,
+            "Method Not Allowed",
+            &json!({"error": "Method not allowed"}),
+        );
+    }
 
     if method == "POST" && path == "/api/override" {
         let Some(ref expected_token) = ctx.control_token else {
@@ -522,7 +1117,7 @@ pub fn route_request_with_body<R: IpmiRunner>(
     }
 }
 
-fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
+fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -578,11 +1173,27 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
     let target = parts.next().unwrap_or("/");
 
     let mut auth_header: Option<String> = None;
+    let mut cookie_header: Option<String> = None;
+    let mut csrf_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut ingress_path: Option<String> = None;
     for line in head_text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("authorization") {
-                auth_header = Some(v.trim().to_string());
-                break;
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("cookie") {
+                cookie_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case(CSRF_HEADER_NAME) {
+                csrf_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("x-ingress-path") {
+                ingress_path = Some(val.to_string());
             }
         }
     }
@@ -597,10 +1208,18 @@ fn handle_client(mut stream: TcpStream, ctx: Arc<WebContext>) {
         Some(flag) => IpmitoolRunner::with_stop_flag(Arc::clone(flag)),
         None => IpmitoolRunner::default(),
     };
-    let resp = route_request_with_body(
+    let resp = route_request_full(
         method,
         target,
-        auth_header.as_deref(),
+        HttpRequestMeta {
+            auth_header: auth_header.as_deref(),
+            cookie_header: cookie_header.as_deref(),
+            csrf_header: csrf_header.as_deref(),
+            origin_header: origin_header.as_deref(),
+            host_header: host_header.as_deref(),
+            ingress_path: ingress_path.as_deref(),
+            peer_ip: Some(peer_ip.as_str()),
+        },
         body_slice.as_deref(),
         &ctx,
         &runner,
@@ -637,7 +1256,7 @@ pub fn spawn_web_server(
     let handle = thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((mut stream, _peer)) => {
+                Ok((mut stream, peer)) => {
                     let prev = active_workers.fetch_add(1, Ordering::SeqCst);
                     if prev >= MAX_CONCURRENT_HTTP_WORKERS {
                         active_workers.fetch_sub(1, Ordering::SeqCst);
@@ -651,9 +1270,10 @@ pub fn spawn_web_server(
                     }
                     let c = Arc::clone(&ctx);
                     let counter = Arc::clone(&active_workers);
+                    let peer_ip = peer.ip().to_string();
                     thread::spawn(move || {
                         let _guard = WorkerGuard(counter);
-                        handle_client(stream, c);
+                        handle_client(stream, peer_ip, c);
                     });
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {

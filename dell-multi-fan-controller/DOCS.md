@@ -16,12 +16,22 @@ Manage custom temperature-to-fan curves across one or more Dell PowerEdge iDRAC 
 4. Click **Open Web UI** (or enable **Show in sidebar**) to view the live simulated fleet over Home Assistant Ingress.
 5. If the **Mosquitto broker** add-on is installed, the 4 simulated PowerEdge servers automatically appear under **Settings -> Devices & Services -> MQTT**.
 
-### Option 2: Real Dell PowerEdge Fleet
+### Option 2: Real Dell PowerEdge Fleet (Interactive Setup Wizard)
 
 1. Leave **`Demo mode`** disabled and start the add-on.
-   - If `servers.json` does not exist yet, the add-on boots cleanly in **First-Time Setup mode** (no crash-loop) and shows a starter config in the Web UI.
-2. Add your iDRAC passwords as masked **`Secret environment variables`** in the add-on **Configuration** tab (for example `name: IDRAC_PW_COMPUTE_01`, `value: <your-password>`).
-3. Create `servers.json` inside the add-on's config folder (typically `/addon_configs/<repo>_dell_multi_fan_controller/servers.json` via File Editor, Studio Code Server, Samba, or SSH):
+   - If `servers.json` does not exist yet, the add-on boots cleanly in **First-Time Setup Wizard** mode (no crash-loop).
+   - *(Optional)* Add `name: DMFC_MASTER_KEY`, `value: <passphrase>` under **`Secret environment variables`** to encrypt stored `.secrets/` files at rest with ChaCha20-Poly1305.
+2. Click **Open Web UI** (over Home Assistant Ingress — you are automatically authenticated by Home Assistant Supervisor, no extra setup token or login needed).
+3. Follow the **First-Time Setup Wizard** to add one or more Dell PowerEdge servers:
+   - **Recommended:** Choose **Auto-Create Dedicated Account** per server — enter the iDRAC `root` password once, and the add-on creates a dedicated least-privilege IPMI user (e.g. `fanctl` with `OPERATOR` or `USER` privilege) with a unique 20-character random password, stores it **write-only** under `/addon_configs/<repo>_dell_multi_fan_controller/.secrets/` (`0600`), verifies connectivity, and immediately discards the `root` password.
+   - Or choose **Store write-only password** (for an existing iDRAC user) or **Environment variable** (referencing masked `IDRAC_PW_*` entries from the add-on's **`Secret environment variables`** list).
+   - Click **Test & Auto-Detect** to verify IPMI reachability and auto-select a recommended preset (or `monitor_only` for locked iDRAC9/10 firmware).
+4. Click **Save & Start Fan Control** — workers start immediately with zero add-on restart. You can add, edit, migrate, or remove servers anytime later from the **Settings** button in the Web UI.
+
+<details>
+  <summary>Prefer editing <code>servers.json</code> manually?</summary>
+
+You can still create `/addon_configs/<repo>_dell_multi_fan_controller/servers.json` via File Editor, Studio Code Server, Samba, or SSH (with masked `IDRAC_PW_*` entries in **`Secret environment variables`**):
 
 ```json
 {
@@ -35,7 +45,8 @@ Manage custom temperature-to-fan curves across one or more Dell PowerEdge iDRAC 
       "enabled": true,
       "preset": "balanced-1u",
       "idrac_host": "192.0.2.10",
-      "idrac_username": "root",
+      "idrac_username": "fanctl",
+      "ipmi_privilege_level": "operator",
       "idrac_password_env": "IDRAC_PW_COMPUTE_01",
       "emergency_threshold_c": 74,
       "force_static_mode": true
@@ -44,7 +55,9 @@ Manage custom temperature-to-fan curves across one or more Dell PowerEdge iDRAC 
 }
 ```
 
-4. Within ~5 seconds of saving `servers.json`, the controller detects the file automatically and starts polling.
+Within ~5 seconds of saving `servers.json`, the controller detects the file automatically and starts polling.
+
+</details>
 
 ---
 

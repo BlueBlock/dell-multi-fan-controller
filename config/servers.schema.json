@@ -100,6 +100,7 @@
       "properties": {
         "preset": { "type": ["string", "null"], "enum": ["quiet-2u", "balanced-1u", "nvme-storage", "tower-quiet", null] },
         "ipmi_interface": { "type": "string", "enum": ["lanplus", "open"] },
+        "ipmi_privilege_level": { "type": ["string", "null"], "enum": ["user", "operator", "administrator", null] },
         "ipmi_cipher_suite": { "type": ["integer", "null"], "minimum": 0, "maximum": 17 },
         "ipmi_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
         "ipmi_batch_mode": { "type": "boolean" },

@@ -2,12 +2,17 @@ use dell_multi_fan_controller::advisor::{
     backtest_curve, compute_curve_advice, compute_thermal_health_hints, to_fan_bands,
     ThermalHealthSample, ThermalSample,
 };
+use dell_multi_fan_controller::auth::{
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, decrypt_secret_value,
+    encrypt_secret_value, hex_decode, hex_encode, hmac_sha256, pbkdf2_hmac_sha256, sha256,
+    AuthManager,
+};
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, mqtt_config_from_env, parse_raw_sequences,
     ControlStrategy, ControllerConfig, CurveInterpolation, DebugLogMode, ExternalSensorConfig,
     ExternalSensorFormat, ExternalSensorSource, ExtraSdrSensorConfig, FanBand, FanZoneConfig,
-    HaConfig, HaRole, IpmiInterface, MqttConfig, PidConfig, SecretString, ServerConfig,
-    WebhookConfig, WebhookFormat,
+    HaConfig, HaRole, IpmiInterface, IpmiPrivilegeLevel, MqttConfig, PidConfig, SecretString,
+    ServerConfig, WebhookConfig, WebhookFormat,
 };
 use dell_multi_fan_controller::controller::{
     apply_inlet_boost, apply_inlet_boost_with_hysteresis, apply_shutdown_safety,
@@ -24,8 +29,9 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, is_raw_fan_control_rejected, parse_chassis_power_status, parse_fan_rpms,
-    parse_fan_sensors, parse_power_watts, parse_temperature_sensors, parse_temperatures,
+    build_ipmitool_args, find_available_user_slot, generate_ipmi_password,
+    is_raw_fan_control_rejected, parse_chassis_power_status, parse_fan_rpms, parse_fan_sensors,
+    parse_ipmi_user_list, parse_power_watts, parse_temperature_sensors, parse_temperatures,
     ChassisPowerState, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
@@ -42,11 +48,12 @@ use dell_multi_fan_controller::probe::{
 use dell_multi_fan_controller::schedule::{
     active_schedule_at, parse_hhmm, OverrideMode, OverrideStore, ScheduleRule,
 };
+use dell_multi_fan_controller::settings::SettingsStore;
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
-    build_demo_fixture, route_request, route_request_with_body, spawn_web_server,
-    tick_demo_state_with_overrides, WebContext,
+    build_demo_fixture, route_request, route_request_full, route_request_with_body,
+    spawn_web_server, tick_demo_state_with_overrides, HttpRequestMeta, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
     build_curl_stdin_config, build_webhook_payload, post_webhook, spawn_webhook_dispatcher,
@@ -5415,4 +5422,624 @@ fn test_demo_state_applies_live_override_profiles() {
         .unwrap();
     assert_eq!(c1_auto.active_override.as_deref(), Some("Dell Auto"));
     assert_eq!(c1_auto.mode, "dell-dynamic");
+}
+
+#[test]
+fn test_crypto_rfc_test_vectors_and_secret_encryption_roundtrip() {
+    // FIPS 180-4 SHA-256("abc")
+    assert_eq!(
+        hex_encode(&sha256(b"abc")),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // RFC 4231 Test Case 2 HMAC-SHA256
+    assert_eq!(
+        hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // RFC 6070 / PBKDF2-HMAC-SHA256 c=1 and c=2
+    let mut dk1 = [0u8; 32];
+    pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk1);
+    assert_eq!(
+        hex_encode(&dk1),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    let mut dk2 = [0u8; 32];
+    pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut dk2);
+    assert_eq!(
+        hex_encode(&dk2),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+
+    // RFC 8439 §2.8.2 ChaCha20-Poly1305 AEAD test vector
+    let key: [u8; 32] =
+        hex_decode("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
+            .unwrap()
+            .try_into()
+            .unwrap();
+    let nonce: [u8; 12] = hex_decode("070000004041424344454647")
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let aad = hex_decode("50515253c0c1c2c3c4c5c6c7").unwrap();
+    let pt = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    let ct_tag = chacha20_poly1305_encrypt(&key, &nonce, &aad, pt);
+    let expected_ct = concat!(
+        "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6",
+        "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36",
+        "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc",
+        "3ff4def08e4b7a9de576d26586cec64b6116",
+        "1ae10b594f09e26a7e902ecbd0600691"
+    );
+    assert_eq!(hex_encode(&ct_tag), expected_ct);
+    assert_eq!(
+        chacha20_poly1305_decrypt(&key, &nonce, &aad, &ct_tag).unwrap(),
+        pt
+    );
+
+    // High-level secret envelope encryption round-trip + tamper/wrong-key rejection + plaintext passthrough
+    let enc = encrypt_secret_value("MyIdracPass!2026", "master-passphrase");
+    assert!(enc.starts_with("dmfc-enc-v1:"));
+    assert!(!enc.contains("MyIdracPass"));
+    assert_eq!(
+        decrypt_secret_value(&enc, Some("master-passphrase")).unwrap(),
+        "MyIdracPass!2026"
+    );
+    assert!(decrypt_secret_value(&enc, Some("wrong-key")).is_err());
+    assert!(decrypt_secret_value(&enc, None).is_err());
+    assert_eq!(
+        decrypt_secret_value("plain-docker-secret\n", None).unwrap(),
+        "plain-docker-secret"
+    );
+}
+
+#[test]
+fn test_auth_setup_token_rate_limit_sessions_csrf_and_ha_ingress() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-setup-testtoken".to_string()),
+        true,
+        false,
+    ));
+    let settings = Arc::new(SettingsStore::with_master_key(
+        cfg_path.clone(),
+        true,
+        Some("test-master-key".to_string()),
+    ));
+    let tel = Arc::new(RwLock::new(TelemetryState::awaiting_config(
+        &cfg_path, 1000.0,
+    )));
+    let mut ctx = WebContext::read_only(tel, Arc::new(Vec::new()), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::clone(&settings));
+    let noop = MockIpmi::from_outputs(&[]);
+
+    // 1. Missing CSRF header -> 403 Forbidden
+    let csrf_fail = route_request_full(
+        "POST",
+        "/api/auth/setup",
+        HttpRequestMeta::default(),
+        Some(r#"{"setup_token":"dmfc-setup-testtoken","password":"StrongAdminPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(csrf_fail.status_code, 403);
+
+    // 2. Cross-origin Origin != Host -> 403 Forbidden
+    let origin_fail = route_request_full(
+        "POST",
+        "/api/auth/setup",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("http://evil.example.com"),
+            host_header: Some("192.0.2.50:8080"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"setup_token":"dmfc-setup-testtoken","password":"StrongAdminPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(origin_fail.status_code, 403);
+
+    // 3. Wrong setup token -> 401
+    let bad_tok = route_request_full(
+        "POST",
+        "/api/auth/setup",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"setup_token":"wrong","password":"StrongAdminPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(bad_tok.status_code, 401);
+
+    // 4. Valid setup token -> 200 + HttpOnly SameSite=Strict session cookie
+    let setup_ok = route_request_full(
+        "POST",
+        "/api/auth/setup",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"setup_token":"dmfc-setup-testtoken","password":"StrongAdminPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(setup_ok.status_code, 200);
+    let cookie_hdr = setup_ok
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.clone())
+        .expect("expected Set-Cookie header");
+    assert!(cookie_hdr.contains("HttpOnly"));
+    assert!(cookie_hdr.contains("SameSite=Strict"));
+    let cookie_kv = cookie_hdr.split(';').next().unwrap().to_string();
+
+    // 5. Second setup attempt -> 409 Conflict
+    let dup_setup = route_request_full(
+        "POST",
+        "/api/auth/setup",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"setup_token":"dmfc-setup-testtoken","password":"AnotherPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(dup_setup.status_code, 409);
+
+    // 6. Unauthenticated GET /api/settings -> 401; with valid cookie -> 200
+    let unauth = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(unauth.status_code, 401);
+    let authed = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta {
+            cookie_header: Some(&cookie_kv),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(authed.status_code, 200);
+
+    // 7. Login rate limiting: 5 failures -> 6th returns 429 + Retry-After
+    for _ in 0..5 {
+        let r = route_request_full(
+            "POST",
+            "/api/auth/login",
+            HttpRequestMeta {
+                csrf_header: Some("1"),
+                peer_ip: Some("192.0.2.88"),
+                ..HttpRequestMeta::default()
+            },
+            Some(r#"{"password":"wrong-password"}"#),
+            &ctx,
+            &noop,
+        );
+        assert_eq!(r.status_code, 401);
+    }
+    let limited = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.88"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"password":"StrongAdminPassword!"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(limited.status_code, 429);
+
+    // 8. Change password invalidates previous session cookie
+    let changed = route_request_full(
+        "POST",
+        "/api/auth/change-password",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie_kv),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"current_password":"StrongAdminPassword!","new_password":"NewStrongPassword#2"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(changed.status_code, 200);
+    let stale = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta {
+            cookie_header: Some(&cookie_kv),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(stale.status_code, 401);
+
+    // 9. Verified HA Ingress proxy (172.30.32.2 + X-Ingress-Path) succeeds; spoofed peer IP fails!
+    let ha_ok = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta {
+            peer_ip: Some("172.30.32.2"),
+            ingress_path: Some("/api/hassio_ingress/token123"),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(ha_ok.status_code, 200);
+    let ha_spoof = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta {
+            peer_ip: Some("192.0.2.55"),
+            ingress_path: Some("/api/hassio_ingress/token123"),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(ha_spoof.status_code, 401);
+}
+
+#[test]
+fn test_settings_write_only_host_swap_guard_encrypted_secrets_and_cleanup() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("tok".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let session = auth
+        .setup_admin(Some("tok"), "AdminPass#123", false, now)
+        .unwrap();
+    let cookie = format!("dmfc_session={session}");
+    let settings = Arc::new(SettingsStore::with_master_key(
+        cfg_path.clone(),
+        true,
+        Some("my-master-key-2026".to_string()),
+    ));
+    let tel = Arc::new(RwLock::new(TelemetryState::awaiting_config(
+        &cfg_path, 1000.0,
+    )));
+    let mut ctx = WebContext::read_only(tel, Arc::new(Vec::new()), 20, false);
+    ctx.auth = Some(auth);
+    ctx.settings = Some(Arc::clone(&settings));
+    let noop = MockIpmi::from_outputs(&[]);
+
+    // Complete wizard with 2 servers (independent passwords)
+    let wiz_body = json!({
+        "loop_interval_seconds": 25,
+        "servers": [
+            {
+                "name": "r730xd-main",
+                "enabled": true,
+                "ipmi_interface": "lanplus",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "fanctrl",
+                "ipmi_privilege_level": "operator",
+                "password_mode": "secret_file",
+                "password": "UniqueSecretOne!2026",
+                "preset": "quiet-2u",
+                "force_static_mode": true,
+                "disable_pcie_response": true
+            },
+            {
+                "name": "r630-backup",
+                "enabled": true,
+                "ipmi_interface": "lanplus",
+                "idrac_host": "192.0.2.11",
+                "idrac_username": "fanctrl2",
+                "password_mode": "secret_file",
+                "password": "UniqueSecretTwo!2026",
+                "preset": "balanced-1u"
+            }
+        ]
+    })
+    .to_string();
+
+    let wiz_resp = route_request_full(
+        "POST",
+        "/api/wizard/complete",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(&wiz_body),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(wiz_resp.status_code, 200);
+    let wiz_text = String::from_utf8(wiz_resp.body).unwrap();
+    assert!(!wiz_text.contains("UniqueSecretOne"));
+    assert!(!wiz_text.contains("UniqueSecretTwo"));
+
+    // Verify servers.json has ZERO passwords, and .secrets/ files are ChaCha20-Poly1305 encrypted!
+    let disk_json = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!disk_json.contains("UniqueSecretOne"));
+    assert!(!disk_json.contains("UniqueSecretTwo"));
+    let sec1 = dir.path().join(".secrets").join("r730xd-main");
+    let sec2 = dir.path().join(".secrets").join("r630-backup");
+    assert!(fs::read_to_string(&sec1)
+        .unwrap()
+        .starts_with("dmfc-enc-v1:"));
+    assert!(fs::read_to_string(&sec2)
+        .unwrap()
+        .starts_with("dmfc-enc-v1:"));
+
+    // Verify load_config_with_env decrypts encrypted secret files with DMFC_MASTER_KEY
+    let (_, loaded) = load_config_with_env(&cfg_path, |k| {
+        if k == "DMFC_MASTER_KEY" {
+            Some("my-master-key-2026".to_string())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    assert_eq!(loaded[0].idrac_password.expose(), "UniqueSecretOne!2026");
+    assert_eq!(
+        loaded[0].ipmi_privilege_level,
+        Some(IpmiPrivilegeLevel::Operator)
+    );
+    assert_eq!(loaded[1].idrac_password.expose(), "UniqueSecretTwo!2026");
+    assert!(load_config_with_env(&cfg_path, |_| None).is_err());
+
+    // Host-swap guard on Test Connection: changing IP while reusing saved password MUST be blocked!
+    let swap_test = route_request_full(
+        "POST",
+        "/api/settings/test-server",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(
+            &json!({
+                "original_name": "r730xd-main",
+                "name": "r730xd-main",
+                "ipmi_interface": "lanplus",
+                "idrac_host": "198.51.100.99",
+                "idrac_username": "fanctrl",
+                "password_mode": "keep"
+            })
+            .to_string(),
+        ),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(swap_test.status_code, 400);
+    assert!(String::from_utf8(swap_test.body)
+        .unwrap()
+        .contains("Target host, port, or username changed"));
+
+    // Host-swap guard on Save Server: changing IP with blank password MUST also be blocked!
+    let swap_save = route_request_full(
+        "PUT",
+        "/api/settings/server",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(
+            &json!({
+                "original_name": "r730xd-main",
+                "name": "r730xd-main",
+                "enabled": true,
+                "ipmi_interface": "lanplus",
+                "idrac_host": "198.51.100.99",
+                "idrac_username": "fanctrl",
+                "password_mode": "keep",
+                "preset": "quiet-2u"
+            })
+            .to_string(),
+        ),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(swap_save.status_code, 400);
+
+    // Deleting r630-backup automatically removes its orphaned .secrets/ file!
+    let del_resp = route_request_full(
+        "DELETE",
+        "/api/settings/server",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"name":"r630-backup"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(del_resp.status_code, 200);
+    assert!(
+        !sec2.exists(),
+        "deleting server must remove orphaned secret file"
+    );
+}
+
+#[test]
+fn test_ipmi_privilege_flag_and_dedicated_user_provisioning_discards_root() {
+    // 1. Verify `-L <LEVEL>` flag in build_ipmitool_args
+    let mut srv = make_server();
+    srv.ipmi_privilege_level = Some(IpmiPrivilegeLevel::Operator);
+    let args = build_ipmitool_args(&srv, &["mc", "info"]);
+    let pos = args
+        .iter()
+        .position(|a| a == "-L")
+        .expect("expected -L flag");
+    assert_eq!(args[pos + 1], "OPERATOR");
+
+    // 2. Verify user list parsing & slot selection (skips slot 1 & root in slot 2, picks slot 3)
+    let user_list = "\
+ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
+1                    true    false      false      NO ACCESS
+2   root             true    true       true       ADMINISTRATOR
+3                    true    false      false      NO ACCESS
+4   backup           true    true       true       OPERATOR
+";
+    let slots = parse_ipmi_user_list(user_list);
+    assert_eq!(slots.len(), 4);
+    assert_eq!(find_available_user_slot(&slots, "dmfc-fanctrl").unwrap(), 3);
+    assert!(find_available_user_slot(&slots, "backup").is_err());
+
+    // 3. Generated IPMI password satisfies 20-byte limit + iDRAC9/10 complexity rules
+    let pw = generate_ipmi_password();
+    assert_eq!(pw.len(), 20);
+    assert!(pw.chars().any(|c| c.is_ascii_uppercase()));
+    assert!(pw.chars().any(|c| c.is_ascii_lowercase()));
+    assert!(pw.chars().any(|c| c.is_ascii_digit()));
+    assert!(pw.chars().any(|c| !c.is_ascii_alphanumeric()));
+    assert!(!pw.chars().any(char::is_whitespace));
+
+    // 4. End-to-end POST /api/settings/provision-user: creates slot 3, verifies login, discards root!
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("tok".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let session = auth
+        .setup_admin(Some("tok"), "AdminPass#123", false, now)
+        .unwrap();
+    let cookie = format!("dmfc_session={session}");
+    let settings = Arc::new(SettingsStore::with_master_key(cfg_path.clone(), true, None));
+    let tel = Arc::new(RwLock::new(TelemetryState::awaiting_config(
+        &cfg_path, 1000.0,
+    )));
+    let mut ctx = WebContext::read_only(tel, Arc::new(Vec::new()), 20, false);
+    ctx.auth = Some(auth);
+    ctx.settings = Some(settings);
+
+    let mock = MockIpmi::from_outputs(&[
+        user_list,
+        "",
+        "",
+        "",
+        "",
+        "Firmware Revision : 2.86\n",
+        "Firmware Revision : 2.86\n",
+        "Product Name : PowerEdge R730xd\n",
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        " 16 05 00 00 00 05 00 00 00 00\n",
+    ]);
+
+    let resp = route_request_full(
+        "POST",
+        "/api/settings/provision-user",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(
+            &json!({
+                "server_name": "r730xd-main",
+                "idrac_host": "192.0.2.10",
+                "admin_username": "root",
+                "admin_password": "SuperSecretRootPassword!",
+                "new_username": "dmfc-fanctrl",
+                "privilege_level": "operator"
+            })
+            .to_string(),
+        ),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(resp.status_code, 200);
+    let body_text = String::from_utf8(resp.body).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["slot"], 3);
+    assert_eq!(parsed["username"], "dmfc-fanctrl");
+    assert_eq!(parsed["privilege_level"], "operator");
+    assert_eq!(parsed["root_discarded"], true);
+    assert_eq!(parsed["probe"]["model"], "PowerEdge R730xd");
+    assert_eq!(parsed["probe"]["pcie_response_enabled"], true);
+
+    // Secret file contains ONLY the newly generated 20-char password — NEVER root password, and NEVER echoed in HTTP!
+    let stored_pw = fs::read_to_string(dir.path().join(".secrets").join("r730xd-main")).unwrap();
+    assert_eq!(stored_pw.len(), 20);
+    assert_ne!(stored_pw, "SuperSecretRootPassword!");
+    assert!(!body_text.contains("SuperSecretRootPassword!"));
+    assert!(!body_text.contains(&stored_pw));
+
+    // Completing wizard with `password_mode: "staged_secret"` links the provisioned secret cleanly!
+    let finish = route_request_full(
+        "POST",
+        "/api/wizard/complete",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        Some(
+            &json!({
+                "servers": [{
+                    "name": "r730xd-main",
+                    "enabled": true,
+                    "ipmi_interface": "lanplus",
+                    "idrac_host": "192.0.2.10",
+                    "idrac_username": "dmfc-fanctrl",
+                    "ipmi_privilege_level": "operator",
+                    "password_mode": "staged_secret",
+                    "preset": "quiet-2u"
+                }]
+            })
+            .to_string(),
+        ),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(finish.status_code, 200);
+    let (_, loaded) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(loaded[0].idrac_username, "dmfc-fanctrl");
+    assert_eq!(loaded[0].idrac_password.expose(), stored_pw);
+    assert_eq!(
+        loaded[0].ipmi_privilege_level,
+        Some(IpmiPrivilegeLevel::Operator)
+    );
 }

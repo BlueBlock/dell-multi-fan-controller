@@ -2,7 +2,7 @@
 # Paste into: TrueNAS SCALE UI -> Apps -> Discover Apps -> Custom App -> Install via YAML
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.12.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     # Runs as TrueNAS SCALE's built-in non-root `apps` user (UID/GID 568:568).
@@ -17,10 +17,14 @@ services:
     environment:
       CONFIG_PATH: /app/config/servers.json
       TZ: UTC
-      # Pass iDRAC passwords via environment variables referenced by idrac_password_env in servers.json:
-      IDRAC_PW_MAIN: "replace-with-idrac-password"
+      # Optional: set a passphrase to encrypt write-only .secrets/ files at rest (ChaCha20-Poly1305):
+      # DMFC_MASTER_KEY: "replace-with-strong-passphrase"
+      # Optional: if you prefer env-var credentials instead of the Web UI Setup Wizard's write-only secrets:
+      # IDRAC_PW_MAIN: "replace-with-server-1-password"
+      # IDRAC_PW_BACKUP: "replace-with-server-2-password"
     volumes:
-      # Replace /mnt/tank/apps/... with your TrueNAS SCALE dataset paths (ensure UID 568 has read on config, write on logs).
-      # On first launch without servers.json, the Web UI starts in First-Time Setup mode on :8080 and auto-starts once saved.
-      - /mnt/tank/apps/dell-multi-fan-controller/config:/app/config:ro
+      # Replace /mnt/tank/apps/... with your TrueNAS SCALE dataset paths (ensure UID 568 has read/write on config and logs).
+      # Mounted :rw so the built-in First-Time Setup Wizard & Settings UI can store servers.json + write-only .secrets/.
+      # Change to :ro if you prefer read-only manual servers.json + IDRAC_PW_* env vars.
+      - /mnt/tank/apps/dell-multi-fan-controller/config:/app/config:rw
       - /mnt/tank/apps/dell-multi-fan-controller/logs:/logs

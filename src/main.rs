@@ -1,3 +1,4 @@
+use dell_multi_fan_controller::auth::AuthManager;
 use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, mqtt_config_from_env, ControllerConfig, FanBand,
     HaRole, MqttConfig, SecretString, ServerConfig,
@@ -12,6 +13,7 @@ use dell_multi_fan_controller::ipmi::{apply_dell_dynamic, IpmitoolRunner};
 use dell_multi_fan_controller::mqtt::{spawn_mqtt_client_full, MqttPublisher};
 use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::schedule::OverrideStore;
+use dell_multi_fan_controller::settings::{is_config_dir_writable, SettingsStore};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
@@ -317,9 +319,13 @@ enum WaitConfigOutcome {
     Fatal,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_initial_config(
     config_path: &Path,
     cli_web_ui_bind: Option<&str>,
+    auth_manager: &Arc<AuthManager>,
+    settings_store: &Arc<SettingsStore>,
+    reload_requested: &Arc<AtomicBool>,
     stop_requested: &Arc<AtomicBool>,
     wake_pair: &Arc<(Mutex<bool>, Condvar)>,
 ) -> WaitConfigOutcome {
@@ -332,13 +338,18 @@ fn wait_for_initial_config(
         })
         .unwrap_or_else(|| "0.0.0.0:8080".to_string());
 
-    let telemetry = Arc::new(RwLock::new(TelemetryState::awaiting_config(
-        config_path,
-        now_epoch_seconds(),
-    )));
+    let mut init_tel = TelemetryState::awaiting_config(config_path, now_epoch_seconds());
+    init_tel.settings_writable = settings_store.is_writable();
+    init_tel.auth_configured = auth_manager.is_configured();
+    init_tel.encryption_at_rest = settings_store.encryption_at_rest();
+    let telemetry = Arc::new(RwLock::new(init_tel));
     let setup_web_stop = Arc::new(AtomicBool::new(false));
     let mut ctx = WebContext::read_only(Arc::clone(&telemetry), Arc::new(Vec::new()), 20, false);
     ctx.stop_flag = Some(Arc::clone(&setup_web_stop));
+    ctx.auth = Some(Arc::clone(auth_manager));
+    ctx.settings = Some(Arc::clone(settings_store));
+    ctx.reload_requested = Some(Arc::clone(reload_requested));
+    ctx.reload_wake = Some(Arc::clone(wake_pair));
 
     let (bound_addr, setup_web_handle) =
         match spawn_web_server(&bind_addr, Arc::new(ctx), Arc::clone(&setup_web_stop)) {
@@ -350,14 +361,22 @@ fn wait_for_initial_config(
         };
 
     log_line(&format!(
-        "Config file '{}' not found — starting Web UI in First-Time Setup mode on http://{bound_addr}. Create servers.json in the mounted config directory; the controller will start automatically.",
-        config_path.display()
+        "Config file '{}' not found — starting Web UI in First-Time Setup mode on http://{bound_addr} (writable={}). Complete the Setup Wizard or save servers.json in the mounted config directory; the controller will start automatically.",
+        config_path.display(),
+        settings_store.is_writable()
     ));
 
     let mut last_logged_error: Option<String> = None;
 
     while !stop_requested.load(Ordering::SeqCst) {
-        wait_interruptible(Duration::from_secs(5), stop_requested, wake_pair);
+        if !reload_requested.swap(false, Ordering::SeqCst) {
+            wait_interruptible(Duration::from_secs(5), stop_requested, wake_pair);
+            if let Ok(mut guard) = wake_pair.0.lock() {
+                if !stop_requested.load(Ordering::SeqCst) {
+                    *guard = false;
+                }
+            }
+        }
         if stop_requested.load(Ordering::SeqCst) {
             break;
         }
@@ -731,12 +750,24 @@ fn main() -> ExitCode {
         install_signal_handler(&stop_requested, &wake_pair);
     }
 
+    let config_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let config_writable = !check_only && is_config_dir_writable(&config_path);
+    let auth_manager = Arc::new(AuthManager::new(config_dir, config_writable));
+    let settings_store = Arc::new(SettingsStore::new(config_path.clone(), config_writable));
+    let reload_requested = Arc::new(AtomicBool::new(false));
+
     let env_web_ui_disabled = cli_no_web_ui || parse_env_bool("WEB_UI_ENABLED") == Some(false);
-    let (controller_config, servers) =
+    let (mut controller_config, servers) =
         if !check_only && !env_web_ui_disabled && !config_path.exists() {
             match wait_for_initial_config(
                 &config_path,
                 cli_web_ui_bind.as_deref(),
+                &auth_manager,
+                &settings_store,
+                &reload_requested,
                 &stop_requested,
                 &wake_pair,
             ) {
@@ -839,7 +870,8 @@ fn main() -> ExitCode {
         ));
     }
 
-    let enabled_servers = Arc::new(enabled_servers);
+    let mut enabled_servers = Arc::new(enabled_servers);
+    let live_server_list = Arc::new(RwLock::new((*enabled_servers).clone()));
     let live_configs: Arc<RwLock<HashMap<String, ServerConfig>>> = Arc::new(RwLock::new(
         enabled_servers
             .iter()
@@ -857,6 +889,9 @@ fn main() -> ExitCode {
             now_epoch_seconds(),
             false,
         );
+        telemetry_state.settings_writable = settings_store.is_writable();
+        telemetry_state.auth_configured = auth_manager.is_configured();
+        telemetry_state.encryption_at_rest = settings_store.encryption_at_rest();
         if let Some(ref log_path) = controller_config.debug_log_path {
             telemetry_state.seed_from_jsonl_path(Path::new(log_path));
         }
@@ -867,11 +902,16 @@ fn main() -> ExitCode {
             controller_config.command_timeout_seconds,
             false,
         );
+        web_ctx.live_server_list = Some(Arc::clone(&live_server_list));
         web_ctx.live_configs = Some(Arc::clone(&live_configs));
         web_ctx.control_token = controller_config.web_ui_control_token.clone();
         web_ctx.override_store = Some(override_store.clone());
         web_ctx.override_ttl_minutes = controller_config.override_ttl_minutes;
         web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
+        web_ctx.auth = Some(Arc::clone(&auth_manager));
+        web_ctx.settings = Some(Arc::clone(&settings_store));
+        web_ctx.reload_requested = Some(Arc::clone(&reload_requested));
+        web_ctx.reload_wake = Some(Arc::clone(&wake_pair));
         let web_ctx = Arc::new(web_ctx);
         match spawn_web_server(&web_ui_bind, web_ctx, Arc::clone(&stop_requested)) {
             Ok((bound_addr, handle)) => {
@@ -992,17 +1032,36 @@ fn main() -> ExitCode {
                 }
             }
 
-            if let Some(watch_dur) = config_watch_interval {
-                if last_config_check.elapsed() >= watch_dur {
-                    last_config_check = Instant::now();
-                    try_hot_reload_config(
-                        &config_path,
-                        &mut last_config_text,
+            let force_reload = reload_requested.swap(false, Ordering::SeqCst);
+            if force_reload
+                || config_watch_interval.is_some_and(|d| last_config_check.elapsed() >= d)
+            {
+                last_config_check = Instant::now();
+                if let Some((new_ctrl, new_enabled)) = try_hot_reload_config(
+                    &config_path,
+                    &mut last_config_text,
+                    &live_configs,
+                    &live_loop_interval_secs,
+                    &telemetry_store,
+                    &webhook_dispatcher,
+                    controller_config.command_timeout_seconds,
+                ) {
+                    apply_live_server_list_reload(
+                        new_ctrl,
+                        new_enabled,
+                        &mut controller_config,
+                        &mut enabled_servers,
+                        &live_server_list,
                         &live_configs,
                         &live_loop_interval_secs,
+                        &states,
+                        &debug_logger,
                         &telemetry_store,
+                        &active_mqtt_config,
                         &webhook_dispatcher,
-                        controller_config.command_timeout_seconds,
+                        &external_store,
+                        &override_store,
+                        &mut active_workers,
                     );
                 }
             }
@@ -1112,17 +1171,36 @@ fn main() -> ExitCode {
                     break;
                 }
             }
-            if let Some(watch_dur) = config_watch_interval {
-                if last_config_check.elapsed() >= watch_dur {
-                    last_config_check = Instant::now();
-                    try_hot_reload_config(
-                        &config_path,
-                        &mut last_config_text,
+            let force_reload = reload_requested.swap(false, Ordering::SeqCst);
+            if force_reload
+                || config_watch_interval.is_some_and(|d| last_config_check.elapsed() >= d)
+            {
+                last_config_check = Instant::now();
+                if let Some((new_ctrl, new_enabled)) = try_hot_reload_config(
+                    &config_path,
+                    &mut last_config_text,
+                    &live_configs,
+                    &live_loop_interval_secs,
+                    &telemetry_store,
+                    &webhook_dispatcher,
+                    controller_config.command_timeout_seconds,
+                ) {
+                    apply_live_server_list_reload(
+                        new_ctrl,
+                        new_enabled,
+                        &mut controller_config,
+                        &mut enabled_servers,
+                        &live_server_list,
                         &live_configs,
                         &live_loop_interval_secs,
+                        &states,
+                        &debug_logger,
                         &telemetry_store,
+                        &active_mqtt_config,
                         &webhook_dispatcher,
-                        controller_config.command_timeout_seconds,
+                        &external_store,
+                        &override_store,
+                        &mut active_workers,
                     );
                 }
             }
@@ -1133,6 +1211,11 @@ fn main() -> ExitCode {
                 None => Duration::from_secs(2),
             };
             wait_interruptible(sleep_dur, &stop_requested, &wake_pair);
+            if let Ok(mut guard) = wake_pair.0.lock() {
+                if !stop_requested.load(Ordering::SeqCst) {
+                    *guard = false;
+                }
+            }
         }
     }
 
@@ -1175,6 +1258,8 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Apply in-place curve/tuning hot-reload, or return `Some((ctrl, enabled_servers))` when
+/// servers were added, removed, renamed, or toggled so worker threads can be respawned live.
 fn try_hot_reload_config(
     config_path: &Path,
     last_config_text: &mut String,
@@ -1183,40 +1268,52 @@ fn try_hot_reload_config(
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
     default_timeout_seconds: u64,
-) {
+) -> Option<(ControllerConfig, Vec<ServerConfig>)> {
     let Ok(new_text) = std::fs::read_to_string(config_path) else {
-        return;
+        return None;
     };
     if new_text == *last_config_text {
-        return;
+        return None;
     }
     *last_config_text = new_text;
 
     match load_config(config_path) {
         Ok((new_ctrl, new_servers)) => {
+            let new_enabled: Vec<ServerConfig> =
+                new_servers.into_iter().filter(|s| s.enabled).collect();
+            if new_enabled.is_empty() {
+                log_line("Warning: config hot-reload rejected (no enabled servers).");
+                return None;
+            }
+
             live_loop_interval_secs.store(new_ctrl.loop_interval_seconds, Ordering::SeqCst);
             if let Some(ref wh) = webhook_dispatcher {
-                wh.update_targets(new_ctrl.webhooks);
+                wh.update_targets(new_ctrl.webhooks.clone());
             }
 
             let mut updated_list = Vec::new();
             let mut handed_back_to_monitor: Vec<ServerConfig> = Vec::new();
-            let mut added_or_removed_note = false;
+            let mut topology_changed = false;
 
             if let Ok(mut map) = live_configs.write() {
-                for srv in &new_servers {
-                    if srv.enabled {
-                        if let Some(prev) = map.get(&srv.name) {
-                            if !prev.monitor_only && srv.monitor_only && !prev.force_static_mode {
-                                handed_back_to_monitor.push(prev.clone());
-                            }
-                            map.insert(srv.name.clone(), srv.clone());
-                            updated_list.push(srv.clone());
-                        } else {
-                            added_or_removed_note = true;
+                if map.len() != new_enabled.len() {
+                    topology_changed = true;
+                }
+                for srv in &new_enabled {
+                    if let Some(prev) = map.get(&srv.name) {
+                        if !prev.monitor_only && srv.monitor_only && !prev.force_static_mode {
+                            handed_back_to_monitor.push(prev.clone());
                         }
-                    } else if map.contains_key(&srv.name) {
-                        added_or_removed_note = true;
+                        if prev.idrac_host != srv.idrac_host
+                            || prev.ipmi_interface != srv.ipmi_interface
+                            || prev.ipmi_port != srv.ipmi_port
+                        {
+                            topology_changed = true;
+                        }
+                        map.insert(srv.name.clone(), srv.clone());
+                        updated_list.push(srv.clone());
+                    } else {
+                        topology_changed = true;
                     }
                 }
             }
@@ -1240,6 +1337,10 @@ fn try_hot_reload_config(
                 }
             }
 
+            if topology_changed {
+                return Some((new_ctrl, new_enabled));
+            }
+
             if !updated_list.is_empty() {
                 log_line(&format!(
                     "Config hot-reload applied in-place for {} server(s) (loop_interval={}s, zero downtime).",
@@ -1253,17 +1354,87 @@ fn try_hot_reload_config(
                     }
                 }
             }
-            if added_or_removed_note {
-                log_line(
-                    "Note: newly added, enabled, or disabled servers in servers.json require a container restart to spawn/stop worker threads.",
-                );
-            }
+            None
         }
         Err(err) => {
             log_line(&format!(
                 "Warning: config hot-reload rejected (keeping active config): {err}"
             ));
+            None
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_live_server_list_reload(
+    new_ctrl: ControllerConfig,
+    new_enabled: Vec<ServerConfig>,
+    controller_config: &mut ControllerConfig,
+    enabled_servers: &mut Arc<Vec<ServerConfig>>,
+    live_server_list: &Arc<RwLock<Vec<ServerConfig>>>,
+    live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
+    live_loop_interval_secs: &Arc<AtomicU64>,
+    states: &Arc<Mutex<HashMap<String, ServerState>>>,
+    debug_logger: &Arc<Mutex<DebugLogger>>,
+    telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
+    active_mqtt_config: &Option<MqttConfig>,
+    webhook_dispatcher: &Option<WebhookDispatcher>,
+    external_store: &ExternalTempStore,
+    override_store: &OverrideStore,
+    active_workers: &mut Option<ActiveWorkers>,
+) {
+    log_line(&format!(
+        "Live server-list reload: updating worker pool to {} enabled server(s) (no container restart required).",
+        new_enabled.len()
+    ));
+
+    let was_running = active_workers.is_some();
+    if let Some(workers) = active_workers.take() {
+        workers.stop_and_join(false);
+    }
+
+    *controller_config = new_ctrl;
+    *enabled_servers = Arc::new(new_enabled);
+
+    if let Ok(mut list) = live_server_list.write() {
+        *list = (**enabled_servers).clone();
+    }
+    if let Ok(mut map) = live_configs.write() {
+        map.clear();
+        for srv in enabled_servers.iter() {
+            map.insert(srv.name.clone(), srv.clone());
+        }
+    }
+    if let Ok(mut st_map) = states.lock() {
+        let mut next = HashMap::with_capacity(enabled_servers.len());
+        for srv in enabled_servers.iter() {
+            let st = st_map
+                .remove(&srv.name)
+                .unwrap_or_else(|| initial_state(srv));
+            next.insert(srv.name.clone(), st);
+        }
+        *st_map = next;
+    }
+    if let Some(ref store) = telemetry_store {
+        if let Ok(mut guard) = store.write() {
+            guard.replace_servers(controller_config, enabled_servers, now_epoch_seconds());
+        }
+    }
+
+    if was_running {
+        *active_workers = Some(spawn_active_workers(
+            controller_config,
+            enabled_servers,
+            live_configs,
+            live_loop_interval_secs,
+            states,
+            debug_logger,
+            telemetry_store,
+            active_mqtt_config,
+            webhook_dispatcher,
+            external_store,
+            override_store,
+        ));
     }
 }
 

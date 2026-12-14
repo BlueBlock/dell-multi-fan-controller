@@ -1,3 +1,4 @@
+use crate::auth::decrypt_secret_value;
 use crate::schedule::{parse_hhmm, parse_weekday, ScheduleRule};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -56,6 +57,52 @@ impl IpmiInterface {
             "open" | "local" => Ok(IpmiInterface::Open),
             other => Err(format!(
                 "ipmi_interface must be 'lanplus' or 'open', got '{other}'"
+            )),
+        }
+    }
+}
+
+/// Optional IPMI LAN privilege level passed to `ipmitool -L <LEVEL>` so least-privilege
+/// iDRAC accounts (`USER` for monitor-only, `OPERATOR` for fan control) authenticate cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpmiPrivilegeLevel {
+    User,
+    Operator,
+    Administrator,
+}
+
+impl IpmiPrivilegeLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IpmiPrivilegeLevel::User => "user",
+            IpmiPrivilegeLevel::Operator => "operator",
+            IpmiPrivilegeLevel::Administrator => "administrator",
+        }
+    }
+
+    pub fn ipmitool_flag(&self) -> &'static str {
+        match self {
+            IpmiPrivilegeLevel::User => "USER",
+            IpmiPrivilegeLevel::Operator => "OPERATOR",
+            IpmiPrivilegeLevel::Administrator => "ADMINISTRATOR",
+        }
+    }
+
+    pub fn channel_priv_code(&self) -> u8 {
+        match self {
+            IpmiPrivilegeLevel::User => 2,
+            IpmiPrivilegeLevel::Operator => 3,
+            IpmiPrivilegeLevel::Administrator => 4,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" | "readonly" | "read-only" => Ok(IpmiPrivilegeLevel::User),
+            "operator" => Ok(IpmiPrivilegeLevel::Operator),
+            "admin" | "administrator" => Ok(IpmiPrivilegeLevel::Administrator),
+            other => Err(format!(
+                "ipmi_privilege_level must be 'user', 'operator', or 'administrator', got '{other}'"
             )),
         }
     }
@@ -297,6 +344,7 @@ pub struct ServerConfig {
     pub idrac_password: SecretString,
     pub ipmi_cipher_suite: Option<u8>,
     pub ipmi_port: Option<u16>,
+    pub ipmi_privilege_level: Option<IpmiPrivilegeLevel>,
     pub ipmi_batch_mode: bool,
     pub hysteresis_down_c: i32,
     pub min_step_hold_seconds: u64,
@@ -350,6 +398,7 @@ impl Default for ServerConfig {
             idrac_password: SecretString::default(),
             ipmi_cipher_suite: None,
             ipmi_port: None,
+            ipmi_privilege_level: None,
             ipmi_batch_mode: false,
             hysteresis_down_c: 2,
             min_step_hold_seconds: 180,
@@ -707,6 +756,8 @@ struct RawServerDefaults {
     #[serde(default)]
     ipmi_port: Option<i64>,
     #[serde(default)]
+    ipmi_privilege_level: Option<String>,
+    #[serde(default)]
     ipmi_batch_mode: Option<bool>,
     #[serde(default)]
     hysteresis_down_c: Option<i32>,
@@ -845,6 +896,8 @@ struct RawServer {
     ipmi_cipher_suite: Option<i64>,
     #[serde(default)]
     ipmi_port: Option<i64>,
+    #[serde(default)]
+    ipmi_privilege_level: Option<String>,
     #[serde(default)]
     ipmi_batch_mode: Option<bool>,
     #[serde(default)]
@@ -1258,7 +1311,10 @@ where
         let content = fs::read_to_string(file_path).map_err(|e| {
             format!("{server_name}: unable to read password file '{file_path}': {e}")
         })?;
-        let value = content.trim().to_string();
+        let master_key = env_lookup("DMFC_MASTER_KEY");
+        let value = decrypt_secret_value(&content, master_key.as_deref()).map_err(|e| {
+            format!("{server_name}: unable to unlock password file '{file_path}': {e}")
+        })?;
         if value.is_empty() && enabled && !local_open {
             return Err(format!(
                 "{server_name}: password file '{file_path}' is empty"
@@ -1674,6 +1730,21 @@ where
     load_config_inner(config_path, env_lookup, true)
 }
 
+/// Parse and validate a `servers.json` payload from an in-memory string.
+pub fn parse_config_str_with_env<F>(
+    raw_text: &str,
+    source_label: &str,
+    env_lookup: F,
+    require_credentials: bool,
+) -> Result<(ControllerConfig, Vec<ServerConfig>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw: RawConfig = serde_json::from_str(raw_text)
+        .map_err(|e| format!("Invalid JSON in '{source_label}': {e}"))?;
+    validate_raw_config(raw, env_lookup, require_credentials)
+}
+
 fn load_config_inner<F>(
     config_path: &Path,
     env_lookup: F,
@@ -1684,9 +1755,22 @@ where
 {
     let raw_text = fs::read_to_string(config_path)
         .map_err(|e| format!("Failed to read config '{}': {e}", config_path.display()))?;
-    let raw: RawConfig = serde_json::from_str(&raw_text)
-        .map_err(|e| format!("Invalid JSON in '{}': {e}", config_path.display()))?;
+    parse_config_str_with_env(
+        &raw_text,
+        &config_path.display().to_string(),
+        env_lookup,
+        require_credentials,
+    )
+}
 
+fn validate_raw_config<F>(
+    raw: RawConfig,
+    env_lookup: F,
+    require_credentials: bool,
+) -> Result<(ControllerConfig, Vec<ServerConfig>), String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if raw.loop_interval_seconds < 1 {
         return Err("loop_interval_seconds must be >= 1".to_string());
     }
@@ -1822,6 +1906,19 @@ where
         let ipmi_port = match item.ipmi_port.or(defs.ipmi_port) {
             Some(v) if (1..=65535).contains(&v) => Some(v as u16),
             Some(v) => return Err(format!("{name}: ipmi_port must be 1..65535, got {v}")),
+            None => None,
+        };
+
+        let ipmi_privilege_level = match item
+            .ipmi_privilege_level
+            .as_deref()
+            .or(defs.ipmi_privilege_level.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_priv) => {
+                Some(IpmiPrivilegeLevel::parse(raw_priv).map_err(|e| format!("{name}: {e}"))?)
+            }
             None => None,
         };
 
@@ -2415,6 +2512,7 @@ where
             idrac_password,
             ipmi_cipher_suite,
             ipmi_port,
+            ipmi_privilege_level,
             ipmi_batch_mode,
             hysteresis_down_c,
             min_step_hold_seconds,

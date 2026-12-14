@@ -499,6 +499,9 @@ pub struct TelemetryState {
     pub awaiting_config_path: Option<String>,
     pub awaiting_config_error: Option<String>,
     pub web_ui_control_enabled: bool,
+    pub settings_writable: bool,
+    pub auth_configured: bool,
+    pub encryption_at_rest: bool,
     pub override_ttl_minutes: u64,
     pub ha_role: String,
     pub ha_active: bool,
@@ -547,6 +550,9 @@ impl TelemetryState {
             awaiting_config_path: None,
             awaiting_config_error: None,
             web_ui_control_enabled: controller_config.web_ui_control_token.is_some(),
+            settings_writable: false,
+            auth_configured: false,
+            encryption_at_rest: false,
             override_ttl_minutes: controller_config.override_ttl_minutes,
             ha_role: controller_config.ha.role.as_str().to_string(),
             ha_active,
@@ -574,6 +580,9 @@ impl TelemetryState {
             awaiting_config_path: Some(config_path.display().to_string()),
             awaiting_config_error: None,
             web_ui_control_enabled: false,
+            settings_writable: false,
+            auth_configured: false,
+            encryption_at_rest: false,
             override_ttl_minutes: 120,
             ha_role: HaRole::Standalone.as_str().to_string(),
             ha_active: false,
@@ -588,6 +597,48 @@ impl TelemetryState {
     /// Update the sanitized validation error surfaced in Setup Mode while awaiting `servers.json`.
     pub fn set_awaiting_config_error(&mut self, error: Option<String>) {
         self.awaiting_config_error = error.map(|e| scrub_text(&e, &[]));
+    }
+
+    /// Replace the active server list in-place during a live Settings reload (server add/edit/remove),
+    /// preserving historical chart points and counters for unchanged server names.
+    pub fn replace_servers(
+        &mut self,
+        controller_config: &ControllerConfig,
+        enabled_servers: &[ServerConfig],
+        now_epoch: f64,
+    ) {
+        let mut prev_by_name: HashMap<String, LiveHostSnapshot> = self
+            .servers
+            .drain(..)
+            .map(|h| (h.name.clone(), h))
+            .collect();
+        let mut next_servers = Vec::with_capacity(enabled_servers.len());
+        let mut next_index = HashMap::with_capacity(enabled_servers.len());
+        let mut max_host_timeout = controller_config.command_timeout_seconds;
+
+        for (idx, srv) in enabled_servers.iter().enumerate() {
+            max_host_timeout = max_host_timeout
+                .max(srv.effective_timeout(controller_config.command_timeout_seconds));
+            let mut snap = if let Some(mut existing) = prev_by_name.remove(&srv.name) {
+                existing.index = idx;
+                existing
+            } else {
+                LiveHostSnapshot::from_config(idx, srv)
+            };
+            if !self.ha_active && self.ha_role == "standby" {
+                snap.mode = "standby".to_string();
+                snap.reason = "ha-hot-standby".to_string();
+            }
+            next_servers.push(snap);
+            next_index.insert(srv.name.clone(), idx);
+        }
+
+        self.loop_interval_seconds = controller_config.loop_interval_seconds;
+        self.max_host_timeout_seconds = max_host_timeout;
+        self.max_runtime_minutes = controller_config.max_runtime_minutes;
+        self.servers = next_servers;
+        self.name_to_index = next_index;
+        self.apply_hot_reload_configs(enabled_servers, now_epoch);
     }
 
     /// Pre-seed in-memory history from existing JSONL log files (including rotated backups) on startup.
@@ -1718,6 +1769,9 @@ impl TelemetryState {
             "canary_remaining_seconds": canary_remaining_seconds,
             "debug_log_writable": self.debug_log_writable,
             "web_ui_control_enabled": self.web_ui_control_enabled,
+            "settings_writable": self.settings_writable,
+            "auth_configured": self.auth_configured,
+            "encryption_at_rest": self.encryption_at_rest,
             "override_ttl_minutes": self.override_ttl_minutes,
             "ha": {
                 "role": self.ha_role,

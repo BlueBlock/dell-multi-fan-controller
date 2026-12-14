@@ -4,6 +4,25 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] - 2026-12-14
+
+### Added
+- **Interactive First-Time Setup Wizard & Settings UI (`src/auth.rs`, `src/settings.rs`, `src/web.rs`, `web/index.html`):**
+  - On writable `/app/config:rw` deployments (Unraid, TrueNAS SCALE, Home Assistant Add-on, or `:rw` Docker Compose), starting without `servers.json` launches a guided **First-Time Setup Wizard** — add one or more Dell PowerEdge servers, test connectivity & auto-detect presets (or locked iDRAC9/10 `monitor_only` firmware), configure global timing/canary settings, and start fan control live with **zero container restart**.
+  - Added a full **Settings** modal for adding, editing, migrating, and deleting servers or updating global settings anytime with live worker fleet hot-reload (`TelemetryState::replace_servers` + `apply_live_server_list_reload`).
+  - Read-only `:ro` config mounts (GitOps / Kubernetes / hardened Compose) automatically keep the Web UI in read-only starter-snippet mode with all settings write APIs disabled (`403`).
+- **Auto-Create Dedicated Least-Privilege iDRAC Account Workflow (`src/ipmi.rs`, `src/web.rs`, `web/index.html`):**
+  - Available for every server in both the **First-Time Setup Wizard** and **Settings → + Add Server / Edit Server**: enter the server's `root` iDRAC password once, and the controller discovers a free IPMI user slot (`3..=16`), creates a dedicated user (default `fanctl`) at `OPERATOR` (active fan control) or `USER` (`monitor_only`) privilege with a unique 20-character CSPRNG password via `ipmitool shell` over stdin (zero passwords on `argv`), stores the secret write-only, verifies login with `-L <privilege>`, and **immediately discards the `root` password**.
+  - Added per-server & `defaults` `ipmi_privilege_level` (`"user"` | `"operator"` | `"administrator"` → `ipmitool -L`) and updated `config/servers.schema.json`.
+- **Strictly Write-Only Secret Storage & Zero-Dependency Safe Rust Security (`src/auth.rs`, `src/settings.rs`, `src/config.rs`):**
+  - Passwords entered in the Web UI are stored strictly **write-only** in `0600` `.secrets/<slug>` files (never written into `servers.json`, never returned in HTML/JSON/logs/metrics) and automatically deleted when a server is removed or switched away from file-backed secrets.
+  - Added optional `DMFC_MASTER_KEY` encryption at rest using zero-dependency, 100% safe Rust RFC 8439 ChaCha20-Poly1305 AEAD (`dmfc-enc-v1:`).
+  - Added **Admin authentication** backed by a one-time startup setup token (logged to stdout on first boot), PBKDF2-HMAC-SHA256 (100,000 iterations), `HttpOnly; SameSite=Strict` 256-bit session cookies, per-IP login rate limiting (`5/min` → `429`), `X-DMFC-CSRF: 1` + `Origin`/`Host` validation, and **verified Home Assistant Ingress auto-authentication** (`172.30.32.2` + `X-Ingress-Path` + `SUPERVISOR_TOKEN`).
+  - Added a **Host-Swap Credential Exfiltration Guard** on both Save and Test Connection so changing `idrac_host` or `idrac_username` refuses to reuse an existing saved secret.
+- **Unraid, TrueNAS SCALE & Home Assistant Packaging Updates (`deploy/unraid-template.xml`, `deploy/truenas-scale/`, `dell-multi-fan-controller/`):**
+  - Switched Unraid and TrueNAS SCALE templates to mount `/app/config:rw` by default, replaced the required `IDRAC_PW_MAIN` prompt with optional masked `DMFC_MASTER_KEY`, and updated Home Assistant Add-on docs and translations for the Ingress Setup Wizard.
+- **Tests:** Expanded test suite to **107** Rust unit/integration tests (including RFC crypto vectors, auth/CSRF/rate-limit/HA Ingress spoof guards, Host-Swap guard, and `-L` / stdin provisioning) and **9** Playwright Web UI E2E tests (including writable interactive Setup Wizard coverage).
+
 ## [1.12.0] - 2026-12-14
 
 ### Added

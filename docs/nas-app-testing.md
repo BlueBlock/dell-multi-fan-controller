@@ -37,9 +37,9 @@ Before booting any NAS VM, verify that the image behaves cleanly under each plat
 docker build -f deploy/Dockerfile -t dell-multi-fan-controller:local .
 ```
 
-### Simulate Unraid runtime (`--user 99:100`, read-only `/app/config`)
+### Simulate Unraid runtime (`--user 99:100`, writable `/app/config` for Setup Wizard)
 
-Matches [deploy/unraid-template.xml](../deploy/unraid-template.xml):
+Matches [deploy/unraid-template.xml](../deploy/unraid-template.xml) (append `:ro` to `/app/config` to test read-only/env-var mode):
 
 ```bash
 mkdir -p ./tmp-unraid/config ./tmp-unraid/logs
@@ -47,14 +47,14 @@ docker run --rm -it \
   --user 99:100 \
   -p 8080:8080 \
   -e CONFIG_PATH=/app/config/servers.json \
-  -v "$(pwd)/tmp-unraid/config:/app/config:ro" \
+  -v "$(pwd)/tmp-unraid/config:/app/config:rw" \
   -v "$(pwd)/tmp-unraid/logs:/logs" \
   dell-multi-fan-controller:local
 ```
 
-### Simulate TrueNAS SCALE runtime (`--user 568:568`, read-only `/app/config`)
+### Simulate TrueNAS SCALE runtime (`--user 568:568`, writable `/app/config` for Setup Wizard)
 
-Matches [deploy/truenas-scale/compose.yaml](../deploy/truenas-scale/compose.yaml):
+Matches [deploy/truenas-scale/compose.yaml](../deploy/truenas-scale/compose.yaml) (append `:ro` to `/app/config` to test read-only/env-var mode):
 
 ```bash
 mkdir -p ./tmp-truenas/config ./tmp-truenas/logs
@@ -62,17 +62,18 @@ docker run --rm -it \
   --user 568:568 \
   -p 8080:8080 \
   -e CONFIG_PATH=/app/config/servers.json \
-  -v "$(pwd)/tmp-truenas/config:/app/config:ro" \
+  -v "$(pwd)/tmp-truenas/config:/app/config:rw" \
   -v "$(pwd)/tmp-truenas/logs:/logs" \
   dell-multi-fan-controller:local
 ```
 
 ### What to check locally
 
-1. **First-Time Setup mode:** With an empty `config` directory, `http://127.0.0.1:8080` renders First-Time Setup mode and `/healthz` returns `200 OK` (no crash-loop).
-2. **Auto-start on config creation:** Saving a valid `servers.json` (for example based on [config/servers.example.json](../config/servers.example.json)) into the mounted `config` directory is detected automatically within ~5 seconds.
-3. **Log directory permissions:** Writing rotating JSONL logs into `/logs` succeeds under both `99:100` and `568:568` (make sure the host test directory is writable by those UIDs on Linux).
-4. **Compose syntax check:**
+1. **First-Time Setup Wizard (`:rw`) & Read-Only mode (`:ro`):** With an empty `config` directory, `http://127.0.0.1:8080` opens the interactive First-Time Setup Wizard (with a one-time setup token printed to stdout) when mounted `:rw`, or the read-only starter snippet when mounted `:ro`, and `/healthz` returns `200 OK` (no crash-loop).
+2. **Write-only secrets & optional encryption (`DMFC_MASTER_KEY`):** Confirm stored passwords are written under `/app/config/.secrets/` (`0600`, prefixed `dmfc-enc-v1:` when `DMFC_MASTER_KEY` is set), never appear in `servers.json`, and are never returned by `GET /api/settings`.
+3. **Auto-start & live reload:** Completing the wizard (or saving a valid `servers.json` manually) starts fan control automatically without restarting the container.
+4. **Log directory permissions:** Writing rotating JSONL logs into `/logs` succeeds under both `99:100` and `568:568` (make sure the host test directory is writable by those UIDs on Linux).
+5. **Compose syntax check:**
    ```bash
    docker compose -f deploy/truenas-scale/compose.yaml config --quiet
    ```
@@ -131,7 +132,7 @@ Verify key CA expectations manually:
 - `<Repository>`, `<Icon>`, `<Project>`, `<Support>`, and `<TemplateURL>` point to valid public URLs.
 - `<WebUI>` uses `http://[IP]:[PORT:8080]/`.
 - `<ExtraParams>` sets `--user 99:100` to match Unraid's `nobody:users` appdata ownership.
-- Sensitive variables (such as `IDRAC_PW_MAIN`) have `Mask="true"`.
+- Sensitive variables (such as `DMFC_MASTER_KEY` or optional `IDRAC_PW_*`) have `Mask="true"`.
 
 ### B. Full WebGUI Verification in a Local VM
 

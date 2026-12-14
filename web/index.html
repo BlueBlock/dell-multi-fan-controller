@@ -1043,6 +1043,93 @@ summary:focus-visible,
   outline-offset: 2px;
 }
 
+.wizard-stepper {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+}
+
+.wizard-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.wizard-step-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wizard-step-pill.done {
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.wizard-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.settings-server-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.settings-server-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-server-sub {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.btn-danger {
+  border-color: var(--crit-border);
+  color: var(--crit);
+}
+.btn-danger:hover {
+  background: var(--crit-soft);
+  border-color: var(--crit);
+}
+
+.probe-result-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  font-size: 0.79rem;
+  line-height: 1.45;
+  display: none;
+}
+.probe-result-box.visible { display: block; }
+
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
@@ -1103,6 +1190,7 @@ summary:focus-visible,
     <div class="topbar-actions">
       <button class="btn" id="btn-unit" title="Toggle temperature display units (°C / °F)">°C</button>
       <button class="btn" id="btn-view" title="Toggle detailed Cards or compact Fleet Table view">Table View</button>
+      <button class="btn" id="btn-settings" style="display:none" title="Manage Dell servers, write-only iDRAC credentials, and admin security">Settings</button>
       <button class="btn" id="btn-contribute" title="Run read-only scrubbed hardware probe or history summary">Diagnostics</button>
       <button class="btn" id="btn-refresh" title="Refresh now">Refresh</button>
       <button class="btn" id="btn-theme" title="Toggle Dark / Light theme">Light Mode</button>
@@ -1113,20 +1201,204 @@ summary:focus-visible,
 
   <section class="setup-panel" id="setup-panel" aria-live="polite">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-      <h2>First-Time Setup — Create <code>servers.json</code></h2>
-      <span class="badge badge-accent">Auto-starts when saved</span>
+      <h2 id="setup-heading">First-Time Setup — Create <code>servers.json</code></h2>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <span class="badge badge-ok" id="setup-enc-badge" style="display:none" title="DMFC_MASTER_KEY is active — secrets encrypted with ChaCha20-Poly1305">At-Rest Encryption ON</span>
+        <span class="badge badge-accent" id="setup-mode-pill">Auto-starts when saved</span>
+      </div>
     </div>
-    <p>
-      No configuration file was found at <code id="setup-config-path">/app/config/servers.json</code> yet.
-      Save a valid <code>servers.json</code> in your mounted config directory and this controller will detect it within 5 seconds and start managing fans automatically.
-    </p>
+    <div class="alert-row warn" id="setup-http-warn" style="display:none">
+      <strong>LAN HTTP NOTICE:</strong>
+      <span>This page is loaded over plain HTTP. Only enter iDRAC or admin passwords on a trusted LAN, VPN/Tailscale, Home Assistant Ingress, or HTTPS reverse proxy.</span>
+    </div>
     <div class="alert-row crit" id="setup-error" style="display:none"></div>
-    <ol class="setup-steps">
-      <li><strong>Unraid:</strong> Create <code>servers.json</code> in <code>/mnt/user/appdata/dell-multi-fan-controller/config/</code> and add your iDRAC password env var (e.g. <code>IDRAC_PW_MAIN</code>) in the container template.</li>
-      <li><strong>TrueNAS SCALE:</strong> Create <code>servers.json</code> inside your mounted config dataset (readable by UID/GID <code>568:568</code>) and set your iDRAC password env var in the app configuration.</li>
-      <li><strong>Local bare-metal Dell host:</strong> Set <code>"idrac_host": "local"</code> and pass through <code>/dev/ipmi0</code> to control the host itself with zero iDRAC credentials.</li>
-    </ol>
-    <pre class="setup-code" id="setup-starter-json">{
+
+    <!-- Interactive Setup Wizard (shown when /app/config is mounted writable :rw) -->
+    <div id="setup-wizard-box" style="display:none;flex-direction:column;gap:12px">
+      <div class="wizard-stepper" role="list">
+        <span class="wizard-step-pill active" id="wiz-pill-1" role="listitem">1. Admin Security</span>
+        <span class="wizard-step-pill" id="wiz-pill-2" role="listitem">2. Add Dell Servers</span>
+        <span class="wizard-step-pill" id="wiz-pill-3" role="listitem">3. Review &amp; Start</span>
+      </div>
+
+      <!-- Step 1: One-Time Setup Token + Admin Password -->
+      <div class="wizard-card" id="wiz-step-1">
+        <div class="privacy-note">
+          <strong>Zero Default Passwords:</strong> To prevent another device on your LAN from claiming this container first, enter the one-time <code>First-Run Admin Setup Token</code> from your container logs and choose an Admin password (min 8 chars). Your iDRAC passwords are stored <strong>write-only</strong> and can never be viewed in the Web UI.
+        </div>
+        <div class="field-group" id="wiz-token-row">
+          <label for="wiz-setup-token">One-Time Setup Token (from container logs)</label>
+          <input class="input" id="wiz-setup-token" type="text" autocomplete="off" placeholder="dmfc-setup-...">
+        </div>
+        <div class="form-row">
+          <div class="field-group">
+            <label for="wiz-admin-pw">Create Admin Password (min 8 chars)</label>
+            <input class="input" id="wiz-admin-pw" type="password" autocomplete="new-password" placeholder="Enter strong admin password">
+          </div>
+          <div class="field-group">
+            <label for="wiz-admin-pw2">Confirm Admin Password</label>
+            <input class="input" id="wiz-admin-pw2" type="password" autocomplete="new-password" placeholder="Re-enter admin password">
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span id="wiz-auth-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
+          <button type="button" class="btn btn-primary" id="btn-wiz-claim">Create Admin &amp; Continue</button>
+        </div>
+      </div>
+
+      <!-- Step 2: Add One or More Dell PowerEdge Servers -->
+      <div class="wizard-card" id="wiz-step-2" style="display:none">
+        <div class="privacy-note">
+          <strong>Least-Privilege Tip:</strong> Use a dedicated iDRAC <strong>Operator</strong> account for active fan control (or <strong>User / Read-Only</strong> for iDRAC9/10 <code>monitor_only</code>) instead of <code>root</code>. Each server stores its own independent write-only secret — never returned to the browser.
+        </div>
+        <div id="wiz-servers-list" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div class="form-row-3">
+          <div class="field-group">
+            <label for="wiz-srv-name">Server Name</label>
+            <input class="input" id="wiz-srv-name" placeholder="e.g. r730xd-main">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-iface">Connection Mode</label>
+            <select class="select" id="wiz-srv-iface">
+              <option value="lanplus">Remote iDRAC (IPMI-over-LAN)</option>
+              <option value="open">Local Bare-Metal (/dev/ipmi0, no password)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-preset">Fan Curve Preset</label>
+            <select class="select" id="wiz-srv-preset">
+              <option value="balanced-1u">balanced-1u (1U R630/R620)</option>
+              <option value="quiet-2u">quiet-2u (2U R730/R720)</option>
+              <option value="nvme-storage">nvme-storage (R730xd NVMe/HDD)</option>
+              <option value="tower-quiet">tower-quiet (T320/T430/T630)</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row-3" id="wiz-remote-fields">
+          <div class="field-group">
+            <label for="wiz-srv-host">iDRAC Host / IP</label>
+            <input class="input" id="wiz-srv-host" placeholder="e.g. 192.0.2.10">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-user">iDRAC Username</label>
+            <input class="input" id="wiz-srv-user" value="root" placeholder="e.g. fanctrl or root">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-pw-mode">Credential Storage</label>
+            <select class="select" id="wiz-srv-pw-mode">
+              <option value="provision">Auto-Create Dedicated Account (Enter root once &amp; discard)</option>
+              <option value="secret_file">Write-Only Secret File (.secrets/)</option>
+              <option value="env">Container Env Var (idrac_password_env)</option>
+            </select>
+          </div>
+        </div>
+        <div class="wizard-card" id="wiz-provision-box" style="background:var(--surface)">
+          <div style="font-size:0.8rem;color:var(--text-muted)">
+            <strong>One-Time Provisioning:</strong> Enter your existing iDRAC admin (<code>root</code>) credentials once. The controller creates a dedicated account with a random 20-char password over stdin, verifies login, stores <strong>only</strong> the new account in <code>.secrets/</code>, and immediately discards <code>root</code>.
+          </div>
+          <div class="form-row-3">
+            <div class="field-group">
+              <label for="wiz-prov-admin-user">Existing Admin User (transient)</label>
+              <input class="input" id="wiz-prov-admin-user" value="root">
+            </div>
+            <div class="field-group">
+              <label for="wiz-prov-admin-pw">Existing Admin Password (discarded)</label>
+              <input class="input" id="wiz-prov-admin-pw" type="password" autocomplete="off" placeholder="Used once, never stored">
+            </div>
+            <div class="field-group">
+              <label for="wiz-prov-new-user">New Dedicated Username</label>
+              <input class="input" id="wiz-prov-new-user" value="dmfc-fanctrl" maxlength="16">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field-group">
+              <label for="wiz-prov-priv">IPMI Privilege Level (<code>-L</code>)</label>
+              <select class="select" id="wiz-prov-priv">
+                <option value="operator">OPERATOR (Recommended for fan control)</option>
+                <option value="user">USER / Read-Only (Best for iDRAC9/10 monitor_only)</option>
+                <option value="administrator">ADMINISTRATOR (If firmware blocks raw 0x30 at Operator)</option>
+              </select>
+            </div>
+            <div class="field-group" style="justify-content:flex-end">
+              <button type="button" class="btn btn-primary" id="btn-wiz-provision">Create Dedicated Account &amp; Discard Root</button>
+            </div>
+          </div>
+        </div>
+        <div class="form-row" id="wiz-pw-secret-row" style="display:none">
+          <div class="field-group">
+            <label for="wiz-srv-pw">iDRAC Password (write-only — never viewable again)</label>
+            <input class="input" id="wiz-srv-pw" type="password" autocomplete="new-password" placeholder="Enter iDRAC password">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-priv">IPMI Privilege Level (<code>-L</code>)</label>
+            <select class="select" id="wiz-srv-priv">
+              <option value="">Default (auto / administrator)</option>
+              <option value="operator">OPERATOR</option>
+              <option value="user">USER (read-only)</option>
+              <option value="administrator">ADMINISTRATOR</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row" id="wiz-pw-env-row" style="display:none">
+          <div class="field-group">
+            <label for="wiz-srv-pw-env">Environment Variable Name</label>
+            <input class="input" id="wiz-srv-pw-env" placeholder="e.g. IDRAC_PW_MAIN">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-emerg">Emergency Threshold (°C)</label>
+            <input class="input" id="wiz-srv-emerg" type="number" min="50" max="95" value="74">
+          </div>
+        </div>
+        <div style="display:flex;gap:16px;flex-wrap:wrap">
+          <label class="check-row"><input type="checkbox" id="wiz-srv-monitor"><span>Monitor-Only (iDRAC9 ≥ 3.34 / iDRAC10 — 0 fan writes)</span></label>
+          <label class="check-row"><input type="checkbox" id="wiz-srv-static" checked><span>Force Static Mode (never revert to loud Dell auto)</span></label>
+          <label class="check-row"><input type="checkbox" id="wiz-srv-pcie"><span>Disable Dell 3rd-Party PCIe Fan Response (<code>0x30 0xce</code>)</span></label>
+        </div>
+        <div class="probe-result-box" id="wiz-probe-result"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn" id="btn-wiz-test">Test &amp; Auto-Detect</button>
+            <button type="button" class="btn" id="btn-wiz-add-srv">+ Add Server to Fleet</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="btn-wiz-to-review" disabled>Next: Review &amp; Start →</button>
+        </div>
+      </div>
+
+      <!-- Step 3: Review & Start -->
+      <div class="wizard-card" id="wiz-step-3" style="display:none">
+        <div class="form-row">
+          <div class="field-group">
+            <label for="wiz-loop-sec">Poll Interval (seconds)</label>
+            <input class="input" id="wiz-loop-sec" type="number" min="5" max="300" value="30">
+          </div>
+          <div class="field-group">
+            <label for="wiz-timeout-sec">IPMI Command Timeout (seconds)</label>
+            <input class="input" id="wiz-timeout-sec" type="number" min="5" max="120" value="20">
+          </div>
+        </div>
+        <div id="wiz-review-list" style="display:flex;flex-direction:column;gap:8px"></div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <button type="button" class="btn" id="btn-wiz-back-2">← Back to Servers</button>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span id="wiz-save-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
+            <button type="button" class="btn btn-primary" id="btn-wiz-finish">Save &amp; Start Fan Control</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Read-Only Fallback (shown when /app/config is mounted :ro) -->
+    <div id="setup-readonly-box" style="display:flex;flex-direction:column;gap:12px">
+      <p>
+        No configuration file was found at <code id="setup-config-path">/app/config/servers.json</code> yet.
+        Save a valid <code>servers.json</code> in your mounted config directory and this controller will detect it within 5 seconds and start managing fans automatically.
+      </p>
+      <ol class="setup-steps">
+        <li><strong>Unraid:</strong> Mount <code>/app/config</code> as <strong>Read/Write</strong> to use the interactive Setup Wizard, or save <code>servers.json</code> in <code>/mnt/user/appdata/dell-multi-fan-controller/config/</code> with per-server <code>IDRAC_PW_*</code> variables.</li>
+        <li><strong>TrueNAS SCALE:</strong> Mount your config dataset as <strong>Read/Write</strong> (<code>568:568</code>) for the interactive Wizard, or save <code>servers.json</code> inside the mounted dataset.</li>
+        <li><strong>Local bare-metal Dell host:</strong> Set <code>"idrac_host": "local"</code> and pass through <code>/dev/ipmi0</code> to control the host itself with zero iDRAC credentials.</li>
+      </ol>
+      <pre class="setup-code" id="setup-starter-json">{
   "loop_interval_seconds": 30,
   "max_runtime_minutes": 180,
   "debug_log_path": "/logs/dell-multi-fan-controller.jsonl",
@@ -1142,9 +1414,10 @@ summary:focus-visible,
     }
   ]
 }</pre>
-    <div class="setup-actions">
-      <button type="button" class="btn btn-primary" id="btn-copy-starter">Copy Starter servers.json</button>
-      <span id="setup-copy-status" style="font-size:0.8rem;color:var(--text-muted)">Checking for configuration every 5s…</span>
+      <div class="setup-actions">
+        <button type="button" class="btn btn-primary" id="btn-copy-starter">Copy Starter servers.json</button>
+        <span id="setup-copy-status" style="font-size:0.8rem;color:var(--text-muted)">Checking for configuration every 5s…</span>
+      </div>
     </div>
   </section>
 
@@ -1333,6 +1606,237 @@ summary:focus-visible,
     <div class="modal-foot">
       <span id="sb-status" style="font-size:0.78rem;color:var(--text-muted)">Ready</span>
       <button class="btn btn-primary" id="sb-copy-json">Copy JSON Snippet</button>
+    </div>
+  </div>
+</div>
+
+<!-- Admin-Authenticated Settings & Write-Only Credential Management Modal -->
+<div class="modal-backdrop" id="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+  <div class="modal">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h3 id="settings-title">Settings &amp; Server Management</h3>
+        <span class="badge badge-ok" id="set-enc-badge" style="display:none">Encrypted at Rest</span>
+        <span class="badge badge-purple" id="set-ingress-badge" style="display:none">HA Ingress Admin</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn btn-sm" id="btn-set-logout" style="display:none">Sign Out</button>
+        <button class="btn btn-sm" id="btn-close-settings">Close</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="alert-row warn" id="set-http-warn" style="display:none">
+        <strong>LAN HTTP NOTICE:</strong>
+        <span>Entered passwords travel over plain HTTP on this URL. Use a trusted LAN, Tailscale/VPN, HA Ingress, or HTTPS reverse proxy.</span>
+      </div>
+      <div class="alert-row crit" id="set-error" style="display:none"></div>
+
+      <!-- Auth Gate: First-Run Setup or Login -->
+      <div id="set-auth-gate" style="display:none;flex-direction:column;gap:12px">
+        <div class="privacy-note" id="set-auth-note">
+          <strong>Admin Authentication Required:</strong> Dashboard telemetry stays viewable, while server configuration and write-only credentials require admin login.
+        </div>
+        <div class="field-group" id="set-setup-token-row" style="display:none">
+          <label for="set-setup-token">One-Time Setup Token (from container logs)</label>
+          <input class="input" id="set-setup-token" type="text" autocomplete="off" placeholder="dmfc-setup-...">
+        </div>
+        <div class="field-group">
+          <label for="set-login-pw" id="set-login-pw-label">Admin Password</label>
+          <input class="input" id="set-login-pw" type="password" autocomplete="current-password" placeholder="Enter admin password">
+        </div>
+        <div class="field-group" id="set-setup-pw2-row" style="display:none">
+          <label for="set-setup-pw2">Confirm Admin Password</label>
+          <input class="input" id="set-setup-pw2" type="password" autocomplete="new-password" placeholder="Confirm admin password">
+        </div>
+        <div>
+          <button type="button" class="btn btn-primary" id="btn-set-auth-submit">Unlock Settings</button>
+        </div>
+      </div>
+
+      <!-- Authenticated Settings Workspace -->
+      <div id="set-workspace" style="display:none;flex-direction:column;gap:14px">
+        <div class="modal-tabs">
+          <button type="button" class="btn btn-sm btn-primary" id="set-tab-servers">Managed Servers</button>
+          <button type="button" class="btn btn-sm" id="set-tab-global">Global &amp; Security</button>
+        </div>
+
+        <!-- Servers Sub-View -->
+        <div id="set-pane-servers" style="display:flex;flex-direction:column;gap:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span style="font-size:0.82rem;color:var(--text-muted)">Passwords are <strong>write-only</strong> and never sent back to the browser. Changes reload workers live.</span>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-set-new-srv">+ Add Server</button>
+          </div>
+          <div id="set-servers-list" style="display:flex;flex-direction:column;gap:8px"></div>
+
+          <div class="wizard-card" id="set-server-editor" style="display:none">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+              <strong id="set-editor-title">Add Server</strong>
+              <button type="button" class="btn btn-sm" id="btn-set-cancel-edit">Cancel</button>
+            </div>
+            <div class="privacy-note">
+              <strong>Least-Privilege Tip:</strong> Prefer a dedicated iDRAC <strong>Operator</strong> account (or <strong>User</strong> for <code>monitor_only</code>) instead of <code>root</code>.
+            </div>
+            <div class="alert-row warn" id="set-host-swap-warn" style="display:none">
+              <strong>HOST-SWAP PROTECTION:</strong>
+              <span>Host, port, or username changed — please re-enter the iDRAC password to verify credentials for the new target.</span>
+            </div>
+            <div class="form-row-3">
+              <div class="field-group">
+                <label for="ed-name">Server Name</label>
+                <input class="input" id="ed-name" placeholder="e.g. r630-backup">
+              </div>
+              <div class="field-group">
+                <label for="ed-iface">Connection Mode</label>
+                <select class="select" id="ed-iface">
+                  <option value="lanplus">Remote iDRAC (lanplus)</option>
+                  <option value="open">Local Bare-Metal (/dev/ipmi0)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="ed-preset">Fan Curve Preset</label>
+                <select class="select" id="ed-preset">
+                  <option value="">(Keep current / custom curve)</option>
+                  <option value="balanced-1u">balanced-1u</option>
+                  <option value="quiet-2u">quiet-2u</option>
+                  <option value="nvme-storage">nvme-storage</option>
+                  <option value="tower-quiet">tower-quiet</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row-3" id="ed-remote-fields">
+              <div class="field-group">
+                <label for="ed-host">iDRAC Host / IP</label>
+                <input class="input" id="ed-host" placeholder="192.0.2.10">
+              </div>
+              <div class="field-group">
+                <label for="ed-user">iDRAC Username</label>
+                <input class="input" id="ed-user" placeholder="root">
+              </div>
+              <div class="field-group">
+                <label for="ed-pw-mode">Credential Storage</label>
+                <select class="select" id="ed-pw-mode">
+                  <option value="provision">Auto-Create Dedicated Account (Enter root once &amp; discard)</option>
+                  <option value="secret_file">Write-Only Secret File (.secrets/)</option>
+                  <option value="env">Container Env Var (idrac_password_env)</option>
+                </select>
+              </div>
+            </div>
+            <div class="wizard-card" id="ed-provision-box" style="display:none;background:var(--surface)">
+              <div style="font-size:0.79rem;color:var(--text-muted)">
+                <strong>One-Time Provisioning:</strong> Enter this server's iDRAC admin (<code>root</code>) credentials once. The controller creates a dedicated account with a random 20-char password over stdin, verifies login, stores <strong>only</strong> the new account in <code>.secrets/</code>, and discards <code>root</code> immediately.
+              </div>
+              <div class="form-row-3">
+                <div class="field-group">
+                  <label for="ed-prov-admin-user">Existing Admin User (transient)</label>
+                  <input class="input" id="ed-prov-admin-user" value="root">
+                </div>
+                <div class="field-group">
+                  <label for="ed-prov-admin-pw">Existing Admin Password (discarded)</label>
+                  <input class="input" id="ed-prov-admin-pw" type="password" autocomplete="off" placeholder="Used once, never stored">
+                </div>
+                <div class="field-group">
+                  <label for="ed-prov-new-user">New Dedicated Username</label>
+                  <input class="input" id="ed-prov-new-user" value="dmfc-fanctrl" maxlength="16">
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="field-group">
+                  <label for="ed-prov-priv">IPMI Privilege Level (<code>-L</code>)</label>
+                  <select class="select" id="ed-prov-priv">
+                    <option value="operator">OPERATOR (Recommended for fan control)</option>
+                    <option value="user">USER / Read-Only (Best for iDRAC9/10 monitor_only)</option>
+                    <option value="administrator">ADMINISTRATOR (If firmware blocks raw 0x30 at Operator)</option>
+                  </select>
+                </div>
+                <div class="field-group" style="justify-content:flex-end">
+                  <button type="button" class="btn btn-primary" id="btn-ed-provision">Create Dedicated Account &amp; Discard Root</button>
+                </div>
+              </div>
+            </div>
+            <div class="form-row" id="ed-pw-secret-row">
+              <div class="field-group">
+                <label for="ed-pw">iDRAC Password (write-only — never shown)</label>
+                <input class="input" id="ed-pw" type="password" autocomplete="new-password" placeholder="Enter iDRAC password">
+              </div>
+              <div class="field-group">
+                <label for="ed-priv">IPMI Privilege Level (<code>-L</code>)</label>
+                <select class="select" id="ed-priv">
+                  <option value="">Default (auto / administrator)</option>
+                  <option value="operator">OPERATOR</option>
+                  <option value="user">USER (read-only)</option>
+                  <option value="administrator">ADMINISTRATOR</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row" id="ed-pw-env-row" style="display:none">
+              <div class="field-group">
+                <label for="ed-pw-env">Environment Variable Name</label>
+                <input class="input" id="ed-pw-env" placeholder="IDRAC_PW_MAIN">
+              </div>
+              <div class="field-group">
+                <label for="ed-emerg">Emergency Threshold (°C)</label>
+                <input class="input" id="ed-emerg" type="number" min="50" max="95" value="74">
+              </div>
+            </div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap">
+              <label class="check-row"><input type="checkbox" id="ed-enabled" checked><span>Enabled</span></label>
+              <label class="check-row"><input type="checkbox" id="ed-monitor"><span>Monitor-Only (iDRAC9/10)</span></label>
+              <label class="check-row"><input type="checkbox" id="ed-static" checked><span>Force Static Mode</span></label>
+              <label class="check-row"><input type="checkbox" id="ed-pcie"><span>Disable Dell 3rd-Party PCIe Response</span></label>
+              <label class="check-row"><input type="checkbox" id="ed-watts"><span>Poll Power Watts (DCMI)</span></label>
+            </div>
+            <div class="probe-result-box" id="ed-probe-result"></div>
+            <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn" id="btn-ed-test">Test &amp; Auto-Detect</button>
+              <button type="button" class="btn btn-primary" id="btn-ed-save">Save Server</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Global & Security Sub-View -->
+        <div id="set-pane-global" style="display:none;flex-direction:column;gap:12px">
+          <div class="wizard-card">
+            <strong>Controller Timing</strong>
+            <div class="form-row-3">
+              <div class="field-group">
+                <label for="gl-loop">Loop Interval (seconds)</label>
+                <input class="input" id="gl-loop" type="number" min="1" max="300" value="30">
+              </div>
+              <div class="field-group">
+                <label for="gl-timeout">IPMI Timeout (seconds)</label>
+                <input class="input" id="gl-timeout" type="number" min="1" max="120" value="20">
+              </div>
+              <div class="field-group">
+                <label for="gl-watch">Config Watch (seconds)</label>
+                <input class="input" id="gl-watch" type="number" min="0" max="300" value="15">
+              </div>
+            </div>
+            <div>
+              <button type="button" class="btn btn-primary" id="btn-gl-save">Save Global Timing</button>
+            </div>
+          </div>
+          <div class="wizard-card">
+            <strong>Change Admin Password</strong>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="ch-cur-pw">Current Admin Password</label>
+                <input class="input" id="ch-cur-pw" type="password" autocomplete="current-password">
+              </div>
+              <div class="field-group">
+                <label for="ch-new-pw">New Admin Password (min 8 chars)</label>
+                <input class="input" id="ch-new-pw" type="password" autocomplete="new-password">
+              </div>
+            </div>
+            <div>
+              <button type="button" class="btn" id="btn-ch-pw">Update Admin Password</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="set-status" style="font-size:0.78rem;color:var(--text-muted)">Ready</span>
+      <button class="btn" id="btn-close-settings-foot">Done</button>
     </div>
   </div>
 </div>
@@ -2577,6 +3081,8 @@ summary:focus-visible,
     const eventsCard = document.getElementById("events-card");
     const awaiting = Boolean(data.awaiting_config);
     if (setupPanel) setupPanel.classList.toggle("visible", awaiting);
+    const btnSettings = document.getElementById("btn-settings");
+    if (btnSettings) btnSettings.style.display = (!data.demo_mode && data.settings_writable) ? "inline-flex" : "none";
     if (kpiGrid) kpiGrid.style.display = awaiting ? "none" : "";
     if (hostsHeader) hostsHeader.style.display = awaiting ? "none" : "";
     if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "table" ? "none" : "");
@@ -2594,6 +3100,21 @@ summary:focus-visible,
           errEl.style.display = "none";
           errEl.textContent = "";
         }
+      }
+      const encBadge = document.getElementById("setup-enc-badge");
+      if (encBadge) encBadge.style.display = data.encryption_at_rest ? "inline-flex" : "none";
+      const wizBox = document.getElementById("setup-wizard-box");
+      const roBox = document.getElementById("setup-readonly-box");
+      const setupHeading = document.getElementById("setup-heading");
+      if (data.settings_writable) {
+        if (wizBox) wizBox.style.display = "flex";
+        if (roBox) roBox.style.display = "none";
+        if (setupHeading) setupHeading.textContent = "First-Time Setup Wizard";
+        refreshWizardAuthState();
+      } else {
+        if (wizBox) wizBox.style.display = "none";
+        if (roBox) roBox.style.display = "flex";
+        if (setupHeading) setupHeading.innerHTML = `First-Time Setup — Create <code>servers.json</code>`;
       }
       const bannerEl = document.getElementById("warnings-banner");
       if (bannerEl) {
@@ -3038,11 +3559,602 @@ summary:focus-visible,
   document.getElementById("tab-summary").addEventListener("click", () => { setReportMode("summary"); generateReport(); });
   document.getElementById("btn-generate-report").addEventListener("click", generateReport);
 
+  const settingsModal = document.getElementById("settings-modal");
+  let authState = null;
+  let wizardStep = 1;
+  let wizardServers = [];
+  let settingsCache = null;
+  let editingOriginalServer = null;
+
+  function isPlainHttpRemote() {
+    const h = window.location.hostname || "";
+    return window.location.protocol === "http:" && h !== "localhost" && h !== "127.0.0.1" && h !== "::1";
+  }
+
+  async function apiJson(path, method = "GET", bodyObj = null) {
+    const headers = { "Accept": "application/json" };
+    const opts = { method, headers, credentials: "same-origin", cache: "no-store" };
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-DMFC-CSRF"] = "1";
+      headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(bodyObj || {});
+    }
+    const res = await fetch(apiUrl(path), opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // --- First-Run Setup Wizard Logic ---
+  function setWizardStep(step) {
+    wizardStep = step;
+    [1, 2, 3].forEach(n => {
+      const card = document.getElementById(`wiz-step-${n}`);
+      const pill = document.getElementById(`wiz-pill-${n}`);
+      if (card) card.style.display = n === step ? "flex" : "none";
+      if (pill) {
+        pill.classList.toggle("active", n === step);
+        pill.classList.toggle("done", n < step);
+      }
+    });
+    if (step === 2) renderWizardServerList();
+    if (step === 3) renderWizardReview();
+  }
+
+  async function refreshWizardAuthState() {
+    const httpWarn = document.getElementById("setup-http-warn");
+    try {
+      authState = await apiJson("api/auth/status");
+      if (httpWarn) httpWarn.style.display = (isPlainHttpRemote() && !authState.via_ha_ingress) ? "flex" : "none";
+      if (authState.authenticated && wizardStep === 1) {
+        setWizardStep(2);
+      } else if (!authState.authenticated && authState.auth_configured) {
+        const tokRow = document.getElementById("wiz-token-row");
+        const pw2 = document.getElementById("wiz-admin-pw2");
+        const btn = document.getElementById("btn-wiz-claim");
+        if (tokRow) tokRow.style.display = "none";
+        if (pw2 && pw2.parentElement) pw2.parentElement.style.display = "none";
+        if (btn) btn.textContent = "Sign In & Continue";
+      }
+    } catch (_) {}
+  }
+
+  let wizProvisionedMeta = null;
+
+  function toggleWizIfaceFields() {
+    const iface = document.getElementById("wiz-srv-iface")?.value || "lanplus";
+    const pwMode = document.getElementById("wiz-srv-pw-mode")?.value || "provision";
+    const isLocal = iface === "open";
+    const rem = document.getElementById("wiz-remote-fields");
+    const provBox = document.getElementById("wiz-provision-box");
+    const secRow = document.getElementById("wiz-pw-secret-row");
+    const envRow = document.getElementById("wiz-pw-env-row");
+    if (rem) rem.style.display = isLocal ? "none" : "grid";
+    if (provBox) provBox.style.display = (!isLocal && pwMode === "provision") ? "flex" : "none";
+    if (secRow) secRow.style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
+    if (envRow) envRow.style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
+  }
+
+  document.getElementById("wiz-srv-iface")?.addEventListener("change", toggleWizIfaceFields);
+  document.getElementById("wiz-srv-pw-mode")?.addEventListener("change", toggleWizIfaceFields);
+
+  document.getElementById("btn-wiz-provision")?.addEventListener("click", async () => {
+    const box = document.getElementById("wiz-probe-result");
+    const srvName = (document.getElementById("wiz-srv-name")?.value || "").trim();
+    const host = (document.getElementById("wiz-srv-host")?.value || "").trim();
+    const adminUser = (document.getElementById("wiz-prov-admin-user")?.value || "root").trim();
+    const adminPw = document.getElementById("wiz-prov-admin-pw")?.value || "";
+    const newUser = (document.getElementById("wiz-prov-new-user")?.value || "dmfc-fanctrl").trim();
+    const privLevel = document.getElementById("wiz-prov-priv")?.value || "operator";
+    if (!srvName || !host || !adminPw) {
+      if (box) { box.classList.add("visible"); box.innerHTML = `<span style="color:var(--crit)">Enter Server Name, iDRAC Host, and temporary Admin Password first.</span>`; }
+      return;
+    }
+    if (box) { box.classList.add("visible"); box.textContent = `Creating dedicated '${newUser}' account (${privLevel.toUpperCase()}) on ${host} and verifying login...`; }
+    try {
+      const res = await apiJson("api/settings/provision-user", "POST", {
+        server_name: srvName,
+        idrac_host: host,
+        admin_username: adminUser,
+        admin_password: adminPw,
+        new_username: newUser,
+        privilege_level: privLevel,
+      });
+      // Immediately clear transient root password from DOM input!
+      document.getElementById("wiz-prov-admin-pw").value = "";
+      document.getElementById("wiz-srv-user").value = res.username;
+      wizProvisionedMeta = { serverName: srvName, host, username: res.username, privilege_level: res.privilege_level, slot: res.slot };
+      if (res.probe) {
+        if (res.probe.recommended_preset) document.getElementById("wiz-srv-preset").value = res.probe.recommended_preset;
+        document.getElementById("wiz-srv-monitor").checked = Boolean(res.probe.recommended_monitor_only);
+        document.getElementById("wiz-srv-pcie").checked = Boolean(res.probe.pcie_response_enabled);
+      }
+      if (box) {
+        box.innerHTML = `<span style="color:var(--ok)"><strong>Provisioned &amp; Verified!</strong></span> Created <code>${esc(res.username)}</code> (slot ${res.slot}, <code>${esc(res.privilege_level.toUpperCase())}</code>), saved write-only secret to <code>.secrets/</code>, and <strong>discarded root password</strong>.${res.probe && res.probe.model ? ` Detected ${esc(res.probe.model)} (${esc(res.probe.idrac_firmware || "iDRAC")}).` : ""} Click <strong>+ Add Server to Fleet</strong>.`;
+      }
+    } catch (err) {
+      if (box) box.innerHTML = `<span style="color:var(--crit)"><strong>Provisioning failed:</strong> ${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById("btn-wiz-claim")?.addEventListener("click", async () => {
+    const statusEl = document.getElementById("wiz-auth-status");
+    const pw = document.getElementById("wiz-admin-pw")?.value || "";
+    const pw2 = document.getElementById("wiz-admin-pw2")?.value || "";
+    const tok = document.getElementById("wiz-setup-token")?.value.trim() || "";
+    try {
+      if (authState && authState.auth_configured) {
+        await apiJson("api/auth/login", "POST", { password: pw });
+      } else {
+        if (pw.length < 8) throw new Error("Admin password must be at least 8 characters");
+        if (pw !== pw2) throw new Error("Passwords do not match");
+        await apiJson("api/auth/setup", "POST", { setup_token: tok, password: pw });
+      }
+      document.getElementById("wiz-admin-pw").value = "";
+      document.getElementById("wiz-admin-pw2").value = "";
+      if (statusEl) statusEl.textContent = "";
+      setWizardStep(2);
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  function readWizServerDraft() {
+    const iface = document.getElementById("wiz-srv-iface")?.value || "lanplus";
+    const isLocal = iface === "open";
+    const uiPwMode = document.getElementById("wiz-srv-pw-mode")?.value || "provision";
+    const name = (document.getElementById("wiz-srv-name")?.value || "").trim();
+    const host = isLocal ? "local" : (document.getElementById("wiz-srv-host")?.value || "").trim();
+    const isStaged = !isLocal && uiPwMode === "provision" && wizProvisionedMeta
+      && wizProvisionedMeta.serverName === name && wizProvisionedMeta.host === host;
+    const pwMode = isLocal ? "none" : (isStaged ? "staged_secret" : uiPwMode);
+    const privLevel = isLocal
+      ? null
+      : (isStaged ? wizProvisionedMeta.privilege_level : (document.getElementById("wiz-srv-priv")?.value || null));
+    const emerg = Number(document.getElementById("wiz-srv-emerg")?.value || 74);
+    return {
+      name,
+      enabled: true,
+      ipmi_interface: iface,
+      idrac_host: host,
+      idrac_username: isLocal ? "" : (isStaged ? wizProvisionedMeta.username : (document.getElementById("wiz-srv-user")?.value || "").trim()),
+      ipmi_privilege_level: privLevel || null,
+      password_mode: pwMode,
+      password: pwMode === "secret_file" ? (document.getElementById("wiz-srv-pw")?.value || "") : null,
+      idrac_password_env: pwMode === "env" ? (document.getElementById("wiz-srv-pw-env")?.value || "").trim() : null,
+      preset: document.getElementById("wiz-srv-preset")?.value || "balanced-1u",
+      monitor_only: Boolean(document.getElementById("wiz-srv-monitor")?.checked),
+      force_static_mode: Boolean(document.getElementById("wiz-srv-static")?.checked),
+      disable_pcie_response: Boolean(document.getElementById("wiz-srv-pcie")?.checked),
+      emergency_threshold_c: emerg,
+    };
+  }
+
+  function renderWizardServerList() {
+    const list = document.getElementById("wiz-servers-list");
+    const nextBtn = document.getElementById("btn-wiz-to-review");
+    if (nextBtn) nextBtn.disabled = wizardServers.length === 0;
+    if (!list) return;
+    if (!wizardServers.length) {
+      list.innerHTML = `<div class="empty-note" style="padding:8px">No servers added yet — configure a server below and click “+ Add Server to Fleet”.</div>`;
+      return;
+    }
+    list.innerHTML = wizardServers.map((s, i) => `
+      <div class="settings-server-row">
+        <div class="settings-server-meta">
+          <strong>${esc(s.name)} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : `<span class="badge badge-ok">${esc(s.preset)}</span>`}</strong>
+          <span class="settings-server-sub">${s.ipmi_interface === "open" ? "Local /dev/ipmi0 (0 credentials)" : `${esc(s.idrac_host)} · user=${esc(s.idrac_username)} · ${s.password_mode === "env" ? `env:${esc(s.idrac_password_env)}` : "write-only secret"}`}</span>
+        </div>
+        <button type="button" class="btn btn-sm btn-danger" data-wiz-rm="${i}">Remove</button>
+      </div>`).join("");
+    list.querySelectorAll("[data-wiz-rm]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        wizardServers.splice(Number(btn.getAttribute("data-wiz-rm")), 1);
+        renderWizardServerList();
+      });
+    });
+  }
+
+  function renderWizardReview() {
+    const box = document.getElementById("wiz-review-list");
+    if (!box) return;
+    box.innerHTML = wizardServers.map(s => `
+      <div class="settings-server-row">
+        <div class="settings-server-meta">
+          <strong>${esc(s.name)}</strong>
+          <span class="settings-server-sub">${s.ipmi_interface === "open" ? "Local /dev/ipmi0" : `${esc(s.idrac_host)} (${esc(s.idrac_username)})`} · ${s.monitor_only ? "Monitor-Only" : `Preset ${esc(s.preset)}`} · Emerg ${s.emergency_threshold_c}°C</span>
+        </div>
+        <span class="badge badge-ok">${s.ipmi_interface === "open" ? "No Password Needed" : (s.password_mode === "env" ? `Env: ${esc(s.idrac_password_env)}` : "Write-Only Secret")}</span>
+      </div>`).join("");
+  }
+
+  document.getElementById("btn-wiz-test")?.addEventListener("click", async () => {
+    const box = document.getElementById("wiz-probe-result");
+    const draft = readWizServerDraft();
+    if (box) { box.classList.add("visible"); box.textContent = "Testing iDRAC connection (read-only probe)..."; }
+    try {
+      const res = await apiJson("api/settings/test-server", "POST", draft);
+      if (!res.reachable) {
+        if (box) box.innerHTML = `<span style="color:var(--crit)"><strong>Unreachable:</strong> Could not read IPMI data. Check IP, UDP 623 reachability, and credentials.</span>`;
+        return;
+      }
+      if (res.recommended_preset) document.getElementById("wiz-srv-preset").value = res.recommended_preset;
+      document.getElementById("wiz-srv-monitor").checked = Boolean(res.recommended_monitor_only);
+      document.getElementById("wiz-srv-pcie").checked = Boolean(res.pcie_response_enabled);
+      if (box) {
+        box.innerHTML = `<span style="color:var(--ok)"><strong>Connected!</strong></span> ${esc(res.model || "Dell PowerEdge")} (${esc(res.idrac_firmware || "iDRAC")}) · ${res.fan_count} fans · Recommended: <code>${esc(res.recommended_monitor_only ? "monitor_only" : res.recommended_preset)}</code>${res.pcie_response_enabled ? " · 3rd-party PCIe cooling detected (auto-checked disable)" : ""}`;
+      }
+    } catch (err) {
+      if (box) box.innerHTML = `<span style="color:var(--crit)"><strong>Test failed:</strong> ${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById("btn-wiz-add-srv")?.addEventListener("click", () => {
+    const draft = readWizServerDraft();
+    const box = document.getElementById("wiz-probe-result");
+    if (!draft.name) { if (box) { box.classList.add("visible"); box.textContent = "Please enter a Server Name."; } return; }
+    if (draft.ipmi_interface !== "open" && !draft.idrac_host) { if (box) { box.classList.add("visible"); box.textContent = "Please enter an iDRAC Host/IP."; } return; }
+    if (draft.password_mode === "provision") { if (box) { box.classList.add("visible"); box.textContent = "Click 'Create Dedicated Account & Discard Root' first (or switch Credential Storage to manual secret/env)."; } return; }
+    if (draft.password_mode === "secret_file" && !draft.password) { if (box) { box.classList.add("visible"); box.textContent = "Please enter the iDRAC password."; } return; }
+    if (draft.password_mode === "env" && !draft.idrac_password_env) { if (box) { box.classList.add("visible"); box.textContent = "Please enter the environment variable name."; } return; }
+    wizardServers.push(draft);
+    wizProvisionedMeta = null;
+    document.getElementById("wiz-srv-name").value = "";
+    document.getElementById("wiz-srv-host").value = "";
+    document.getElementById("wiz-srv-pw").value = "";
+    if (box) box.classList.remove("visible");
+    renderWizardServerList();
+  });
+
+  document.getElementById("btn-wiz-to-review")?.addEventListener("click", () => setWizardStep(3));
+  document.getElementById("btn-wiz-back-2")?.addEventListener("click", () => setWizardStep(2));
+
+  document.getElementById("btn-wiz-finish")?.addEventListener("click", async () => {
+    const st = document.getElementById("wiz-save-status");
+    if (st) st.textContent = "Saving configuration & starting workers...";
+    try {
+      await apiJson("api/wizard/complete", "POST", {
+        loop_interval_seconds: Number(document.getElementById("wiz-loop-sec")?.value || 30),
+        command_timeout_seconds: Number(document.getElementById("wiz-timeout-sec")?.value || 20),
+        servers: wizardServers,
+      });
+      wizardServers = [];
+      if (st) st.textContent = "Saved! Starting fan control...";
+      setTimeout(() => refreshAll(true), 600);
+    } catch (err) {
+      if (st) st.textContent = `Error: ${err.message}`;
+    }
+  });
+
+  // --- Post-Setup Settings Modal ---
+  function setSettingsError(msg) {
+    const el = document.getElementById("set-error");
+    if (!el) return;
+    if (msg) { el.style.display = "flex"; el.innerHTML = `<strong>ERROR:</strong> <span>${esc(msg)}</span>`; }
+    else { el.style.display = "none"; el.textContent = ""; }
+  }
+
+  let edProvisionedMeta = null;
+
+  function toggleEdIfaceFields() {
+    const iface = document.getElementById("ed-iface")?.value || "lanplus";
+    const pwMode = document.getElementById("ed-pw-mode")?.value || "secret_file";
+    const isLocal = iface === "open";
+    document.getElementById("ed-remote-fields").style.display = isLocal ? "none" : "grid";
+    const provBox = document.getElementById("ed-provision-box");
+    if (provBox) provBox.style.display = (!isLocal && pwMode === "provision") ? "flex" : "none";
+    document.getElementById("ed-pw-secret-row").style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
+    document.getElementById("ed-pw-env-row").style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
+    checkEditorHostSwapWarning();
+  }
+
+  function checkEditorHostSwapWarning() {
+    const warn = document.getElementById("set-host-swap-warn");
+    if (!warn || !editingOriginalServer) { if (warn) warn.style.display = "none"; return; }
+    const host = (document.getElementById("ed-host")?.value || "").trim();
+    const user = (document.getElementById("ed-user")?.value || "").trim();
+    const pw = document.getElementById("ed-pw")?.value || "";
+    const pwMode = document.getElementById("ed-pw-mode")?.value || "secret_file";
+    const changed = host.toLowerCase() !== (editingOriginalServer.idrac_host || "").toLowerCase()
+      || user !== (editingOriginalServer.idrac_username || "");
+    warn.style.display = (changed && pwMode === "secret_file" && !pw) ? "flex" : "none";
+  }
+
+  ["ed-iface", "ed-pw-mode"].forEach(id => document.getElementById(id)?.addEventListener("change", toggleEdIfaceFields));
+  ["ed-host", "ed-user", "ed-pw"].forEach(id => document.getElementById(id)?.addEventListener("input", checkEditorHostSwapWarning));
+
+  function openServerEditor(srv = null) {
+    editingOriginalServer = srv;
+    edProvisionedMeta = null;
+    const ed = document.getElementById("set-server-editor");
+    if (ed) ed.style.display = "flex";
+    document.getElementById("set-editor-title").textContent = srv ? `Edit Server: ${srv.name}` : "Add New Dell PowerEdge Server";
+    document.getElementById("ed-name").value = srv ? srv.name : "";
+    document.getElementById("ed-iface").value = srv ? srv.ipmi_interface : "lanplus";
+    document.getElementById("ed-host").value = srv ? srv.idrac_host : "";
+    document.getElementById("ed-user").value = srv ? srv.idrac_username : "dmfc-fanctrl";
+    document.getElementById("ed-pw-mode").value = !srv
+      ? "provision"
+      : (srv.password_source === "env" ? "env" : "secret_file");
+    document.getElementById("ed-prov-admin-pw").value = "";
+    document.getElementById("ed-pw").value = "";
+    document.getElementById("ed-pw").placeholder = (srv && srv.password_configured)
+      ? "Saved — leave blank to keep current password"
+      : "Enter iDRAC password";
+    document.getElementById("ed-pw-env").value = (srv && srv.idrac_password_env) ? srv.idrac_password_env : "";
+    document.getElementById("ed-priv").value = (srv && srv.ipmi_privilege_level) ? srv.ipmi_privilege_level : "";
+    document.getElementById("ed-preset").value = (srv && srv.preset) ? srv.preset : (srv ? "" : "balanced-1u");
+    document.getElementById("ed-emerg").value = srv ? srv.emergency_threshold_c : 74;
+    document.getElementById("ed-enabled").checked = srv ? Boolean(srv.enabled) : true;
+    document.getElementById("ed-monitor").checked = srv ? Boolean(srv.monitor_only) : false;
+    document.getElementById("ed-static").checked = srv ? Boolean(srv.force_static_mode) : true;
+    document.getElementById("ed-pcie").checked = srv ? Boolean(srv.disable_pcie_response) : false;
+    document.getElementById("ed-watts").checked = srv ? Boolean(srv.poll_power_watts) : false;
+    document.getElementById("ed-probe-result").classList.remove("visible");
+    toggleEdIfaceFields();
+  }
+
+  function renderSettingsServers() {
+    const list = document.getElementById("set-servers-list");
+    if (!list || !settingsCache) return;
+    list.innerHTML = (settingsCache.servers || []).map((s, idx) => {
+      const pwBadge = s.ipmi_interface === "open"
+        ? `<span class="badge badge-muted">Local /dev/ipmi0</span>`
+        : s.password_source === "env"
+          ? `<span class="badge badge-accent">Env: ${esc(s.idrac_password_env || "")}</span>`
+          : `<span class="badge badge-ok">${s.password_configured ? "Write-Only Secret" : "No Password"}</span>`;
+      return `
+        <div class="settings-server-row">
+          <div class="settings-server-meta">
+            <strong>${esc(s.name)} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
+            <span class="settings-server-sub">${s.ipmi_interface === "open" ? "local" : `${esc(s.idrac_host)} · ${esc(s.idrac_username)}`} · Emerg ${s.emergency_threshold_c}°C</span>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            ${pwBadge}
+            <button type="button" class="btn btn-sm" data-ed-idx="${idx}">Edit</button>
+            <button type="button" class="btn btn-sm btn-danger" data-del-name="${esc(s.name)}">Delete</button>
+          </div>
+        </div>`;
+    }).join("");
+    list.querySelectorAll("[data-ed-idx]").forEach(b => {
+      b.addEventListener("click", () => openServerEditor(settingsCache.servers[Number(b.getAttribute("data-ed-idx"))]));
+    });
+    list.querySelectorAll("[data-del-name]").forEach(b => {
+      b.addEventListener("click", async () => {
+        const name = b.getAttribute("data-del-name");
+        if (!name || !window.confirm(`Delete server '${name}' and its stored secret file?`)) return;
+        setSettingsError("");
+        try {
+          const res = await apiJson("api/settings/server", "DELETE", { name });
+          settingsCache = res.settings;
+          renderSettingsServers();
+          document.getElementById("set-status").textContent = `Deleted '${name}' — live reload triggered.`;
+        } catch (err) { setSettingsError(err.message); }
+      });
+    });
+  }
+
+  async function loadSettingsWorkspace() {
+    settingsCache = await apiJson("api/settings");
+    document.getElementById("set-auth-gate").style.display = "none";
+    document.getElementById("set-workspace").style.display = "flex";
+    document.getElementById("set-enc-badge").style.display = settingsCache.encryption_at_rest ? "inline-flex" : "none";
+    document.getElementById("gl-loop").value = settingsCache.loop_interval_seconds;
+    document.getElementById("gl-timeout").value = settingsCache.command_timeout_seconds;
+    document.getElementById("gl-watch").value = settingsCache.config_watch_seconds;
+    renderSettingsServers();
+  }
+
+  async function openSettingsModal() {
+    lastModalOpener = document.activeElement;
+    setSettingsError("");
+    document.getElementById("set-server-editor").style.display = "none";
+    document.getElementById("set-status").textContent = "Checking authentication...";
+    settingsModal.classList.add("open");
+    try {
+      authState = await apiJson("api/auth/status");
+      document.getElementById("set-http-warn").style.display = (isPlainHttpRemote() && !authState.via_ha_ingress) ? "flex" : "none";
+      document.getElementById("set-ingress-badge").style.display = authState.via_ha_ingress ? "inline-flex" : "none";
+      document.getElementById("btn-set-logout").style.display = (authState.authenticated && !authState.via_ha_ingress) ? "inline-flex" : "none";
+      if (authState.authenticated) {
+        await loadSettingsWorkspace();
+        document.getElementById("set-status").textContent = "Authenticated (write-only secrets)";
+      } else {
+        document.getElementById("set-workspace").style.display = "none";
+        document.getElementById("set-auth-gate").style.display = "flex";
+        const needsSetup = Boolean(authState.needs_setup);
+        document.getElementById("set-setup-token-row").style.display = needsSetup ? "flex" : "none";
+        document.getElementById("set-setup-pw2-row").style.display = needsSetup ? "flex" : "none";
+        document.getElementById("set-login-pw-label").textContent = needsSetup ? "Create Admin Password (min 8 chars)" : "Admin Password";
+        document.getElementById("btn-set-auth-submit").textContent = needsSetup ? "Create Admin & Unlock" : "Unlock Settings";
+        document.getElementById("set-login-pw").value = "";
+        document.getElementById("set-status").textContent = needsSetup ? "First-run admin setup required" : "Sign in to edit settings";
+      }
+    } catch (err) { setSettingsError(err.message); }
+  }
+
+  document.getElementById("btn-settings")?.addEventListener("click", openSettingsModal);
+  document.getElementById("btn-close-settings")?.addEventListener("click", () => closeModalEl(settingsModal));
+  document.getElementById("btn-close-settings-foot")?.addEventListener("click", () => closeModalEl(settingsModal));
+  settingsModal?.addEventListener("click", (e) => { if (e.target === settingsModal) closeModalEl(settingsModal); });
+
+  document.getElementById("btn-set-auth-submit")?.addEventListener("click", async () => {
+    setSettingsError("");
+    const pw = document.getElementById("set-login-pw").value || "";
+    try {
+      if (authState && authState.needs_setup) {
+        const pw2 = document.getElementById("set-setup-pw2").value || "";
+        const tok = document.getElementById("set-setup-token").value.trim() || "";
+        if (pw.length < 8) throw new Error("Admin password must be at least 8 characters");
+        if (pw !== pw2) throw new Error("Passwords do not match");
+        await apiJson("api/auth/setup", "POST", { setup_token: tok, password: pw });
+      } else {
+        await apiJson("api/auth/login", "POST", { password: pw });
+      }
+      document.getElementById("set-login-pw").value = "";
+      document.getElementById("btn-set-logout").style.display = "inline-flex";
+      await loadSettingsWorkspace();
+      document.getElementById("set-status").textContent = "Unlocked";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-set-logout")?.addEventListener("click", async () => {
+    await apiJson("api/auth/logout", "POST", {}).catch(() => {});
+    closeModalEl(settingsModal);
+  });
+
+  document.getElementById("set-tab-servers")?.addEventListener("click", () => {
+    document.getElementById("set-tab-servers").classList.add("btn-primary");
+    document.getElementById("set-tab-global").classList.remove("btn-primary");
+    document.getElementById("set-pane-servers").style.display = "flex";
+    document.getElementById("set-pane-global").style.display = "none";
+  });
+  document.getElementById("set-tab-global")?.addEventListener("click", () => {
+    document.getElementById("set-tab-global").classList.add("btn-primary");
+    document.getElementById("set-tab-servers").classList.remove("btn-primary");
+    document.getElementById("set-pane-global").style.display = "flex";
+    document.getElementById("set-pane-servers").style.display = "none";
+  });
+
+  document.getElementById("btn-set-new-srv")?.addEventListener("click", () => openServerEditor(null));
+  document.getElementById("btn-set-cancel-edit")?.addEventListener("click", () => {
+    document.getElementById("set-server-editor").style.display = "none";
+  });
+
+  document.getElementById("btn-ed-provision")?.addEventListener("click", async () => {
+    setSettingsError("");
+    const box = document.getElementById("ed-probe-result");
+    const srvName = (document.getElementById("ed-name")?.value || "").trim();
+    const host = (document.getElementById("ed-host")?.value || "").trim();
+    const adminUser = (document.getElementById("ed-prov-admin-user")?.value || "root").trim();
+    const adminPw = document.getElementById("ed-prov-admin-pw")?.value || "";
+    const newUser = (document.getElementById("ed-prov-new-user")?.value || "dmfc-fanctrl").trim();
+    const privLevel = document.getElementById("ed-prov-priv")?.value || "operator";
+    if (!srvName || !host || !adminPw) {
+      box.classList.add("visible");
+      box.innerHTML = `<span style="color:var(--crit)">Enter Server Name, iDRAC Host, and temporary Admin Password first.</span>`;
+      return;
+    }
+    box.classList.add("visible");
+    box.textContent = `Creating dedicated '${newUser}' account (${privLevel.toUpperCase()}) on ${host} and verifying login...`;
+    try {
+      const res = await apiJson("api/settings/provision-user", "POST", {
+        server_name: srvName,
+        idrac_host: host,
+        admin_username: adminUser,
+        admin_password: adminPw,
+        new_username: newUser,
+        privilege_level: privLevel,
+      });
+      document.getElementById("ed-prov-admin-pw").value = "";
+      document.getElementById("ed-user").value = res.username;
+      document.getElementById("ed-priv").value = res.privilege_level;
+      edProvisionedMeta = { serverName: srvName, host, username: res.username, privilege_level: res.privilege_level };
+      if (res.probe) {
+        if (res.probe.recommended_preset) document.getElementById("ed-preset").value = res.probe.recommended_preset;
+        document.getElementById("ed-monitor").checked = Boolean(res.probe.recommended_monitor_only);
+        document.getElementById("ed-pcie").checked = Boolean(res.probe.pcie_response_enabled);
+      }
+      box.innerHTML = `<span style="color:var(--ok)"><strong>Provisioned &amp; Verified!</strong></span> Created <code>${esc(res.username)}</code> (slot ${res.slot}, <code>${esc(res.privilege_level.toUpperCase())}</code>), saved write-only secret to <code>.secrets/</code>, and <strong>discarded root password</strong>. Click <strong>Save Server</strong>.`;
+    } catch (err) {
+      box.innerHTML = `<span style="color:var(--crit)"><strong>Provisioning failed:</strong> ${esc(err.message)}</span>`;
+    }
+  });
+
+  function readEditorPayload() {
+    const iface = document.getElementById("ed-iface").value;
+    const isLocal = iface === "open";
+    const name = document.getElementById("ed-name").value.trim();
+    const host = isLocal ? "local" : document.getElementById("ed-host").value.trim();
+    const pwModeUi = document.getElementById("ed-pw-mode").value;
+    const pw = document.getElementById("ed-pw").value || "";
+    const isStaged = !isLocal && pwModeUi === "provision" && edProvisionedMeta
+      && edProvisionedMeta.serverName === name && edProvisionedMeta.host === host;
+    const pwMode = isLocal
+      ? "none"
+      : (isStaged ? "staged_secret" : (pwModeUi === "env" ? "env" : (editingOriginalServer && !pw ? "keep" : "secret_file")));
+    return {
+      original_name: editingOriginalServer ? editingOriginalServer.name : null,
+      name,
+      enabled: document.getElementById("ed-enabled").checked,
+      ipmi_interface: iface,
+      idrac_host: host,
+      idrac_username: isLocal ? "" : (isStaged ? edProvisionedMeta.username : document.getElementById("ed-user").value.trim()),
+      ipmi_privilege_level: isLocal ? null : (isStaged ? edProvisionedMeta.privilege_level : (document.getElementById("ed-priv").value || null)),
+      password_mode: pwMode,
+      password: pwMode === "secret_file" ? (pw || null) : null,
+      idrac_password_env: pwMode === "env" ? document.getElementById("ed-pw-env").value.trim() : null,
+      preset: document.getElementById("ed-preset").value || null,
+      monitor_only: document.getElementById("ed-monitor").checked,
+      force_static_mode: document.getElementById("ed-static").checked,
+      disable_pcie_response: document.getElementById("ed-pcie").checked,
+      poll_power_watts: document.getElementById("ed-watts").checked,
+      emergency_threshold_c: Number(document.getElementById("ed-emerg").value || 74),
+    };
+  }
+
+  document.getElementById("btn-ed-test")?.addEventListener("click", async () => {
+    setSettingsError("");
+    const box = document.getElementById("ed-probe-result");
+    box.classList.add("visible");
+    box.textContent = "Running read-only IPMI probe...";
+    try {
+      const res = await apiJson("api/settings/test-server", "POST", readEditorPayload());
+      if (!res.reachable) {
+        box.innerHTML = `<span style="color:var(--crit)"><strong>Unreachable:</strong> Check host/IP, UDP 623, and credentials.</span>`;
+        return;
+      }
+      box.innerHTML = `<span style="color:var(--ok)"><strong>Connected!</strong></span> ${esc(res.model || "Dell PowerEdge")} (${esc(res.idrac_firmware || "iDRAC")}) · ${res.fan_count} fans · Suggested: <code>${esc(res.recommended_monitor_only ? "monitor_only" : res.recommended_preset)}</code>`;
+    } catch (err) {
+      box.innerHTML = `<span style="color:var(--crit)"><strong>Blocked / Failed:</strong> ${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById("btn-ed-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const res = await apiJson("api/settings/server", "PUT", readEditorPayload());
+      settingsCache = res.settings;
+      document.getElementById("ed-pw").value = "";
+      document.getElementById("set-server-editor").style.display = "none";
+      renderSettingsServers();
+      document.getElementById("set-status").textContent = "Server saved — live worker reload triggered.";
+      setTimeout(() => refreshAll(true), 600);
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-gl-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const res = await apiJson("api/settings/global", "PUT", {
+        loop_interval_seconds: Number(document.getElementById("gl-loop").value || 30),
+        command_timeout_seconds: Number(document.getElementById("gl-timeout").value || 20),
+        config_watch_seconds: Number(document.getElementById("gl-watch").value || 15),
+      });
+      settingsCache = res.settings;
+      document.getElementById("set-status").textContent = "Global timing saved.";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-ch-pw")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      await apiJson("api/auth/change-password", "POST", {
+        current_password: document.getElementById("ch-cur-pw").value || "",
+        new_password: document.getElementById("ch-new-pw").value || "",
+      });
+      document.getElementById("ch-cur-pw").value = "";
+      document.getElementById("ch-new-pw").value = "";
+      document.getElementById("set-status").textContent = "Admin password updated (all previous sessions invalidated).";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
     if (modal.classList.contains("open")) closeModalEl(modal);
     else if (sbModal.classList.contains("open")) closeModalEl(sbModal);
     else if (ovModal.classList.contains("open")) closeModalEl(ovModal);
+    else if (settingsModal && settingsModal.classList.contains("open")) closeModalEl(settingsModal);
   });
 
   let resizeTimer = null;

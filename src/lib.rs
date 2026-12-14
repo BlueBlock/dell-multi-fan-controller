@@ -1,4 +1,5 @@
 pub mod advisor;
+pub mod auth;
 pub mod config;
 pub mod controller;
 pub mod external;
@@ -7,6 +8,7 @@ pub mod ipmi;
 pub mod mqtt;
 pub mod probe;
 pub mod schedule;
+pub mod settings;
 pub mod summary;
 pub mod telemetry;
 pub mod web;

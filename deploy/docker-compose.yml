@@ -20,11 +20,14 @@ services:
       CONFIG_PATH: /app/config/servers.json
       # WEB_UI_ENABLED: "true"
       # WEB_UI_BIND: "0.0.0.0:8080"
-      # Recommended: pass iDRAC credentials via environment variables (referenced by idrac_password_env)
+      # Optional: passphrase to encrypt write-only .secrets/ files at rest (when config is mounted :rw):
+      # DMFC_MASTER_KEY: "replace-with-strong-passphrase"
+      # Recommended for :ro deployments: pass iDRAC credentials via env vars (referenced by idrac_password_env):
       # IDRAC_PW_COMPUTE_01: "replace-with-secret"
       # IDRAC_PW_STORAGE_01: "replace-with-secret"
       # IDRAC_PW_REMOTE_01: "replace-with-secret"
     volumes:
       # Mount the config directory (not a single file) so editor atomic renames do not break the bind.
+      # Use :ro for read-only manual servers.json + env vars, or :rw to unlock the Web UI Setup Wizard & Settings.
       - ../config:/app/config:ro
       - ../logs:/logs
