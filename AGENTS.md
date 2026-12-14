@@ -46,4 +46,5 @@ npm test
 - **Thermal safety & test coverage:** Every change to SDR parsing, band hysteresis/dwell logic, emergency fallback, RPM guard, or shutdown safety must include unit/integration tests in `tests/controller_tests.rs` using `MockIpmi`.
 - **Keep dependencies minimal:** Prefer pure-Rust crates and stdlib so musl/Alpine builds stay small (~25 MB) and fast.
 - **Zero external CDNs:** Keep `web/index.html` and all project HTML/UI assets 100% self-contained with no third-party CDN scripts, stylesheets, or fonts.
+- **Zero telemetry / no phone-home:** Never add analytics, crash reporting, automatic update checks, or background phone-home network calls; outbound connections must only target endpoints explicitly configured by the user in `servers.json`.
 - **Keep README Web UI screenshots current:** Before cutting any release, re-capture `docs/images/webui-dark.png` and `docs/images/webui-light.png` from `--demo-ui` (`cd tests/webui && npm run screenshots`) so the embedded version badge and UI features in `README.md` always match the current release.
