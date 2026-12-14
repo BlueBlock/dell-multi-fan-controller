@@ -6,15 +6,20 @@
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
+  <ExtraParams>--user 99:100</ExtraParams>
   <Support>https://github.com/BlueBlock/dell-multi-fan-controller/issues</Support>
   <Project>https://github.com/BlueBlock/dell-multi-fan-controller</Project>
-  <Overview>Lightweight single-container Rust + ipmitool fan controller for Dell PowerEdge iDRAC fleets (supports remote IPMI lanplus and local /dev/ipmi0 open interface, embedded Web UI, Prometheus, Home Assistant MQTT Auto-Discovery, schedules, and external GPU/NVMe/HDD sensors).</Overview>
+  <Overview>Lightweight single-container Rust + ipmitool fan controller for Dell PowerEdge iDRAC fleets (supports remote IPMI lanplus and local /dev/ipmi0 open interface, embedded Web UI with First-Time Setup mode, Prometheus /metrics, Home Assistant MQTT Auto-Discovery, schedules, and external GPU/NVMe/HDD sensors).</Overview>
+  <Description>Manage custom temperature-to-fan curves across one or more Dell PowerEdge servers from a single ~25 MB Alpine container. On first launch without a servers.json file, the embedded Web UI opens in First-Time Setup mode on port 8080 with a starter configuration snippet and automatically begins fan control as soon as servers.json is saved in the mounted config directory.</Description>
   <Category>Tools:System Status:Stable</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/templates/dell-multi-fan-controller.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/docs/images/icon.png</Icon>
   <Config Name="Web UI Port" Target="8080" Default="8080" Mode="tcp" Description="Built-in Web UI, Prometheus /metrics, and /healthz port" Type="Port" Display="always" Required="false" Mask="false">8080</Config>
-  <Config Name="Config Directory" Target="/app/config" Default="/mnt/user/appdata/dell-multi-fan-controller/config" Mode="ro" Description="Directory containing servers.json" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/config</Config>
-  <Config Name="Logs Directory" Target="/logs" Default="/mnt/user/appdata/dell-multi-fan-controller/logs" Mode="rw" Description="Rotating JSONL telemetry log directory (chown 1000:1000)" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/logs</Config>
+  <Config Name="Config Directory" Target="/app/config" Default="/mnt/user/appdata/dell-multi-fan-controller/config" Mode="ro" Description="Directory containing servers.json (mounted read-only; controller auto-detects servers.json on first run)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/config</Config>
+  <Config Name="Logs Directory" Target="/logs" Default="/mnt/user/appdata/dell-multi-fan-controller/logs" Mode="rw" Description="Rotating JSONL telemetry log directory (runs as Unraid nobody:users 99:100)" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/logs</Config>
   <Config Name="CONFIG_PATH" Target="CONFIG_PATH" Default="/app/config/servers.json" Mode="" Description="Path to servers.json inside container" Type="Variable" Display="advanced" Required="true" Mask="false">/app/config/servers.json</Config>
-  <Config Name="IDRAC_PW_COMPUTE_01" Target="IDRAC_PW_COMPUTE_01" Default="" Mode="" Description="Example iDRAC password env var referenced by servers.json" Type="Variable" Display="always" Required="false" Mask="true"></Config>
-  <Config Name="Local IPMI Device (optional)" Target="/dev/ipmi0" Default="/dev/ipmi0" Mode="" Description="Pass through /dev/ipmi0 when using ipmi_interface: open (local PowerEdge Unraid host)" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Timezone" Target="TZ" Default="UTC" Mode="" Description="IANA timezone for log timestamps and quiet-hours schedules (e.g. America/New_York)" Type="Variable" Display="always" Required="false" Mask="false">UTC</Config>
+  <Config Name="IDRAC_PW_MAIN" Target="IDRAC_PW_MAIN" Default="" Mode="" Description="Example iDRAC password env var referenced by idrac_password_env in servers.json (add more variables for additional servers)" Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="Local IPMI Device (optional)" Target="/dev/ipmi0" Default="" Mode="" Description="Optional: set to /dev/ipmi0 only when running directly on a Dell PowerEdge Unraid host using ipmi_interface: open (leave blank for remote lanplus)" Type="Device" Display="advanced" Required="false" Mask="false"></Config>
 </Container>

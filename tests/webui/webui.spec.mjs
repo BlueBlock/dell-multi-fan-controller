@@ -82,6 +82,12 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("#server-1 .host-warn-pill.tip")).toBeVisible();
     await expect(page.locator("#server-0 details.advisor-drawer")).toBeVisible();
 
+    // iDRAC reachability & host power status badges are explicit on active and powered-off hosts.
+    await expect(page.locator('#server-0 [data-slot="badges"]')).toContainText("iDRAC ONLINE");
+    await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("HOST OFF");
+    await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("iDRAC ONLINE");
+    await expect(page.locator("#server-3 .host-warn-pill.info")).toContainText("Host is powered off");
+
     health.assertHealthy();
   });
 
@@ -337,6 +343,60 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         expect(cardMaxRight).toBeLessThanOrEqual(vp.width + 1);
       }
     }
+
+    health.assertHealthy();
+  });
+
+  test("renders First-Time Setup panel cleanly when awaiting servers.json", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          version: "1.11.0",
+          demo_mode: false,
+          awaiting_config: true,
+          config_path: "/app/config/servers.json",
+          config_error: "Missing closing brace in draft servers.json",
+          now_epoch: 1700000000,
+          uptime_seconds: 12,
+          loop_interval_seconds: 5,
+          max_runtime_minutes: 0,
+          canary_remaining_seconds: null,
+          debug_log_writable: true,
+          web_ui_control_enabled: false,
+          override_ttl_minutes: 120,
+          ha: { role: "standalone", active: false, primary_healthy: null, failover_active: false, failover_count: 0 },
+          fleet: {
+            total_servers: 0,
+            active_servers: 0,
+            monitor_only_servers: 0,
+            standby_servers: 0,
+            error_servers: 0,
+            emergency_servers: 0,
+            peak_cpu_temp_c: null,
+            peak_cpu_host: null,
+            peak_fan_rpm: null,
+            avg_fan_pct: null,
+            total_power_watts: null,
+            warning_count: 0,
+          },
+          warnings: [],
+          servers: [],
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#setup-badge")).toBeVisible();
+    await expect(page.locator("#setup-panel")).toHaveClass(/visible/);
+    await expect(page.locator("#setup-config-path")).toHaveText("/app/config/servers.json");
+    await expect(page.locator("#setup-error")).toContainText("Missing closing brace");
+    await expect(page.locator("#setup-starter-json")).toContainText("192.0.2.10");
+    await expect(page.locator("#kpi-grid")).toBeHidden();
+    await expect(page.locator("#servers-grid")).toBeHidden();
+    await expect(page.locator("#events-card")).toBeHidden();
 
     health.assertHealthy();
   });

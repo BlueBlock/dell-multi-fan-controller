@@ -243,6 +243,107 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+enum WaitConfigOutcome {
+    Ready(Box<ControllerConfig>, Vec<ServerConfig>),
+    Shutdown,
+    Fatal,
+}
+
+fn wait_for_initial_config(
+    config_path: &Path,
+    cli_web_ui_bind: Option<&str>,
+    stop_requested: &Arc<AtomicBool>,
+    wake_pair: &Arc<(Mutex<bool>, Condvar)>,
+) -> WaitConfigOutcome {
+    let bind_addr = cli_web_ui_bind
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("WEB_UI_BIND")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+
+    let telemetry = Arc::new(RwLock::new(TelemetryState::awaiting_config(
+        config_path,
+        now_epoch_seconds(),
+    )));
+    let setup_web_stop = Arc::new(AtomicBool::new(false));
+    let mut ctx = WebContext::read_only(Arc::clone(&telemetry), Arc::new(Vec::new()), 20, false);
+    ctx.stop_flag = Some(Arc::clone(&setup_web_stop));
+
+    let (bound_addr, setup_web_handle) =
+        match spawn_web_server(&bind_addr, Arc::new(ctx), Arc::clone(&setup_web_stop)) {
+            Ok(res) => res,
+            Err(err) => {
+                log_line(&format!("Fatal Setup Web UI error: {err}"));
+                return WaitConfigOutcome::Fatal;
+            }
+        };
+
+    log_line(&format!(
+        "Config file '{}' not found — starting Web UI in First-Time Setup mode on http://{bound_addr}. Create servers.json in the mounted config directory; the controller will start automatically.",
+        config_path.display()
+    ));
+
+    let mut last_logged_error: Option<String> = None;
+
+    while !stop_requested.load(Ordering::SeqCst) {
+        wait_interruptible(Duration::from_secs(5), stop_requested, wake_pair);
+        if stop_requested.load(Ordering::SeqCst) {
+            break;
+        }
+        if !config_path.exists() {
+            if last_logged_error.is_some() {
+                last_logged_error = None;
+                if let Ok(mut guard) = telemetry.write() {
+                    guard.set_awaiting_config_error(None);
+                }
+            }
+            continue;
+        }
+
+        match load_config(config_path) {
+            Ok((ctrl, servers)) => {
+                if servers.iter().any(|s| s.enabled) {
+                    log_line(&format!(
+                        "Detected valid configuration at '{}' — transitioning from Setup Mode to active fan control.",
+                        config_path.display()
+                    ));
+                    setup_web_stop.store(true, Ordering::SeqCst);
+                    let _ = setup_web_handle.join();
+                    return WaitConfigOutcome::Ready(Box::new(ctrl), servers);
+                }
+                let msg =
+                    "Configuration loaded, but no servers have \"enabled\": true.".to_string();
+                if last_logged_error.as_deref() != Some(msg.as_str()) {
+                    log_line(&format!("Setup Mode waiting: {msg}"));
+                    last_logged_error = Some(msg.clone());
+                }
+                if let Ok(mut guard) = telemetry.write() {
+                    guard.set_awaiting_config_error(Some(msg));
+                }
+            }
+            Err(err) => {
+                if last_logged_error.as_deref() != Some(err.as_str()) {
+                    log_line(&format!(
+                        "Setup Mode config validation error (will retry automatically): {err}"
+                    ));
+                    last_logged_error = Some(err.clone());
+                }
+                if let Ok(mut guard) = telemetry.write() {
+                    guard.set_awaiting_config_error(Some(err));
+                }
+            }
+        }
+    }
+
+    setup_web_stop.store(true, Ordering::SeqCst);
+    let _ = setup_web_handle.join();
+    log_line("Shutdown requested while awaiting initial configuration. Exiting cleanly.");
+    WaitConfigOutcome::Shutdown
+}
+
 fn run_standalone_probe(
     host: String,
     user: String,
@@ -556,15 +657,35 @@ fn main() -> ExitCode {
         );
     }
 
-    log_line(&format!("Loading config: {}", config_path.display()));
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    if !check_only {
+        install_signal_handler(&stop_requested, &wake_pair);
+    }
 
-    let (controller_config, servers) = match load_config(&config_path) {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            log_line(&format!("Fatal config error: {err}"));
-            return ExitCode::FAILURE;
-        }
-    };
+    let env_web_ui_disabled = cli_no_web_ui || parse_env_bool("WEB_UI_ENABLED") == Some(false);
+    let (controller_config, servers) =
+        if !check_only && !env_web_ui_disabled && !config_path.exists() {
+            match wait_for_initial_config(
+                &config_path,
+                cli_web_ui_bind.as_deref(),
+                &stop_requested,
+                &wake_pair,
+            ) {
+                WaitConfigOutcome::Ready(ctrl, srvs) => (*ctrl, srvs),
+                WaitConfigOutcome::Shutdown => return ExitCode::SUCCESS,
+                WaitConfigOutcome::Fatal => return ExitCode::FAILURE,
+            }
+        } else {
+            log_line(&format!("Loading config: {}", config_path.display()));
+            match load_config(&config_path) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    log_line(&format!("Fatal config error: {err}"));
+                    return ExitCode::FAILURE;
+                }
+            }
+        };
 
     let enabled_servers: Vec<_> = servers.into_iter().filter(|s| s.enabled).collect();
     if enabled_servers.is_empty() {
@@ -649,10 +770,6 @@ fn main() -> ExitCode {
             controller_config.debug_log_max_files
         ));
     }
-
-    let stop_requested = Arc::new(AtomicBool::new(false));
-    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
-    install_signal_handler(&stop_requested, &wake_pair);
 
     let enabled_servers = Arc::new(enabled_servers);
     let live_configs: Arc<RwLock<HashMap<String, ServerConfig>>> = Arc::new(RwLock::new(

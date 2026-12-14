@@ -468,6 +468,42 @@ pub fn parse_fan_rpms(sdr_output: &str) -> Vec<(String, u32)> {
         .collect()
 }
 
+/// Host chassis power state reported by `ipmitool chassis power status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChassisPowerState {
+    On,
+    Off,
+}
+
+impl ChassisPowerState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ChassisPowerState::On => "on",
+            ChassisPowerState::Off => "off",
+        }
+    }
+}
+
+/// Parse `ipmitool chassis power status` output (`Chassis Power is on` / `Chassis Power is off`).
+pub fn parse_chassis_power_status(raw: &str) -> Option<ChassisPowerState> {
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some((_, rhs)) = lower.split_once("chassis power is") {
+            let token: String = rhs
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            match token.as_str() {
+                "on" => return Some(ChassisPowerState::On),
+                "off" => return Some(ChassisPowerState::Off),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Parse instantaneous system power consumption (Watts) from either:
 /// - `ipmitool dcmi power reading` (`Instantaneous power reading: 129 Watts`), OR
 /// - `ipmitool sdr type current` (`Pwr Consumption | 76h | ok | 7.1 | 129 Watts`).

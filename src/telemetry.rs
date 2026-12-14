@@ -5,7 +5,7 @@ use crate::advisor::{
 use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig};
 use crate::controller::timestamp_now;
 use crate::external::ExternalSensorStatus;
-use crate::probe::sanitize_command_error;
+use crate::probe::{sanitize_command_error, scrub_text};
 use crate::summary::{discover_log_files, LogSummary};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde::Serialize;
@@ -94,6 +94,8 @@ pub struct TimelineEvent {
 pub struct HostTickSnapshot {
     pub mode: String,
     pub reason: String,
+    pub idrac_reachable: Option<bool>,
+    pub chassis_power: Option<String>,
     pub cpu_temp_c: Option<i32>,
     pub cpu_temps: Vec<i32>,
     pub cpu_temps_c: BTreeMap<String, i32>,
@@ -130,6 +132,8 @@ pub struct LiveHostSnapshot {
     pub name: String,
     pub mode: String,
     pub reason: String,
+    pub idrac_reachable: Option<bool>,
+    pub chassis_power: Option<String>,
     pub last_updated_ts: Option<String>,
     pub last_updated_epoch: f64,
     pub cpu_temp_c: Option<i32>,
@@ -233,6 +237,8 @@ impl LiveHostSnapshot {
             name: server.name.clone(),
             mode: "initializing".to_string(),
             reason: "awaiting-first-sweep".to_string(),
+            idrac_reachable: None,
+            chassis_power: None,
             last_updated_ts: None,
             last_updated_epoch: 0.0,
             cpu_temp_c: None,
@@ -312,7 +318,7 @@ impl LiveHostSnapshot {
             warnings.push(HostWarning {
                 level: "crit".to_string(),
                 code: "ipmi-error".to_string(),
-                message: format!("IPMI communication failed ({detail})"),
+                message: format!("iDRAC unreachable — IPMI communication failed ({detail})"),
             });
         }
 
@@ -413,11 +419,26 @@ impl LiveHostSnapshot {
         }
 
         if self.mode == "skip" {
-            warnings.push(HostWarning {
-                level: "info".to_string(),
-                code: "host-standby".to_string(),
-                message: "No CPU temperature sensors active (host likely powered off)".to_string(),
-            });
+            match self.chassis_power.as_deref() {
+                Some("off") => warnings.push(HostWarning {
+                    level: "info".to_string(),
+                    code: "host-powered-off".to_string(),
+                    message: "Host is powered off (iDRAC reachable & online; no fan writes while off)"
+                        .to_string(),
+                }),
+                Some("on") => warnings.push(HostWarning {
+                    level: "warn".to_string(),
+                    code: "no-cpu-sensors-host-on".to_string(),
+                    message: "Host is powered ON (iDRAC reachable), but no CPU temperature sensors reported — host may be booting/POSTing or control_sensors filter did not match"
+                        .to_string(),
+                }),
+                _ => warnings.push(HostWarning {
+                    level: "info".to_string(),
+                    code: "host-standby".to_string(),
+                    message: "No CPU temperature sensors active (iDRAC reachable; host likely powered off)"
+                        .to_string(),
+                }),
+            }
         }
 
         self.warnings = warnings;
@@ -474,6 +495,9 @@ pub struct TelemetryState {
     pub debug_log_path: Option<String>,
     pub debug_log_writable: bool,
     pub demo_mode: bool,
+    pub awaiting_config: bool,
+    pub awaiting_config_path: Option<String>,
+    pub awaiting_config_error: Option<String>,
     pub web_ui_control_enabled: bool,
     pub override_ttl_minutes: u64,
     pub ha_role: String,
@@ -519,6 +543,9 @@ impl TelemetryState {
             debug_log_path: controller_config.debug_log_path.clone(),
             debug_log_writable: true,
             demo_mode,
+            awaiting_config: false,
+            awaiting_config_path: None,
+            awaiting_config_error: None,
             web_ui_control_enabled: controller_config.web_ui_control_token.is_some(),
             override_ttl_minutes: controller_config.override_ttl_minutes,
             ha_role: controller_config.ha.role.as_str().to_string(),
@@ -529,6 +556,38 @@ impl TelemetryState {
             events: VecDeque::new(),
             name_to_index,
         }
+    }
+
+    /// Build a healthy first-run telemetry state for Setup Mode while awaiting `servers.json`.
+    pub fn awaiting_config(config_path: &Path, started_at_epoch: f64) -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at_epoch,
+            last_activity_epoch: 0.0,
+            loop_interval_seconds: 5,
+            max_host_timeout_seconds: 20,
+            max_runtime_minutes: 0,
+            debug_log_path: None,
+            debug_log_writable: true,
+            demo_mode: false,
+            awaiting_config: true,
+            awaiting_config_path: Some(config_path.display().to_string()),
+            awaiting_config_error: None,
+            web_ui_control_enabled: false,
+            override_ttl_minutes: 120,
+            ha_role: HaRole::Standalone.as_str().to_string(),
+            ha_active: false,
+            ha_primary_healthy: None,
+            ha_failover_count: 0,
+            servers: Vec::new(),
+            events: VecDeque::new(),
+            name_to_index: HashMap::new(),
+        }
+    }
+
+    /// Update the sanitized validation error surfaced in Setup Mode while awaiting `servers.json`.
+    pub fn set_awaiting_config_error(&mut self, error: Option<String>) {
+        self.awaiting_config_error = error.map(|e| scrub_text(&e, &[]));
     }
 
     /// Pre-seed in-memory history from existing JSONL log files (including rotated backups) on startup.
@@ -627,6 +686,7 @@ impl TelemetryState {
         };
         let ts = timestamp_now();
         let prev_mode = self.servers[idx].mode.clone();
+        let prev_reason = self.servers[idx].reason.clone();
         let prev_damping = self.servers[idx].adaptive_damping_level;
         let has_stale_ext = tick.external_sensors.iter().any(|s| s.stale);
         self.last_activity_epoch = self.last_activity_epoch.max(now_epoch);
@@ -644,6 +704,14 @@ impl TelemetryState {
 
             host.mode = tick.mode.clone();
             host.reason = tick.reason.clone();
+            host.idrac_reachable = tick.idrac_reachable.or(Some(true));
+            host.chassis_power = tick.chassis_power.clone().or_else(|| {
+                if tick.cpu_temp_c.is_some() {
+                    Some("on".to_string())
+                } else {
+                    None
+                }
+            });
             host.last_updated_ts = Some(ts.clone());
             host.last_updated_epoch = now_epoch;
             host.cpu_temp_c = tick.cpu_temp_c;
@@ -708,19 +776,30 @@ impl TelemetryState {
         let damping_dwell = tick.effective_dwell_seconds;
         let tick_mode_for_damp = tick.mode.clone();
 
-        if is_notable_event(&prev_mode, &tick.mode, &tick.reason) {
+        let skip_reason_changed =
+            prev_mode == "skip" && tick.mode == "skip" && prev_reason != tick.reason;
+        if is_notable_event(&prev_mode, &tick.mode, &tick.reason) || skip_reason_changed {
             let level = if tick.reason.contains("emergency")
                 || tick.reason.contains("failed-fan")
                 || tick.mode == "dell-dynamic"
             {
                 "crit"
-            } else if tick.reason.contains("rpm-guard") || has_stale_ext {
+            } else if tick.reason.contains("rpm-guard")
+                || tick.reason == "no-cpu-sensors-host-on"
+                || has_stale_ext
+            {
                 "warn"
             } else {
                 "info"
             };
             let detail = if tick.mode == "skip" {
-                "No CPU sensors active (standby)".to_string()
+                match tick.chassis_power.as_deref() {
+                    Some("off") => "Host powered off (iDRAC reachable)".to_string(),
+                    Some("on") => {
+                        "Host powered ON (iDRAC reachable), but no CPU sensors active".to_string()
+                    }
+                    _ => "No CPU sensors active (iDRAC reachable; standby)".to_string(),
+                }
             } else if tick.mode == "monitor-only" {
                 format!(
                     "CPU {}C · monitor-only (max {} RPM, 0 IPMI writes)",
@@ -796,6 +875,8 @@ impl TelemetryState {
             host.ipmi_errors_total += 1;
             host.mode = "error".to_string();
             host.reason = "ipmi-error".to_string();
+            host.idrac_reachable = Some(false);
+            host.chassis_power = None;
             host.last_updated_ts = Some(ts.clone());
             host.last_updated_epoch = now_epoch;
             host.last_error = Some(sanitized.clone());
@@ -973,6 +1054,8 @@ impl TelemetryState {
             for host in &mut self.servers {
                 host.mode = "standby".to_string();
                 host.reason = "ha-hot-standby".to_string();
+                host.idrac_reachable = None;
+                host.chassis_power = None;
                 host.warnings.clear();
             }
         }
@@ -993,6 +1076,21 @@ impl TelemetryState {
                     "demo_mode": true,
                     "ha_role": self.ha_role,
                     "ha_active": self.ha_active,
+                    "uptime_seconds": uptime_seconds,
+                    "stale_threshold_seconds": stale_after,
+                }),
+            );
+        }
+
+        if self.awaiting_config {
+            return (
+                true,
+                json!({
+                    "status": "awaiting_config",
+                    "awaiting_config": true,
+                    "version": self.version,
+                    "ha_role": self.ha_role,
+                    "ha_active": false,
                     "uptime_seconds": uptime_seconds,
                     "stale_threshold_seconds": stale_after,
                 }),
@@ -1355,6 +1453,40 @@ impl TelemetryState {
         }
 
         out.push_str(
+            "# HELP dmfc_server_idrac_reachable Whether the host iDRAC IPMI interface is reachable (1=reachable, 0=unreachable).\n",
+        );
+        out.push_str("# TYPE dmfc_server_idrac_reachable gauge\n");
+        for host in &self.servers {
+            if let Some(reachable) = host.idrac_reachable {
+                out.push_str(&format!(
+                    "dmfc_server_idrac_reachable{{server=\"{}\"}} {}\n",
+                    prom_escape(&host.name),
+                    i32::from(reachable)
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP dmfc_server_chassis_power_on Host chassis power state reported by iDRAC (1=on, 0=off; omitted if unknown).\n",
+        );
+        out.push_str("# TYPE dmfc_server_chassis_power_on gauge\n");
+        for host in &self.servers {
+            if let Some(power) = host.chassis_power.as_deref() {
+                let val = match power {
+                    "on" => Some(1),
+                    "off" => Some(0),
+                    _ => None,
+                };
+                if let Some(v) = val {
+                    out.push_str(&format!(
+                        "dmfc_server_chassis_power_on{{server=\"{}\"}} {v}\n",
+                        prom_escape(&host.name)
+                    ));
+                }
+            }
+        }
+
+        out.push_str(
             "# HELP dmfc_server_mode Active controller mode per host (1 for current mode).\n",
         );
         out.push_str("# TYPE dmfc_server_mode gauge\n");
@@ -1474,6 +1606,16 @@ impl TelemetryState {
             .count();
         let standby_count = self.servers.iter().filter(|s| s.mode == "skip").count();
         let error_count = self.servers.iter().filter(|s| s.mode == "error").count();
+        let idrac_reachable_count = self
+            .servers
+            .iter()
+            .filter(|s| s.idrac_reachable == Some(true))
+            .count();
+        let powered_off_count = self
+            .servers
+            .iter()
+            .filter(|s| s.chassis_power.as_deref() == Some("off"))
+            .count();
         let emergency_count = self
             .servers
             .iter()
@@ -1540,7 +1682,7 @@ impl TelemetryState {
             fleet_warnings.push(HostWarning {
                 level: "warn".to_string(),
                 code: "log-unwritable".to_string(),
-                message: "Debug JSONL log path is not writable — check container /logs ownership (UID 1000). Control loop continues safely.".to_string(),
+                message: "Debug JSONL log path is not writable — check container /logs directory permissions for the container UID (default 1000; 568 on TrueNAS SCALE; 99 on Unraid). Control loop continues safely.".to_string(),
             });
         }
         for host in &self.servers {
@@ -1566,6 +1708,9 @@ impl TelemetryState {
         json!({
             "version": self.version,
             "demo_mode": self.demo_mode,
+            "awaiting_config": self.awaiting_config,
+            "config_path": self.awaiting_config_path,
+            "config_error": self.awaiting_config_error,
             "now_epoch": now_epoch,
             "uptime_seconds": uptime_seconds,
             "loop_interval_seconds": self.loop_interval_seconds,
@@ -1586,6 +1731,8 @@ impl TelemetryState {
                 "active_servers": active_count,
                 "monitor_only_servers": monitor_only_count,
                 "standby_servers": standby_count,
+                "powered_off_servers": powered_off_count,
+                "idrac_reachable_servers": idrac_reachable_count,
                 "error_servers": error_count,
                 "emergency_servers": emergency_count,
                 "peak_cpu_temp_c": peak_cpu_temp,

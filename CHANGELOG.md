@@ -4,6 +4,25 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-13
+
+### Added
+- **Graceful First-Time Setup Mode (Unraid & TrueNAS SCALE 1-Click Install Ready):**
+  - When `servers.json` does not exist yet on startup (with Web UI enabled), the controller now launches cleanly in **First-Time Setup mode** on `:8080` instead of crash-looping: `GET /healthz` returns `200 OK` (`{"status": "awaiting_config"}`) so container healthchecks stay green, the Web UI shows copyable starter `servers.json` instructions plus live privacy-scrubbed validation errors if a draft contains syntax mistakes, and fan control begins automatically within 5 seconds once a valid `servers.json` is saved.
+  - `--check-config`, headless mode (`--no-web-ui` / `WEB_UI_ENABLED=false`), and pre-existing invalid `servers.json` files retain strict fail-fast startup validation.
+- **Host Chassis Power State & iDRAC Reachability Distinction:**
+  - When no CPU sensors are returned, queries `ipmitool chassis power status` to distinguish a cleanly powered-off host (`host-powered-off`) with a reachable iDRAC from an online host missing CPU sensors (`no-cpu-sensors-host-on`).
+  - Surfaces `idrac_reachable` and `chassis_power` across `/api/status`, JSONL telemetry, Prometheus (`dmfc_server_idrac_reachable`, `dmfc_server_chassis_power_on`), Home Assistant MQTT Auto-Discovery (`Host Power` binary sensor), and Web UI badges/cards.
+- **Unraid Community Applications & TrueNAS SCALE Packaging:**
+  - Added root `ca_profile.xml`, `templates/dell-multi-fan-controller.xml` (mirrored at `deploy/unraid-template.xml`), and 512×512 app icon (`docs/images/icon.png` + `docs/images/icon.svg`) ready for Unraid Community Applications (`--user 99:100`, optional blank `/dev/ipmi0` device default, and `TZ`).
+  - Added TrueNAS SCALE 24.10+ (Electric Eel / Fangtooth) Custom App Docker Compose & guide (`deploy/truenas-scale/compose.yaml`, `deploy/truenas-scale/README.md`) running as TrueNAS SCALE's built-in non-root `apps` user (`568:568`).
+  - Added standard OCI image metadata labels and explicit `0755` binary/directory permissions in `deploy/Dockerfile` for seamless arbitrary non-root UID/GID execution (`1000:1000`, `568:568`, `99:100`).
+
+### Fixed
+- **Privacy scrubber (`src/probe.rs`):** Extended `scrub_text` token trimming to handle quoted and trailing-colon IPv4/MAC/email tokens (e.g. `192.0.2.10:`, `"192.0.2.10"`).
+- **Unraid template `/dev/ipmi0` default:** Cleared prefilled `/dev/ipmi0` value so non-Dell Unraid hosts managing remote PowerEdge iDRACs do not fail container creation.
+- **Tests:** Expanded test suite to 100 Rust unit/integration tests and 7 Playwright Web UI E2E tests.
+
 ## [1.10.1] - 2026-12-13
 
 ### Added

@@ -68,7 +68,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.10.1 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.11.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 ```
@@ -212,7 +212,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.10.1 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.11.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -276,7 +276,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.10.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.11.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -313,8 +313,8 @@ dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.10.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.9`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.11.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.11`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -401,10 +401,11 @@ flowchart TD
 
 See [config/servers.example.json](config/servers.example.json) for a concise quick-start config using `defaults` and `preset`, [config/servers.full.example.json](config/servers.full.example.json) for a full all-options showcase (linear curves, schedules, GPU/NVMe external sensors, per-fan zones, PID, local `-I open` IPMI, webhooks, MQTT, and HA), and [config/servers.schema.json](config/servers.schema.json) for IDE autocomplete/validation.
 
-Ready-to-use deployment templates live in `deploy/`:
+Ready-to-use deployment templates live in `deploy/` and `templates/`:
 - **Docker Compose:** [deploy/docker-compose.yml](deploy/docker-compose.yml) (uses built-in `--healthcheck` Docker `HEALTHCHECK`)
+- **TrueNAS SCALE (24.10+):** [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
+- **Unraid Community Applications:** [templates/dell-multi-fan-controller.xml](templates/dell-multi-fan-controller.xml) & [ca_profile.xml](ca_profile.xml) (runs as `nobody:users` `99:100`; mirrored at [deploy/unraid-template.xml](deploy/unraid-template.xml))
 - **Grafana Dashboard:** [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)
-- **Unraid Community Applications:** [deploy/unraid-template.xml](deploy/unraid-template.xml)
 - **Bare-Metal Linux (`systemd`):** [deploy/dell-multi-fan-controller.service](deploy/dell-multi-fan-controller.service)
 - **Kubernetes / k3s:** [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml)
 
@@ -542,7 +543,7 @@ IPMI_PASSWORD='<password>' ipmitool -I lanplus -H <idrac_host> -U <user> -E raw 
 4. **Fix narrow band hunting cleanly:** if a host oscillates between two adjacent bands, insert an intermediate band with a smaller duty jump or increase `hysteresis_down_c` / `min_step_hold_seconds`.
 5. **Remote / VPN iDRAC timeouts:** set a higher per-host `"command_timeout_seconds": 45` on WAN endpoints while keeping local hosts snappy at `20`.
 6. **Fans spiking back to 100% mid-run:** enable `"force_static_mode": true`, set `"max_fan_rpm_guard"` slightly above your top curve's normal RPM, and consider adding the Dell 3rd-party PCIe OEM disable sequence to `"pre_static_raw_commands"`.
-7. **Unwritable log directory:** if `/logs` has mismatched host permissions, the controller logs a single warning and continues controlling fans safely. Fix ownership on the host (`chown 1000:1000 ./logs`) to enable JSONL logging.
+7. **Unwritable log directory:** if `/logs` has mismatched host permissions, the controller logs a single warning and continues controlling fans safely. Match host ownership to your container UID (`chown 1000:1000 ./logs` by default, `568:568` on TrueNAS SCALE, or `99:100` on Unraid) to enable JSONL logging.
 
 ---
 

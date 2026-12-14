@@ -456,6 +456,18 @@ pub fn build_server_discovery_messages_for_server(
             entity_category: Some("diagnostic"),
             active_control_only: false,
         },
+        EntitySpec {
+            component: "binary_sensor",
+            object_id: "host_power",
+            name: "Host Power",
+            value_template: "{{ value_json.chassis_power_on }}",
+            unit: None,
+            device_class: Some("power"),
+            state_class: None,
+            icon: None,
+            entity_category: None,
+            active_control_only: false,
+        },
     ];
 
     let mut messages = Vec::with_capacity(specs.len() + 2);
@@ -621,6 +633,13 @@ impl MqttPublisher {
             .clone()
             .unwrap_or_else(|| "Normal".to_string());
 
+        let chassis_power_on: Option<&str> = match snapshot.chassis_power.as_deref() {
+            Some("on") => Some("ON"),
+            Some("off") => Some("OFF"),
+            _ if snapshot.cpu_temp_c.is_some() => Some("ON"),
+            _ => None,
+        };
+
         let payload = json!({
             "cpu_temp_c": snapshot.cpu_temp_c,
             "cpu_temps_c": snapshot.cpu_temps_c,
@@ -640,6 +659,8 @@ impl MqttPublisher {
             "inlet_boost": if snapshot.inlet_boost_active { "ON" } else { "OFF" },
             "emergency": if emergency { "ON" } else { "OFF" },
             "online": "ON",
+            "chassis_power": snapshot.chassis_power,
+            "chassis_power_on": chassis_power_on,
             "fans": fans_map,
         });
 
@@ -1069,6 +1090,8 @@ pub fn spawn_mqtt_client_full(
                                 "reason": "ipmi-error",
                                 "emergency": "OFF",
                                 "online": "OFF",
+                                "chassis_power": null,
+                                "chassis_power_on": null,
                             })
                             .to_string();
                             (server_name, err_json, Vec::new())

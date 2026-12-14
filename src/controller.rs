@@ -3,8 +3,8 @@ use crate::config::{
 };
 use crate::external::{evaluate_external_sensors, ExternalSensorStatus, ExternalTempStore};
 use crate::ipmi::{
-    apply_dell_dynamic, apply_user_static, parse_fan_sensors, parse_power_watts,
-    parse_temperature_sensors_with_filter, IpmiRunner,
+    apply_dell_dynamic, apply_user_static, parse_chassis_power_status, parse_fan_sensors,
+    parse_power_watts, parse_temperature_sensors_with_filter, ChassisPowerState, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
 use crate::schedule::{
@@ -470,6 +470,7 @@ impl DebugLogger {
                     | "monitor-emergency"
                     | "ipmi-error"
                     | "override-dell-auto"
+                    | "no-cpu-sensors-host-on"
             )
             || reason.contains("reassert")
             || reason.contains("failed-fan")
@@ -853,6 +854,16 @@ pub fn control_server_full<R: IpmiRunner>(
     }
 
     if cpu_temps.is_empty() {
+        let chassis_power = runner
+            .run(server, &["chassis", "power", "status"], timeout_seconds)
+            .ok()
+            .and_then(|out| parse_chassis_power_status(&out));
+        let chassis_power_str = chassis_power.map(|p| p.as_str().to_string());
+        let skip_reason = match chassis_power {
+            Some(ChassisPowerState::Off) => "host-powered-off",
+            Some(ChassisPowerState::On) => "no-cpu-sensors-host-on",
+            None => "no-cpu-sensors",
+        };
         let names = if all_temps.is_empty() {
             "none".to_string()
         } else {
@@ -863,14 +874,19 @@ pub fn control_server_full<R: IpmiRunner>(
                 .join(", ")
         };
         log_line(&format!(
-            "[{}] mode=skip reason=no-cpu-sensors sensors={names}",
-            server.name
+            "[{}] mode=skip reason={skip_reason} idrac=reachable chassis_power={} sensors={names}",
+            server.name,
+            chassis_power.map_or("unknown", |p| p.as_str())
         ));
 
         let mut payload = Map::new();
         payload.insert("server".into(), Value::from(server.name.clone()));
         payload.insert("mode".into(), Value::from("skip"));
-        payload.insert("reason".into(), Value::from("no-cpu-sensors"));
+        payload.insert("reason".into(), Value::from(skip_reason));
+        payload.insert("idrac_reachable".into(), Value::from(true));
+        if let Some(p) = chassis_power {
+            payload.insert("chassis_power".into(), Value::from(p.as_str()));
+        }
         payload.insert("sensors".into(), Value::from(names));
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
         if let Some(w) = power_watts {
@@ -881,7 +897,9 @@ pub fn control_server_full<R: IpmiRunner>(
 
         let snap = HostTickSnapshot {
             mode: "skip".to_string(),
-            reason: "no-cpu-sensors".to_string(),
+            reason: skip_reason.to_string(),
+            idrac_reachable: Some(true),
+            chassis_power: chassis_power_str,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
             fan_pct: state.fan_pct,
@@ -1010,6 +1028,8 @@ pub fn control_server_full<R: IpmiRunner>(
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
             reason: reason.to_string(),
+            idrac_reachable: Some(true),
+            chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             cpu_temps_c,
@@ -1091,6 +1111,8 @@ pub fn control_server_full<R: IpmiRunner>(
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
                 reason: "emergency-static-hold".to_string(),
+                idrac_reachable: Some(true),
+                chassis_power: Some("on".to_string()),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
                 cpu_temps_c,
@@ -1167,6 +1189,8 @@ pub fn control_server_full<R: IpmiRunner>(
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
                 reason: enter_reason.to_string(),
+                idrac_reachable: Some(true),
+                chassis_power: Some("on".to_string()),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
                 cpu_temps_c,
@@ -1219,6 +1243,8 @@ pub fn control_server_full<R: IpmiRunner>(
         let snap = HostTickSnapshot {
             mode: "dell-dynamic".to_string(),
             reason: "emergency-hold".to_string(),
+            idrac_reachable: Some(true),
+            chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             cpu_temps_c,
@@ -1275,6 +1301,8 @@ pub fn control_server_full<R: IpmiRunner>(
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
                 reason: "override-dell-auto".to_string(),
+                idrac_reachable: Some(true),
+                chassis_power: Some("on".to_string()),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
                 cpu_temps_c,
@@ -1369,6 +1397,8 @@ pub fn control_server_full<R: IpmiRunner>(
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
                 reason: "emergency-exit".to_string(),
+                idrac_reachable: Some(true),
+                chassis_power: Some("on".to_string()),
                 cpu_temp_c: Some(max_cpu),
                 cpu_temps,
                 cpu_temps_c,
@@ -1424,6 +1454,8 @@ pub fn control_server_full<R: IpmiRunner>(
         let snap = HostTickSnapshot {
             mode: "dell-dynamic".to_string(),
             reason: "await-recovery".to_string(),
+            idrac_reachable: Some(true),
+            chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             cpu_temps_c,
@@ -1689,6 +1721,8 @@ pub fn control_server_full<R: IpmiRunner>(
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
             reason: combined_reason,
+            idrac_reachable: Some(true),
+            chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
             cpu_temps,
             cpu_temps_c,
@@ -1791,6 +1825,8 @@ pub fn control_server_full<R: IpmiRunner>(
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
         reason,
+        idrac_reachable: Some(true),
+        chassis_power: Some("on".to_string()),
         cpu_temp_c: Some(max_cpu),
         cpu_temps,
         cpu_temps_c,

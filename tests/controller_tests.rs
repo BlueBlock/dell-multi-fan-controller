@@ -23,8 +23,9 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, is_raw_fan_control_rejected, parse_fan_rpms, parse_fan_sensors,
-    parse_power_watts, parse_temperature_sensors, parse_temperatures, IpmiRunner,
+    build_ipmitool_args, is_raw_fan_control_rejected, parse_chassis_power_status, parse_fan_rpms,
+    parse_fan_sensors, parse_power_watts, parse_temperature_sensors, parse_temperatures,
+    ChassisPowerState, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
     build_connect_packet, build_fan_discovery_message, build_publish_packet,
@@ -451,13 +452,21 @@ fn test_startup_writes_static_immediately_even_in_band_zero() {
 fn test_powered_off_host_skips_writes() {
     let srv = make_server();
     let state = initial_state(&srv);
-    let mock = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, ""]);
+    let mock = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, "", "Chassis Power is off\n"]);
     let mut logger = DebugLogger::new(None);
 
     let new_state = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
 
     assert_eq!(new_state, state);
-    assert_eq!(mock.recorded_args().len(), 2);
+    let calls = mock.recorded_args();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2], vec!["chassis", "power", "status"]);
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.first().map(String::as_str) == Some("raw")),
+        "powered-off host must perform 0 raw fan writes"
+    );
 }
 
 #[test]
@@ -1868,17 +1877,24 @@ fn test_reboot_skip_forces_immediate_static_reinit_on_return() {
     };
 
     // 2. Host reboots / powers off (CPU sensors unavailable -> mode=skip).
-    let mock_off = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, ""]);
+    let mock_off = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, "", "Chassis Power is off\n"]);
     let (after_skip, snap_skip) =
         control_server_with_snapshot(&mock_off, &srv, &active_state, 20, &mut logger, 1030.0)
             .unwrap();
     assert_eq!(snap_skip.mode, "skip");
+    assert_eq!(snap_skip.reason, "host-powered-off");
+    assert_eq!(snap_skip.idrac_reachable, Some(true));
+    assert_eq!(snap_skip.chassis_power.as_deref(), Some("off"));
     assert!(
         !after_skip.initialized,
         "skip must clear initialized so post-reboot return re-asserts static mode immediately"
     );
     assert_eq!(after_skip.fan_pct, 15);
-    assert_eq!(mock_off.recorded_args().len(), 2); // No IPMI writes while off
+    assert_eq!(mock_off.recorded_args().len(), 3); // Read-only SDR + chassis power status, 0 raw fan writes
+    assert_eq!(
+        mock_off.recorded_args()[2],
+        vec!["chassis", "power", "status"]
+    );
 
     // 3. Host boots back up in the SAME band (58C -> Band 1).
     // Even though reassert_static_every_loops=10 and desired==current band, it MUST write static immediately!
@@ -2073,7 +2089,11 @@ fn test_mqtt_discovery_payloads_are_valid_ha_schema_and_credential_free() {
     };
 
     let msgs = build_server_discovery_messages(&mqtt_cfg, "compute-1u-01");
-    assert_eq!(msgs.len(), 13);
+    assert_eq!(msgs.len(), 14);
+    assert!(msgs
+        .iter()
+        .any(|(topic, _)| topic
+            == "homeassistant/binary_sensor/dmfc_compute_1u_01/host_power/config"));
 
     for (topic, body) in &msgs {
         assert!(topic.starts_with("homeassistant/"));
@@ -3196,6 +3216,7 @@ Temp             | 0Fh | ok  |  3.2 | 73 degrees C
         SAMPLE_FAN_SDR,
         POWERED_OFF_TEMP_SDR,
         SAMPLE_FAN_SDR,
+        "Chassis Power is off\n",
     ]);
 
     // 1. Normal tick
@@ -3219,12 +3240,17 @@ Temp             | 0Fh | ok  |  3.2 | 73 degrees C
     let (_st3, snap3) =
         control_server_with_snapshot(&mock, &mon, &st2, 20, &mut logger, 1060.0).unwrap();
     assert_eq!(snap3.mode, "skip");
+    assert_eq!(snap3.reason, "host-powered-off");
+    assert_eq!(snap3.idrac_reachable, Some(true));
+    assert_eq!(snap3.chassis_power.as_deref(), Some("off"));
     assert_eq!(snap3.band_floor_c, 0);
 
-    // Strictly read-only: only sdr reads, zero `raw` commands
+    // Strictly read-only: only sdr reads + chassis power status, zero `raw` commands
     let calls = mock.recorded_args();
-    assert_eq!(calls.len(), 6);
-    assert!(calls.iter().all(|c| c[0] == "sdr"));
+    assert_eq!(calls.len(), 7);
+    assert!(calls
+        .iter()
+        .all(|c| c[0] == "sdr" || c == &vec!["chassis", "power", "status"]));
 
     // Verify JSONL omits fan_pct/band_index while recording temps and RPM
     let jsonl = fs::read_to_string(&log_file).unwrap();
@@ -4893,4 +4919,193 @@ fn test_band_up_events_are_info_and_adaptive_damping_transitions_emit_timeline_e
         .find(|e| e.reason.contains("rpm-guard"))
         .expect("expected rpm-guard event");
     assert_eq!(rpm_ev.level, "warn");
+}
+
+#[test]
+fn test_awaiting_config_setup_mode_healthz_status_and_metrics() {
+    let mut tel = TelemetryState::awaiting_config(Path::new("/app/config/servers.json"), 1000.0);
+    // Even after uptime exceeds stale_threshold_seconds, Setup Mode stays healthy (200 OK)
+    // so Unraid / TrueNAS SCALE container healthchecks pass while awaiting initial servers.json.
+    let (healthy, payload) = tel.liveness_check(5000.0);
+    assert!(healthy);
+    assert_eq!(payload["status"], "awaiting_config");
+    assert_eq!(payload["awaiting_config"], true);
+
+    let status = tel.status_json(5000.0);
+    assert_eq!(status["awaiting_config"], true);
+    assert_eq!(status["config_path"], "/app/config/servers.json");
+    assert!(status["config_error"].is_null());
+    assert_eq!(status["fleet"]["total_servers"], 0);
+
+    // Surface sanitized config validation error if the user saves an invalid draft servers.json.
+    tel.set_awaiting_config_error(Some(
+        "Failed to parse JSON for 192.0.2.10: expected `,` or `}` at line 12".to_string(),
+    ));
+    let status_err = tel.status_json(5005.0);
+    let err_msg = status_err["config_error"]
+        .as_str()
+        .expect("expected config_error string");
+    assert!(err_msg.contains("expected `,` or `}`"));
+    assert!(!err_msg.contains("192.0.2.10"));
+
+    // Verify HTTP router responses in Setup Mode.
+    let ctx = WebContext::read_only(Arc::new(RwLock::new(tel)), Arc::new(Vec::new()), 20, false);
+    let mock = MockIpmi::from_outputs(&[]);
+
+    let health_resp = route_request("GET", "/healthz", &ctx, &mock);
+    assert_eq!(health_resp.status_code, 200);
+    let health_json: serde_json::Value =
+        serde_json::from_slice(&health_resp.body).expect("valid healthz json");
+    assert_eq!(health_json["status"], "awaiting_config");
+
+    let status_resp = route_request("GET", "/api/status", &ctx, &mock);
+    assert_eq!(status_resp.status_code, 200);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.body).expect("valid status json");
+    assert_eq!(status_json["awaiting_config"], true);
+
+    let metrics_resp = route_request("GET", "/metrics", &ctx, &mock);
+    assert_eq!(metrics_resp.status_code, 200);
+    let metrics_txt = String::from_utf8(metrics_resp.body).expect("utf8 metrics");
+    assert!(metrics_txt.contains("dmfc_up 1"));
+}
+
+#[test]
+fn test_parse_chassis_power_status_variants() {
+    assert_eq!(
+        parse_chassis_power_status("Chassis Power is on\n"),
+        Some(ChassisPowerState::On)
+    );
+    assert_eq!(
+        parse_chassis_power_status("Chassis Power is off\r\n"),
+        Some(ChassisPowerState::Off)
+    );
+    assert_eq!(
+        parse_chassis_power_status("  chassis power is ON  "),
+        Some(ChassisPowerState::On)
+    );
+    assert_eq!(
+        parse_chassis_power_status("Chassis Power is off (standby)"),
+        Some(ChassisPowerState::Off)
+    );
+    assert_eq!(parse_chassis_power_status("Chassis Power is offline"), None);
+    assert_eq!(parse_chassis_power_status(""), None);
+    assert_eq!(parse_chassis_power_status("No reading"), None);
+}
+
+#[test]
+fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
+    let srv = make_server();
+    let ctrl = ControllerConfig {
+        loop_interval_seconds: 30,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        debug_log_path: None,
+        debug_log_max_mb: 10,
+        debug_log_max_files: 3,
+        debug_log_mode: DebugLogMode::Changes,
+        web_ui_enabled: false,
+        web_ui_bind: "127.0.0.1:8080".to_string(),
+        web_ui_control_token: None,
+        override_ttl_minutes: 120,
+        config_watch_seconds: 0,
+        mqtt: None,
+        ha: HaConfig::default(),
+        webhooks: Vec::new(),
+    };
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    let mut logger = DebugLogger::new(None);
+    let state = initial_state(&srv);
+
+    // 1. Powered-off host with reachable iDRAC -> host-powered-off info pill, 0 warnings, metrics 1/0.
+    let mock_off = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, "", "Chassis Power is off\n"]);
+    let (_, snap_off) =
+        control_server_with_snapshot(&mock_off, &srv, &state, 20, &mut logger, 1010.0).unwrap();
+    assert_eq!(snap_off.mode, "skip");
+    assert_eq!(snap_off.reason, "host-powered-off");
+    assert_eq!(snap_off.idrac_reachable, Some(true));
+    assert_eq!(snap_off.chassis_power.as_deref(), Some("off"));
+    tel.record_tick(&srv.name, snap_off, 1010.0);
+
+    let status_off = tel.status_json(1010.0);
+    assert_eq!(status_off["fleet"]["idrac_reachable_servers"], 1);
+    assert_eq!(status_off["fleet"]["powered_off_servers"], 1);
+    assert_eq!(status_off["fleet"]["warning_count"], 0);
+    assert_eq!(status_off["servers"][0]["idrac_reachable"], true);
+    assert_eq!(status_off["servers"][0]["chassis_power"], "off");
+    assert_eq!(status_off["servers"][0]["warnings"][0]["level"], "info");
+    assert_eq!(
+        status_off["servers"][0]["warnings"][0]["code"],
+        "host-powered-off"
+    );
+    let prom_off = tel.prometheus_metrics(1010.0);
+    assert!(prom_off.contains("dmfc_server_idrac_reachable{server=\"test-server\"} 1\n"));
+    assert!(prom_off.contains("dmfc_server_chassis_power_on{server=\"test-server\"} 0\n"));
+
+    // 2. Host is powered ON, iDRAC reachable, but no CPU sensors active (booting/POST or sensor filter mismatch).
+    let mock_on_no_cpu =
+        MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, "", "Chassis Power is on\n"]);
+    let (_, snap_on_no_cpu) =
+        control_server_with_snapshot(&mock_on_no_cpu, &srv, &state, 20, &mut logger, 1040.0)
+            .unwrap();
+    assert_eq!(snap_on_no_cpu.mode, "skip");
+    assert_eq!(snap_on_no_cpu.reason, "no-cpu-sensors-host-on");
+    assert_eq!(snap_on_no_cpu.idrac_reachable, Some(true));
+    assert_eq!(snap_on_no_cpu.chassis_power.as_deref(), Some("on"));
+    tel.record_tick(&srv.name, snap_on_no_cpu, 1040.0);
+
+    let status_warn = tel.status_json(1040.0);
+    assert_eq!(status_warn["fleet"]["warning_count"], 1);
+    assert_eq!(status_warn["servers"][0]["warnings"][0]["level"], "warn");
+    assert_eq!(
+        status_warn["servers"][0]["warnings"][0]["code"],
+        "no-cpu-sensors-host-on"
+    );
+    assert_eq!(tel.events.front().unwrap().level, "warn");
+    assert_eq!(tel.events.front().unwrap().reason, "no-cpu-sensors-host-on");
+    let prom_on = tel.prometheus_metrics(1040.0);
+    assert!(prom_on.contains("dmfc_server_idrac_reachable{server=\"test-server\"} 1\n"));
+    assert!(prom_on.contains("dmfc_server_chassis_power_on{server=\"test-server\"} 1\n"));
+
+    // 3. `chassis power status` unsupported/fails -> graceful fallback to unknown power, iDRAC still reachable.
+    let mock_unknown = MockIpmi::from_results(vec![
+        Ok(POWERED_OFF_TEMP_SDR),
+        Ok(""),
+        Err("ipmitool failed rc=1 stderr=Command not supported"),
+    ]);
+    let (_, snap_unknown) =
+        control_server_with_snapshot(&mock_unknown, &srv, &state, 20, &mut logger, 1070.0).unwrap();
+    assert_eq!(snap_unknown.mode, "skip");
+    assert_eq!(snap_unknown.reason, "no-cpu-sensors");
+    assert_eq!(snap_unknown.idrac_reachable, Some(true));
+    assert_eq!(snap_unknown.chassis_power, None);
+    tel.record_tick(&srv.name, snap_unknown, 1070.0);
+
+    let prom_unknown = tel.prometheus_metrics(1070.0);
+    assert!(prom_unknown.contains("dmfc_server_idrac_reachable{server=\"test-server\"} 1\n"));
+    assert!(!prom_unknown.contains("dmfc_server_chassis_power_on{server=\"test-server\"}"));
+
+    // 4. iDRAC unreachable -> record_error sets idrac_reachable=false and clears chassis_power.
+    tel.record_error(&srv.name, "ipmitool timed out after 20s", 1100.0);
+    let status_err = tel.status_json(1100.0);
+    assert_eq!(status_err["servers"][0]["idrac_reachable"], false);
+    assert!(status_err["servers"][0]["chassis_power"].is_null());
+    assert_eq!(status_err["fleet"]["idrac_reachable_servers"], 0);
+    let prom_err = tel.prometheus_metrics(1100.0);
+    assert!(prom_err.contains("dmfc_server_idrac_reachable{server=\"test-server\"} 0\n"));
+    assert!(!prom_err.contains("dmfc_server_chassis_power_on{server=\"test-server\"}"));
+
+    // 5. Running host with active CPU temps sets idrac_reachable=true & chassis_power="on" with NO extra chassis query.
+    let mock_active = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, SAMPLE_FAN_SDR, "", ""]);
+    let (_, snap_active) =
+        control_server_with_snapshot(&mock_active, &srv, &state, 20, &mut logger, 1130.0).unwrap();
+    assert_eq!(snap_active.idrac_reachable, Some(true));
+    assert_eq!(snap_active.chassis_power.as_deref(), Some("on"));
+    assert!(
+        !mock_active
+            .recorded_args()
+            .iter()
+            .any(|a| a == &vec!["chassis", "power", "status"]),
+        "active hosts must not issue an extra chassis power status IPMI call"
+    );
 }

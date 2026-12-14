@@ -904,7 +904,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             ts,
             epoch: ep,
             mode: "skip".into(),
-            reason: "no-cpu-sensors".into(),
+            reason: "host-powered-off".into(),
             cpu_temp_c: None,
             cpu_temps_c: BTreeMap::new(),
             inlet_temp_c: Some(21),
@@ -1074,13 +1074,15 @@ pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {
         now,
     );
 
-    // Server 3: remote-standby-01 (powered off / standby)
+    // Server 3: remote-standby-01 (host powered off, iDRAC reachable)
     let c3_fans = vec![FanReading::ok("Fan1", 1920), FanReading::ok("Fan2", 1920)];
     state.record_tick(
         "remote-standby-01",
         HostTickSnapshot {
             mode: "skip".into(),
-            reason: "no-cpu-sensors".into(),
+            reason: "host-powered-off".into(),
+            idrac_reachable: Some(true),
+            chassis_power: Some("off".into()),
             inlet_temp_c: Some(21),
             exhaust_temp_c: Some(23),
             fan_pct: 10,

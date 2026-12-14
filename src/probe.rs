@@ -474,22 +474,32 @@ pub fn scrub_text(input: &str, sensitive_literals: &[String]) -> String {
             chars.next();
         }
         let token = &text[start..end];
-        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        let trimmed = token
+            .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''));
         let prefix_len = token.find(trimmed).unwrap_or(0);
         let prefix = &token[..prefix_len];
         let suffix = &token[prefix_len + trimmed.len()..];
+        let trimmed_no_colon = trimmed.trim_end_matches(':');
+        let trailing_colons = &trimmed[trimmed_no_colon.len()..];
 
-        if looks_like_mac(trimmed) {
+        if looks_like_mac(trimmed_no_colon) {
             out.push_str(prefix);
             out.push_str("[REDACTED-MAC]");
+            out.push_str(trailing_colons);
             out.push_str(suffix);
-        } else if looks_like_ipv4(trimmed) || looks_like_ipv6(trimmed) {
+        } else if looks_like_ipv4(trimmed_no_colon) {
+            out.push_str(prefix);
+            out.push_str("[REDACTED-IP]");
+            out.push_str(trailing_colons);
+            out.push_str(suffix);
+        } else if looks_like_ipv6(trimmed) {
             out.push_str(prefix);
             out.push_str("[REDACTED-IP]");
             out.push_str(suffix);
-        } else if looks_like_email(trimmed) {
+        } else if looks_like_email(trimmed_no_colon) {
             out.push_str(prefix);
             out.push_str("[REDACTED-EMAIL]");
+            out.push_str(trailing_colons);
             out.push_str(suffix);
         } else {
             out.push_str(token);

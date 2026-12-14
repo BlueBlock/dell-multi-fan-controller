@@ -954,6 +954,63 @@ summary:focus-visible,
   padding: 18px 8px;
 }
 
+.setup-panel {
+  display: none;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow);
+  padding: 24px;
+  margin-bottom: 20px;
+}
+
+.setup-panel.visible {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.setup-panel h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.setup-panel p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.88rem;
+}
+
+.setup-code {
+  margin: 0;
+  padding: 14px 16px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-x: auto;
+  color: var(--text);
+}
+
+.setup-steps {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setup-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
@@ -999,6 +1056,7 @@ summary:focus-visible,
           <span class="badge badge-accent" id="version-badge">v--</span>
           <span class="badge badge-purple" id="ha-badge" style="display:none"></span>
           <span class="badge badge-purple" id="demo-badge" style="display:none">DEMO MODE</span>
+          <span class="badge badge-warn" id="setup-badge" style="display:none">SETUP MODE</span>
         </div>
         <div class="brand-sub">
           <span class="live-dot" id="live-dot"></span>
@@ -1021,7 +1079,44 @@ summary:focus-visible,
 
   <section class="warnings-banner" id="warnings-banner" aria-live="polite"></section>
 
-  <section class="kpi-grid">
+  <section class="setup-panel" id="setup-panel" aria-live="polite">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <h2>First-Time Setup — Create <code>servers.json</code></h2>
+      <span class="badge badge-accent">Auto-starts when saved</span>
+    </div>
+    <p>
+      No configuration file was found at <code id="setup-config-path">/app/config/servers.json</code> yet.
+      Save a valid <code>servers.json</code> in your mounted config directory and this controller will detect it within 5 seconds and start managing fans automatically.
+    </p>
+    <div class="alert-row crit" id="setup-error" style="display:none"></div>
+    <ol class="setup-steps">
+      <li><strong>Unraid:</strong> Create <code>servers.json</code> in <code>/mnt/user/appdata/dell-multi-fan-controller/config/</code> and add your iDRAC password env var (e.g. <code>IDRAC_PW_MAIN</code>) in the container template.</li>
+      <li><strong>TrueNAS SCALE:</strong> Create <code>servers.json</code> inside your mounted config dataset (readable by UID/GID <code>568:568</code>) and set your iDRAC password env var in the app configuration.</li>
+      <li><strong>Local bare-metal Dell host:</strong> Set <code>"idrac_host": "local"</code> and pass through <code>/dev/ipmi0</code> to control the host itself with zero iDRAC credentials.</li>
+    </ol>
+    <pre class="setup-code" id="setup-starter-json">{
+  "loop_interval_seconds": 30,
+  "max_runtime_minutes": 180,
+  "debug_log_path": "/logs/dell-multi-fan-controller.jsonl",
+  "servers": [
+    {
+      "name": "poweredge-main",
+      "enabled": true,
+      "idrac_host": "192.0.2.10",
+      "idrac_username": "root",
+      "idrac_password_env": "IDRAC_PW_MAIN",
+      "preset": "quiet-2u",
+      "force_static_mode": true
+    }
+  ]
+}</pre>
+    <div class="setup-actions">
+      <button type="button" class="btn btn-primary" id="btn-copy-starter">Copy Starter servers.json</button>
+      <span id="setup-copy-status" style="font-size:0.8rem;color:var(--text-muted)">Checking for configuration every 5s…</span>
+    </div>
+  </section>
+
+  <section class="kpi-grid" id="kpi-grid">
     <div class="kpi-card">
       <div class="kpi-label">Fleet Status</div>
       <div class="kpi-value" id="kpi-fleet">--</div>
@@ -1044,7 +1139,7 @@ summary:focus-visible,
     </div>
   </section>
 
-  <div class="section-header">
+  <div class="section-header" id="hosts-section-header">
     <h2>Managed Dell PowerEdge Hosts</h2>
     <div class="range-pills" id="range-pills" role="group" aria-label="History time window">
       <button class="range-pill" data-mins="15">15m</button>
@@ -1076,7 +1171,7 @@ summary:focus-visible,
     </table>
   </section>
 
-  <section class="events-card">
+  <section class="events-card" id="events-card">
     <div class="section-header" style="margin:0">
       <h2>Recent Fleet Events &amp; Warnings</h2>
       <div class="range-pills" id="event-filters">
@@ -1506,7 +1601,15 @@ summary:focus-visible,
     if (server.mode === "dell-dynamic" || (server.reason || "").includes("emergency")) {
       return `<span class="badge badge-crit">EMERGENCY · ${esc(server.mode.toUpperCase())}</span>`;
     }
-    if (server.mode === "skip") return `<span class="badge badge-muted">STANDBY</span>`;
+    if (server.mode === "skip") {
+      if (server.chassis_power === "off") {
+        return `<span class="badge badge-muted" title="Host chassis is powered off (confirmed via IPMI chassis power status)">HOST OFF</span>`;
+      }
+      if (server.chassis_power === "on") {
+        return `<span class="badge badge-warn" title="Host chassis is powered ON, but no CPU temperature sensors are reporting">HOST ON · NO SENSORS</span>`;
+      }
+      return `<span class="badge badge-muted">STANDBY</span>`;
+    }
     if (server.mode === "standby") return `<span class="badge badge-purple">HOT STANDBY</span>`;
     if (server.mode === "static") {
       if (server.control_strategy === "pid" && server.pid_target_temp_c != null) {
@@ -1518,6 +1621,16 @@ summary:focus-visible,
       return `<span class="badge badge-ok">STATIC · BAND ${server.band_index}</span>`;
     }
     return `<span class="badge badge-accent">${esc(server.mode.toUpperCase())}</span>`;
+  }
+
+  function idracBadge(server) {
+    if (server.idrac_reachable === true) {
+      return `<span class="badge badge-ok" title="iDRAC IPMI interface is reachable and responding">iDRAC ONLINE</span>`;
+    }
+    if (server.idrac_reachable === false) {
+      return `<span class="badge badge-crit" title="iDRAC IPMI interface is unreachable or failed to respond">iDRAC UNREACHABLE</span>`;
+    }
+    return "";
   }
 
   function tempColor(temp, emerg) {
@@ -2051,6 +2164,7 @@ summary:focus-visible,
       badgesEl.innerHTML = `
         <h3 class="server-name">${esc(server.name)}</h3>
         ${statusBadge(server)}
+        ${idracBadge(server)}
         ${!isMonitorOnly && server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
         ${!isMonitorOnly && server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
         ${!isMonitorOnly && server.exhaust_boost_active ? `<span class="badge badge-warn" title="Exhaust temp/delta boost active">EXHAUST BOOST</span>` : ""}
@@ -2321,7 +2435,7 @@ summary:focus-visible,
         : "";
       return `<tr>
         <td><strong>${esc(s.name)}</strong>${hintBadge}</td>
-        <td>${statusBadge(s)}</td>
+        <td>${statusBadge(s)} ${idracBadge(s)}</td>
         <td style="color:${tempColor(s.cpu_temp_c, s.emergency_threshold_c)}">${fmtTemp(s.cpu_temp_c)}</td>
         <td>${fmtTemp(s.inlet_temp_c)} / ${fmtTemp(s.exhaust_temp_c)}</td>
         <td>${isMon ? "Auto" : (s.mode === "skip" ? "--" : `${s.fan_pct}%`)}</td>
@@ -2393,10 +2507,48 @@ summary:focus-visible,
       haBadge.style.display = "none";
     }
     document.getElementById("demo-badge").style.display = data.demo_mode ? "inline-flex" : "none";
+    const setupBadge = document.getElementById("setup-badge");
+    if (setupBadge) setupBadge.style.display = data.awaiting_config ? "inline-flex" : "none";
     document.getElementById("live-dot").classList.remove("offline");
     const pollSec = Math.round(currentPollMs / 1000);
-    document.getElementById("conn-label").textContent = data.demo_mode ? `Simulated live feed · ${pollSec}s` : `Live · ${pollSec}s refresh`;
+    document.getElementById("conn-label").textContent = data.awaiting_config
+      ? `Awaiting servers.json · ${pollSec}s check`
+      : (data.demo_mode ? `Simulated live feed · ${pollSec}s` : `Live · ${pollSec}s refresh`);
     document.getElementById("uptime-label").textContent = `Uptime ${formatUptime(data.uptime_seconds)}`;
+
+    const setupPanel = document.getElementById("setup-panel");
+    const kpiGrid = document.getElementById("kpi-grid");
+    const hostsHeader = document.getElementById("hosts-section-header");
+    const gridEl = document.getElementById("servers-grid");
+    const tableWrap = document.getElementById("fleet-table-wrap");
+    const eventsCard = document.getElementById("events-card");
+    const awaiting = Boolean(data.awaiting_config);
+    if (setupPanel) setupPanel.classList.toggle("visible", awaiting);
+    if (kpiGrid) kpiGrid.style.display = awaiting ? "none" : "";
+    if (hostsHeader) hostsHeader.style.display = awaiting ? "none" : "";
+    if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "table" ? "none" : "");
+    if (tableWrap) tableWrap.style.display = awaiting ? "none" : (viewMode === "table" ? "" : "none");
+    if (eventsCard) eventsCard.style.display = awaiting ? "none" : "";
+    if (awaiting) {
+      const cfgPathEl = document.getElementById("setup-config-path");
+      if (cfgPathEl && data.config_path) cfgPathEl.textContent = data.config_path;
+      const errEl = document.getElementById("setup-error");
+      if (errEl) {
+        if (data.config_error) {
+          errEl.style.display = "";
+          errEl.innerHTML = `<strong>CONFIG ERROR:</strong> <span>${esc(data.config_error)}</span>`;
+        } else {
+          errEl.style.display = "none";
+          errEl.textContent = "";
+        }
+      }
+      const bannerEl = document.getElementById("warnings-banner");
+      if (bannerEl) {
+        bannerEl.classList.remove("visible");
+        bannerEl.innerHTML = "";
+      }
+      return;
+    }
 
     const fleet = data.fleet;
     document.getElementById("kpi-fleet").textContent = `${fleet.active_servers} / ${fleet.total_servers}`;
@@ -2890,6 +3042,20 @@ summary:focus-visible,
 
     window.open(`${REPO_URL}/issues/new?${params.toString()}`, "_blank", "noopener,noreferrer");
   });
+
+  const btnCopyStarter = document.getElementById("btn-copy-starter");
+  if (btnCopyStarter) {
+    btnCopyStarter.addEventListener("click", async () => {
+      const snippet = (document.getElementById("setup-starter-json")?.textContent || "").trim();
+      const ok = await copyToClipboard(snippet);
+      const statusEl = document.getElementById("setup-copy-status");
+      if (statusEl) {
+        statusEl.textContent = ok
+          ? "Copied starter servers.json to clipboard."
+          : "Copy failed — select and copy the JSON snippet manually.";
+      }
+    });
+  }
 
   refreshAll(true);
   refreshTimer = setInterval(() => refreshAll(false), currentPollMs);

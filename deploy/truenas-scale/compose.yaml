@@ -1,0 +1,26 @@
+# TrueNAS SCALE 24.10+ (Electric Eel / Fangtooth) Custom App Docker Compose
+# Paste into: TrueNAS SCALE UI -> Apps -> Discover Apps -> Custom App -> Install via YAML
+services:
+  dell-multi-fan-controller:
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.11.0
+    container_name: dell-multi-fan-controller
+    restart: unless-stopped
+    # Runs as TrueNAS SCALE's built-in non-root `apps` user (UID/GID 568:568).
+    user: "568:568"
+    ports:
+      - "8080:8080"
+    # Uncomment host networking if your Docker bridge cannot route UDP 623 to your iDRAC subnet:
+    # network_mode: host
+    # Uncomment when running TrueNAS SCALE bare-metal on a Dell PowerEdge with ipmi_interface: "open":
+    # devices:
+    #   - /dev/ipmi0:/dev/ipmi0
+    environment:
+      CONFIG_PATH: /app/config/servers.json
+      TZ: UTC
+      # Pass iDRAC passwords via environment variables referenced by idrac_password_env in servers.json:
+      IDRAC_PW_MAIN: "replace-with-idrac-password"
+    volumes:
+      # Replace /mnt/tank/apps/... with your TrueNAS SCALE dataset paths (ensure UID 568 has read on config, write on logs).
+      # On first launch without servers.json, the Web UI starts in First-Time Setup mode on :8080 and auto-starts once saved.
+      - /mnt/tank/apps/dell-multi-fan-controller/config:/app/config:ro
+      - /mnt/tank/apps/dell-multi-fan-controller/logs:/logs
