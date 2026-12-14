@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/blueblock/dell-multi-fan-controller:1.11.1
+ARG BUILD_FROM=ghcr.io/blueblock/dell-multi-fan-controller:1.12.0
 FROM ${BUILD_FROM}
 
 USER root

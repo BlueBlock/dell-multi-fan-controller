@@ -4,6 +4,29 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-14
+
+### Added
+- **Home Assistant Add-on / App Repository Packaging (`repository.yaml`, `dell-multi-fan-controller/`):**
+  - This repository can now be added directly in Home Assistant (**Settings -> Apps / Add-ons -> App Store / Add-on Store -> Repositories**) to install **Dell Multi-Fan Controller** on HAOS / Supervised (`amd64` and `aarch64`).
+  - Includes **Home Assistant Ingress** sidebar Web UI support (no exposed ports required by default, optional `8080/tcp` for direct LAN / Prometheus scraping), automatic **Mosquitto broker** discovery via `services: [mqtt:want]`, `/addon_configs/.../servers.json` persistence, masked `env_vars` secret inputs for `IDRAC_PW_*` / tokens, and a built-in `demo_mode` toggle.
+- **Home Assistant Ingress & Subpath Reverse-Proxy Support (`src/web.rs`, `web/index.html`):**
+  - Updated `X-Frame-Options` to `SAMEORIGIN` so the embedded Web UI renders inside Home Assistant's Ingress iframe while still blocking cross-origin clickjacking.
+  - Switched all Web UI `fetch(...)` calls to relative path resolution (`API_BASE` / `apiUrl`), allowing seamless operation under `/api/hassio_ingress/<token>/` and reverse-proxy subpaths.
+- **Environment-Based MQTT Fallback & Demo-Mode MQTT (`src/config.rs`, `src/main.rs`, `src/web.rs`):**
+  - Added `mqtt_config_from_env` (`MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`, `MQTT_DISCOVERY_PREFIX`, `MQTT_TOPIC_PREFIX`, `MQTT_CLIENT_ID`, `MQTT_ALLOW_CONTROL`, `MQTT_ENABLED`) as an automatic fallback when `servers.json` omits `"mqtt"` and wired optional live MQTT publishing + `Fan Profile` override simulation into `--demo-ui`.
+- **Home Assistant Testing Guide (`docs/home-assistant-testing.md`):**
+  - Added a step-by-step guide covering local add-on smoke tests, simulated fleet MQTT testing, Ingress verification, and REST checks.
+
+### Fixed
+- **Home Assistant MQTT Auto-Discovery Hardening (`src/mqtt.rs`):**
+  - Added `"has_entity_name": true` to all auto-discovered entities for cleaner Home Assistant entity naming.
+  - Removed `device_class: "temperature"` from `CPU Socket Skew` so Imperial (`°F`) Home Assistant setups display the true temperature spread instead of converting a delta into an absolute Fahrenheit offset.
+  - Guarded per-fan `value_template` (`if value_json.fans is mapping else none`) and populated explicit `null`/`{}` keys in `MqttUpdate::Error` to prevent Jinja `UndefinedError` log spam during IPMI outages.
+  - Subscribed to Home Assistant's birth topic (`<discovery_prefix>/status`) to automatically re-publish availability, discovery configs, and latest server states whenever Home Assistant restarts.
+  - Immediately echoed updated `profile` state on incoming HA `select` Fan Profile commands so the Home Assistant UI updates right away instead of waiting for the next polling interval.
+- **Tests:** Expanded test suite to 103 Rust unit/integration tests and 8 Playwright Web UI E2E tests (including simulated HA Ingress subpath routing).
+
 ## [1.11.1] - 2026-12-13
 
 ### Added

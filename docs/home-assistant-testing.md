@@ -85,7 +85,7 @@ cargo run -- --demo-ui
 ### Installing on HAOS
 
 - **From GitHub (after pushing/tagging a release):**
-  Add `https://github.com/BlueBlock/dell-multi-fan-controller` under **Settings -> Add-ons -> Add-on Store -> `⋮` -> Repositories**, then install **Dell Multi-Fan Controller**.
+  Add `https://github.com/BlueBlock/dell-multi-fan-controller` under **Settings -> Apps** *(or **Add-ons** on older HA)* **-> App Store / Add-on Store -> `⋮` -> Repositories**, then install **Dell Multi-Fan Controller**.
 - **From a local unreleased branch (via HAOS `/addons` folder over Samba or SSH):**
   Copy `dell-multi-fan-controller/` into `/addons/local_dell_multi_fan_controller/`, adjust `build.yaml` if testing a locally pushed dev image, click **Check for updates** in the Add-on Store, and install from the **Local add-ons** section.
 

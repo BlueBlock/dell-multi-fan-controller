@@ -360,7 +360,7 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          version: "1.11.1",
+          version: "1.12.0",
           demo_mode: false,
           awaiting_config: true,
           config_path: "/app/config/servers.json",

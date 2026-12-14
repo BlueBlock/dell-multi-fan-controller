@@ -68,7 +68,7 @@ The single Rust binary embeds an offline, zero-CDN, strictly read-only Web UI on
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.11.1 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.12.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 # Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
@@ -101,7 +101,7 @@ scrape_configs:
 
 This repository is also a ready-to-use **Home Assistant Add-on Repository** ([repository.yaml](repository.yaml) + [dell-multi-fan-controller/](dell-multi-fan-controller/)):
 
-1. In Home Assistant, open **Settings -> Add-ons -> Add-on Store -> `⋮` -> Repositories** and add:
+1. In Home Assistant, open **Settings -> Apps** *(or **Add-ons** on older HA)* **-> App Store / Add-on Store -> `⋮` -> Repositories** and add:
    ```text
    https://github.com/BlueBlock/dell-multi-fan-controller
    ```
@@ -228,7 +228,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.11.1 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.12.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -292,7 +292,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.11.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.12.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -338,7 +338,7 @@ Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`,
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.11.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.12.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -372,8 +372,8 @@ networks:
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.11.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.11`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.12.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.12`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.11.1
+## 1.12.0
 
 - Initial Home Assistant Add-on packaging with Ingress Web UI support (`X-Frame-Options: SAMEORIGIN` and relative API paths).
 - Automatic Home Assistant Mosquitto MQTT service discovery (`services: mqtt:want`).
