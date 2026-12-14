@@ -13,7 +13,7 @@
   <Description>Manage custom temperature-to-fan curves across one or more Dell PowerEdge servers from a single ~25 MB Alpine container. On first launch without a servers.json file, the embedded Web UI opens in First-Time Setup mode on port 8080 with a starter configuration snippet and automatically begins fan control as soon as servers.json is saved in the mounted config directory.</Description>
   <Category>Tools:System Status:Stable</Category>
   <WebUI>http://[IP]:[PORT:8080]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/templates/dell-multi-fan-controller.xml</TemplateURL>
+  <TemplateURL>https://raw.githubusercontent.com/BlueBlock/unraid-ca-templates/main/templates/dell-multi-fan-controller.xml</TemplateURL>
   <Icon>https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/docs/images/icon.png</Icon>
   <Config Name="Web UI Port" Target="8080" Default="8080" Mode="tcp" Description="Built-in Web UI, Prometheus /metrics, and /healthz port" Type="Port" Display="always" Required="false" Mask="false">8080</Config>
   <Config Name="Config Directory" Target="/app/config" Default="/mnt/user/appdata/dell-multi-fan-controller/config" Mode="ro" Description="Directory containing servers.json (mounted read-only; controller auto-detects servers.json on first run)" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/dell-multi-fan-controller/config</Config>

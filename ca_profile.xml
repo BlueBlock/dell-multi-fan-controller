@@ -1,6 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<CommunityApplications>
-  <Profile>Maintainer of dell-multi-fan-controller, a lightweight single-container Rust + ipmitool fan controller for Dell PowerEdge iDRAC fleets with an embedded Web UI, Prometheus metrics, and Home Assistant MQTT Auto-Discovery.</Profile>
-  <Icon>https://raw.githubusercontent.com/BlueBlock/dell-multi-fan-controller/main/docs/images/icon.png</Icon>
-  <WebPage>https://github.com/BlueBlock/dell-multi-fan-controller</WebPage>
-</CommunityApplications>

@@ -401,10 +401,10 @@ flowchart TD
 
 See [config/servers.example.json](config/servers.example.json) for a concise quick-start config using `defaults` and `preset`, [config/servers.full.example.json](config/servers.full.example.json) for a full all-options showcase (linear curves, schedules, GPU/NVMe external sensors, per-fan zones, PID, local `-I open` IPMI, webhooks, MQTT, and HA), and [config/servers.schema.json](config/servers.schema.json) for IDE autocomplete/validation.
 
-Ready-to-use deployment templates live in `deploy/` and `templates/`:
+Ready-to-use deployment templates live in `deploy/`:
 - **Docker Compose:** [deploy/docker-compose.yml](deploy/docker-compose.yml) (uses built-in `--healthcheck` Docker `HEALTHCHECK`)
 - **TrueNAS SCALE (24.10+):** [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
-- **Unraid Community Applications:** [templates/dell-multi-fan-controller.xml](templates/dell-multi-fan-controller.xml) & [ca_profile.xml](ca_profile.xml) (runs as `nobody:users` `99:100`; mirrored at [deploy/unraid-template.xml](deploy/unraid-template.xml))
+- **Unraid Community Applications:** [BlueBlock/unraid-ca-templates](https://github.com/BlueBlock/unraid-ca-templates) (reference copy at [deploy/unraid-template.xml](deploy/unraid-template.xml), runs as `nobody:users` `99:100`)
 - **Grafana Dashboard:** [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)
 - **Bare-Metal Linux (`systemd`):** [deploy/dell-multi-fan-controller.service](deploy/dell-multi-fan-controller.service)
 - **Kubernetes / k3s:** [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml)
