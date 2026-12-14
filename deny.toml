@@ -4,8 +4,8 @@
 [advisories]
 # Fail on RUSTSEC security vulnerabilities and unmaintained crates.
 ignore = []
-# Surface yanked crates.io releases as warnings.
-yanked = "warn"
+# Fail CI immediately if any locked crates.io release is yanked (often an early compromise signal).
+yanked = "deny"
 
 [licenses]
 unused-allowed-license = "allow"

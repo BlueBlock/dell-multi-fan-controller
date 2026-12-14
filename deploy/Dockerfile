@@ -1,4 +1,4 @@
-FROM rust:1-alpine AS builder
+FROM rust:1-alpine@sha256:2f8c15e04967a212aa08ed42123f793030e0db65b3d5da840b54cc48ef4bd51b AS builder
 
 RUN apk add --no-cache musl-dev
 
@@ -9,7 +9,7 @@ COPY web ./web
 
 RUN cargo build --release --locked
 
-FROM alpine:3.25
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
 LABEL org.opencontainers.image.title="dell-multi-fan-controller" \
       org.opencontainers.image.description="Multi-server Dell PowerEdge iDRAC IPMI fan controller with embedded Web UI, Prometheus, and Home Assistant MQTT Auto-Discovery" \
