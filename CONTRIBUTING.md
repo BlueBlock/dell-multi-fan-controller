@@ -42,6 +42,8 @@ docker build -f deploy/Dockerfile -t dell-multi-fan-controller:local .
 docker run --rm dell-multi-fan-controller:local --version
 ```
 
+For testing the Unraid and TrueNAS SCALE packaging templates locally or in a VM, see [docs/nas-app-testing.md](docs/nas-app-testing.md).
+
 ---
 
 ## Codebase Layout
@@ -62,6 +64,7 @@ docker run --rm dell-multi-fan-controller:local --version
 | `tests/controller_tests.rs` | Unit and integration tests using an in-memory `MockIpmi` runner (no live iDRAC required). |
 | `deploy/Dockerfile` | Multi-stage `rust:1-alpine` -> `alpine:3.25` non-root (`appuser` UID 1000) multi-arch (`amd64`/`arm64`) image with `--healthcheck`. |
 | `deploy/docker-compose.yml` | Generic Docker Compose template for operators. |
+| `docs/nas-app-testing.md` | Guide for testing Unraid (`deploy/unraid-template.xml`) and TrueNAS SCALE (`deploy/truenas-scale/compose.yaml`) packaging locally and in VMs. |
 | `config/servers.example.json` | Sanitized RFC 5737 multi-host example config (validated in CI by `test_example_config_is_valid`). |
 | `COMPATIBILITY.md` | Community-tested PowerEdge / iDRAC matrix and third-party PCIe, NVMe, HBA, NIC, and GPU thermal notes. |
 
