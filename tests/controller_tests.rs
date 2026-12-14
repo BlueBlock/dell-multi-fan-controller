@@ -3932,6 +3932,18 @@ fn test_web_ui_html_avoids_5s_innerhtml_card_wipe_and_uses_incremental_history()
     assert!(html.contains("openOverrideModal"));
     assert!(html.contains("Diagnostics"));
     assert!(html.contains("exhaust_temp_c"));
+
+    // Theme contrast, undistorted responsive SVGs, HTTP clipboard fallback & a11y
+    assert!(html.contains("--accent-ink: #ffffff;"));
+    assert!(html.contains("--accent-border:"));
+    assert!(!html.contains("preserveAspectRatio=\"none\""));
+    assert!(html.contains("async function copyToClipboard("));
+    assert!(html.contains("prefers-reduced-motion: reduce"));
+    assert!(html.contains("e.key !== \"Escape\""));
+    assert!(html.contains("sandbox-band-head"));
+    assert!(html.contains("data-tbl-override"));
+    assert!(html.contains("data-curve-host"));
+    assert!(html.contains("chart-crosshair"));
 }
 
 #[test]

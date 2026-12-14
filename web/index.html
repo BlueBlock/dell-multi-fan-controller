@@ -20,24 +20,33 @@ html[data-theme="dark"] {
   --surface-2: #162036;
   --surface-3: #1e293b;
   --border: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.25);
+  --border-strong: rgba(148, 163, 184, 0.28);
   --text: #f1f5f9;
   --text-muted: #94a3b8;
-  --text-dim: #64748b;
+  --text-dim: #8294ad;
   --accent: #38bdf8;
+  --accent-ink: #031525;
   --accent-soft: rgba(56, 189, 248, 0.14);
+  --accent-border: rgba(56, 189, 248, 0.28);
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.14);
+  --ok-border: rgba(52, 211, 153, 0.28);
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.15);
+  --warn-border: rgba(251, 191, 36, 0.32);
   --crit: #fb7185;
   --crit-soft: rgba(251, 113, 133, 0.16);
+  --crit-border: rgba(251, 113, 133, 0.34);
   --purple: #a78bfa;
   --purple-soft: rgba(167, 139, 250, 0.14);
+  --purple-border: rgba(167, 139, 250, 0.28);
+  --card-crit-border: rgba(251, 113, 133, 0.48);
+  --card-warn-border: rgba(251, 191, 36, 0.42);
+  --backdrop: rgba(2, 6, 23, 0.72);
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-  --fan-track: rgba(148, 163, 184, 0.16);
+  --fan-track: rgba(148, 163, 184, 0.18);
   --fan-hub: #0f172a;
-  --chart-grid: rgba(148, 163, 184, 0.12);
+  --chart-grid: rgba(148, 163, 184, 0.14);
 }
 
 html[data-theme="light"] {
@@ -46,25 +55,34 @@ html[data-theme="light"] {
   --surface: #ffffff;
   --surface-2: #f8fafc;
   --surface-3: #e2e8f0;
-  --border: rgba(15, 23, 42, 0.1);
-  --border-strong: rgba(15, 23, 42, 0.2);
+  --border: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.22);
   --text: #0f172a;
   --text-muted: #475569;
-  --text-dim: #64748b;
-  --accent: #0284c7;
-  --accent-soft: rgba(2, 132, 199, 0.12);
-  --ok: #059669;
-  --ok-soft: rgba(5, 150, 105, 0.12);
-  --warn: #d97706;
+  --text-dim: #526074;
+  --accent: #0369a1;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(3, 105, 161, 0.11);
+  --accent-border: rgba(3, 105, 161, 0.34);
+  --ok: #047857;
+  --ok-soft: rgba(5, 150, 105, 0.11);
+  --ok-border: rgba(5, 150, 105, 0.34);
+  --warn: #b45309;
   --warn-soft: rgba(217, 119, 6, 0.12);
-  --crit: #e11d48;
-  --crit-soft: rgba(225, 29, 72, 0.12);
-  --purple: #7c3aed;
-  --purple-soft: rgba(124, 58, 237, 0.12);
+  --warn-border: rgba(217, 119, 6, 0.36);
+  --crit: #be123c;
+  --crit-soft: rgba(225, 29, 72, 0.11);
+  --crit-border: rgba(225, 29, 72, 0.36);
+  --purple: #6d28d9;
+  --purple-soft: rgba(124, 58, 237, 0.11);
+  --purple-border: rgba(124, 58, 237, 0.34);
+  --card-crit-border: rgba(225, 29, 72, 0.45);
+  --card-warn-border: rgba(217, 119, 6, 0.42);
+  --backdrop: rgba(15, 23, 42, 0.48);
   --shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
-  --fan-track: rgba(15, 23, 42, 0.1);
+  --fan-track: rgba(15, 23, 42, 0.11);
   --fan-hub: #ffffff;
-  --chart-grid: rgba(15, 23, 42, 0.08);
+  --chart-grid: rgba(15, 23, 42, 0.09);
 }
 
 * { box-sizing: border-box; }
@@ -107,12 +125,13 @@ body {
 }
 
 .brand-icon {
+  position: relative;
   width: 38px;
   height: 38px;
   padding: 0;
   border-radius: 10px;
   background: var(--accent-soft);
-  border: 1px solid rgba(56, 189, 248, 0.25);
+  border: 1px solid var(--accent-border);
   display: grid;
   place-items: center;
   color: var(--accent);
@@ -120,8 +139,42 @@ body {
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
+.brand-icon::after {
+  content: "";
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.brand-icon:hover::after,
+[data-animations="off"] .brand-icon::after {
+  opacity: 1;
+}
+
+[data-animations="off"] .brand-icon::after {
+  background: var(--warn);
+  border-color: var(--surface);
+}
+
 .brand-icon:hover { border-color: var(--accent); }
-.brand-icon:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.brand-icon:focus-visible,
+.btn:focus-visible,
+.range-pill:focus-visible,
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible,
+summary:focus-visible,
+.check-row input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 [data-animations="off"] .brand-icon {
   background: var(--surface-2);
@@ -196,12 +249,12 @@ body {
   font-family: var(--font-mono);
 }
 
-.badge-accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(56,189,248,0.22); }
-.badge-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(52,211,153,0.25); }
-.badge-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251,191,36,0.28); }
-.badge-crit { background: var(--crit-soft); color: var(--crit); border-color: rgba(251,113,133,0.3); }
-.badge-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(167,139,250,0.25); }
-.badge-muted { background: var(--surface-3); color: var(--text-muted); }
+.badge-accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.badge-ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }
+.badge-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+.badge-crit { background: var(--crit-soft); color: var(--crit); border-color: var(--crit-border); }
+.badge-purple { background: var(--purple-soft); color: var(--purple); border-color: var(--purple-border); }
+.badge-muted { background: var(--surface-3); color: var(--text-muted); border-color: var(--border); }
 
 .topbar-actions {
   display: flex;
@@ -232,10 +285,10 @@ body {
 
 .btn-primary {
   background: var(--accent);
-  color: #031525;
+  color: var(--accent-ink);
   border-color: transparent;
 }
-.btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+.btn-primary:hover { filter: brightness(1.08); background: var(--accent); color: var(--accent-ink); }
 .btn-sm { padding: 4px 9px; font-size: 0.74rem; }
 
 .warnings-banner {
@@ -258,9 +311,9 @@ body {
   border: 1px solid;
 }
 
-.alert-row.crit { background: var(--crit-soft); border-color: rgba(251, 113, 133, 0.35); color: var(--crit); }
-.alert-row.warn { background: var(--warn-soft); border-color: rgba(251, 191, 36, 0.35); color: var(--warn); }
-.alert-row.info { background: var(--accent-soft); border-color: rgba(56, 189, 248, 0.3); color: var(--accent); }
+.alert-row.crit { background: var(--crit-soft); border-color: var(--crit-border); color: var(--crit); }
+.alert-row.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+.alert-row.info { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 
 .kpi-grid {
   display: grid;
@@ -337,11 +390,17 @@ body {
   padding: 4px 10px;
   border-radius: 999px;
   cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.range-pill:hover:not(.active) {
+  background: var(--surface-2);
+  color: var(--text);
 }
 
 .range-pill.active {
   background: var(--accent);
-  color: #031525;
+  color: var(--accent-ink);
 }
 
 .servers-grid {
@@ -385,6 +444,7 @@ body {
 }
 
 .fleet-table tr:last-child td { border-bottom: none; }
+.fleet-table tbody tr:hover td { background: var(--surface-2); }
 
 .server-card {
   background: var(--surface);
@@ -397,8 +457,8 @@ body {
   gap: 16px;
 }
 
-.server-card.state-crit { border-color: rgba(251, 113, 133, 0.45); }
-.server-card.state-warn { border-color: rgba(251, 191, 36, 0.4); }
+.server-card.state-crit { border-color: var(--card-crit-border); }
+.server-card.state-warn { border-color: var(--card-warn-border); }
 
 .server-head {
   display: flex;
@@ -570,6 +630,7 @@ body {
   display: grid;
   grid-template-columns: 1fr 1.35fr;
   gap: 12px;
+  margin-top: auto;
 }
 
 .charts-row.single-chart { grid-template-columns: 1fr; }
@@ -598,21 +659,43 @@ body {
   pointer-events: none;
   background: var(--surface);
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  padding: 6px 9px;
+  border-radius: 9px;
+  padding: 7px 10px;
   font-size: 0.72rem;
   font-family: var(--font-mono);
   color: var(--text);
   box-shadow: var(--shadow);
-  white-space: nowrap;
-  z-index: 10;
+  line-height: 1.45;
+  max-width: min(260px, calc(100% - 12px));
+  z-index: 12;
   display: none;
+}
+
+.chart-tooltip .tip-head {
+  font-weight: 700;
+  color: var(--text);
+  margin-bottom: 3px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border);
+}
+
+.chart-tooltip .tip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.chart-tooltip .tip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
 .host-warnings {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
 }
 
 .host-warn-pill {
@@ -623,13 +706,81 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  line-height: 1.4;
 }
 
-.host-warn-pill.crit { background: var(--crit-soft); border-color: rgba(251,113,133,0.3); color: var(--crit); }
-.host-warn-pill.warn { background: var(--warn-soft); border-color: rgba(251,191,36,0.3); color: var(--warn); }
-.host-warn-pill.info { background: var(--surface-3); border-color: var(--border); color: var(--text-muted); }
-.host-warn-pill.hint { background: var(--accent-soft); border-color: rgba(56,189,248,0.28); color: var(--text); align-items: flex-start; line-height: 1.4; }
+.host-warn-pill.crit { background: var(--crit-soft); border-color: var(--crit-border); color: var(--crit); }
+.host-warn-pill.warn { background: var(--warn-soft); border-color: var(--warn-border); color: var(--warn); }
+.host-warn-pill.info { background: var(--surface-2); border-color: var(--border-strong); color: var(--text-muted); }
+.host-warn-pill.tip { background: var(--surface-2); border-color: var(--border-strong); border-left: 3px solid var(--accent); color: var(--text-muted); align-items: flex-start; }
+.host-warn-pill.tip strong { color: var(--accent); white-space: nowrap; }
+.host-warn-pill.hint { background: var(--accent-soft); border-color: var(--accent-border); color: var(--text); align-items: flex-start; line-height: 1.4; }
 .host-warn-pill.hint strong { color: var(--accent); white-space: nowrap; }
+
+.advisor-drawer {
+  font-size: 0.78rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--surface-2);
+  color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.advisor-drawer:hover {
+  border-color: var(--accent);
+}
+
+.advisor-drawer summary {
+  list-style: none;
+  padding: 7px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.advisor-drawer summary::-webkit-details-marker { display: none; }
+
+.advisor-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.advisor-chevron {
+  display: inline-block;
+  color: var(--accent);
+  font-size: 0.75rem;
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.advisor-drawer[open] .advisor-chevron {
+  transform: rotate(90deg);
+}
+
+.advisor-pill {
+  font-size: 0.68rem;
+  font-family: var(--font-mono);
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.advisor-body {
+  padding: 0 11px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+}
 
 .ext-sensors-row {
   display: flex;
@@ -673,7 +824,7 @@ body {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(2, 6, 23, 0.72);
+  background: var(--backdrop);
   backdrop-filter: blur(4px);
   display: none;
   align-items: center;
@@ -721,7 +872,7 @@ body {
   padding: 10px 14px;
   border-radius: var(--radius-sm);
   background: var(--ok-soft);
-  border: 1px solid rgba(52, 211, 153, 0.3);
+  border: 1px solid var(--ok-border);
   color: var(--ok);
   font-size: 0.81rem;
 }
@@ -771,9 +922,21 @@ body {
   flex-wrap: wrap;
 }
 
+.sandbox-band-head {
+  display: grid;
+  grid-template-columns: 1fr 1fr 72px;
+  gap: 8px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  padding: 2px 2px 0;
+}
+
 .sandbox-band-row {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: 1fr 1fr 72px;
   gap: 8px;
   align-items: center;
 }
@@ -801,6 +964,19 @@ body {
   .metrics-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .event-row { grid-template-columns: 1fr; gap: 4px; }
   .form-row, .form-row-3, .sandbox-stats { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 560px) {
+  .app-shell { padding: 12px 12px 36px; }
+  .topbar { padding: 12px 14px; gap: 12px; }
+  .server-card { padding: 14px; gap: 13px; }
+  .server-head { flex-wrap: wrap; }
+  .kpi-card { padding: 13px 14px; }
+  .kpi-value { font-size: 1.32rem; }
+  .fans-grid { grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 8px; }
+  .events-card { padding: 14px; }
+  .modal-backdrop { padding: 10px; }
+  .modal-head, .modal-body, .modal-foot { padding-left: 14px; padding-right: 14px; }
 }
 </style>
 </head>
@@ -1191,11 +1367,51 @@ body {
     return `Δ${dc}°`;
   }
 
+  function fmtTempDiff(dc) {
+    if (dc == null || !Number.isFinite(dc)) return "--";
+    if (tempUnit === "f") return `${Math.round((dc * 9) / 5)}°F`;
+    return `${dc}°C`;
+  }
+
+  function fmtSlope(cPerMin) {
+    if (cPerMin == null || !Number.isFinite(cPerMin)) return "";
+    const val = tempUnit === "f" ? (cPerMin * 9) / 5 : cPerMin;
+    const unit = tempUnit === "f" ? "°F/m" : "°C/m";
+    return `${val > 0 ? "+" : ""}${val.toFixed(1)}${unit}`;
+  }
+
+  async function copyToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      ta.style.pointerEvents = "none";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
   document.getElementById("btn-unit").addEventListener("click", () => {
     tempUnit = tempUnit === "c" ? "f" : "c";
     try { localStorage.setItem("dmfc-temp-unit", tempUnit); } catch (_) {}
     updateUnitButton();
     if (latestStatus) renderDashboard(latestStatus);
+    const sb = document.getElementById("sandbox-modal");
+    if (sb && sb.classList.contains("open")) refreshSandbox();
   });
 
   // Compact table / Cards view toggle
@@ -1220,11 +1436,16 @@ body {
     if (latestStatus) renderDashboard(latestStatus);
   });
 
-  // Fan animation toggle
+  // Fan animation toggle (honors OS prefers-reduced-motion if no explicit preference stored)
   const urlAnim = urlParams.get("anim");
+  const storedAnim = localStorage.getItem("dmfc-animations");
+  const prefersReducedMotion = typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const savedAnim = (urlAnim === "on" || urlAnim === "off")
     ? urlAnim
-    : (localStorage.getItem("dmfc-animations") || "on");
+    : (storedAnim === "on" || storedAnim === "off"
+        ? storedAnim
+        : (prefersReducedMotion ? "off" : "on"));
   applyAnimations(savedAnim, false);
 
   function applyAnimations(state, persist = true) {
@@ -1390,8 +1611,9 @@ body {
     if (nameEl) nameEl.textContent = fan.name;
   }
 
-  function renderCurveSvg(server, customBands = null, customInterp = null) {
-    const W = 320, H = 168, padL = 34, padR = 14, padT = 14, padB = 26;
+  function renderCurveSvg(server, customBands = null, customInterp = null, containerWidth = 0) {
+    const W = Math.max(210, Math.round(containerWidth || (customBands ? 680 : 250)));
+    const H = 168, padL = 34, padR = 12, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const isPid = !customBands && server.control_strategy === "pid" && server.pid_target_temp_c != null;
@@ -1402,7 +1624,16 @@ body {
     const y = p => padT + plotH - (Math.max(0, Math.min(100, p)) / 100) * plotH;
     const emergX = x(server.emergency_threshold_c);
     const gridYs = [0, 25, 50, 75, 100];
-    const gridTs = [30, 45, 60, 75];
+    const gridTicks = tempUnit === "f"
+      ? [80, 110, 140, 170]
+          .map(f => ({ tC: ((f - 32) * 5) / 9, label: `${f}°` }))
+          .filter(tk => tk.tC >= minT + 2 && tk.tC <= maxT - 2)
+      : [30, 45, 60, 75].map(c => ({ tC: c, label: `${c}°` }));
+
+    const emergW = Math.max(0, W - padR - emergX);
+    const emergLabel = emergW >= 34
+      ? `<text x="${(emergX + emergW / 2).toFixed(1)}" y="${padT + 10}" text-anchor="middle" fill="var(--crit)" font-size="8.5" font-weight="700" font-family="var(--font-mono)" opacity="0.9">${fmtTemp(server.emergency_threshold_c, false)}</text>`
+      : "";
 
     let liveMarker = "";
     if (server.cpu_temp_c != null) {
@@ -1415,6 +1646,10 @@ body {
         <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="4.2" fill="${col}" stroke="var(--surface)" stroke-width="1.8"/>`;
     }
 
+    const hoverNodes = `
+      <line class="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" style="display:none"/>
+      <circle class="chart-hover-dot" cx="0" cy="0" r="4" fill="var(--accent)" stroke="var(--surface)" stroke-width="1.6" style="display:none"/>`;
+
     if (isPid) {
       const tgt = server.pid_target_temp_c;
       const db = server.pid_deadband_c ?? 2;
@@ -1425,21 +1660,23 @@ body {
       const yMin = y(minP);
       const yMax = y(maxP);
       return `
-        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" data-w="${W}" data-h="${H}" data-padl="${padL}" data-padr="${padR}" data-padt="${padT}" data-padb="${padB}" data-mint="${minT}" data-maxt="${maxT}">
           ${gridYs.map(p => `
             <line x1="${padL}" y1="${y(p).toFixed(1)}" x2="${W - padR}" y2="${y(p).toFixed(1)}" stroke="var(--chart-grid)"/>
-            <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${p}%</text>
+            <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${p}%</text>
           `).join("")}
-          ${gridTs.map(t => `
-            <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
+          ${gridTicks.map(tk => `
+            <text x="${x(tk.tC).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${tk.label}</text>
           `).join("")}
-          <rect x="${emergX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - emergX).toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+          <rect x="${emergX.toFixed(1)}" y="${padT}" width="${emergW.toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+          ${emergLabel}
           <rect x="${dbX1.toFixed(1)}" y="${yMax.toFixed(1)}" width="${Math.max(2, dbX2 - dbX1).toFixed(1)}" height="${Math.max(2, yMin - yMax).toFixed(1)}" fill="var(--ok-soft)"/>
           <line x1="${x(tgt).toFixed(1)}" y1="${padT}" x2="${x(tgt).toFixed(1)}" y2="${padT + plotH}" stroke="var(--ok)" stroke-width="1.8" stroke-dasharray="4 2"/>
           <line x1="${padL}" y1="${yMin.toFixed(1)}" x2="${W - padR}" y2="${yMin.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="3 3" opacity="0.7"/>
           <line x1="${padL}" y1="${yMax.toFixed(1)}" x2="${W - padR}" y2="${yMax.toFixed(1)}" stroke="var(--purple)" stroke-dasharray="3 3" opacity="0.7"/>
           <line x1="${emergX.toFixed(1)}" y1="${padT}" x2="${emergX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--crit)" stroke-dasharray="4 3" stroke-width="1.2"/>
           ${liveMarker}
+          ${hoverNodes}
         </svg>`;
     }
 
@@ -1467,24 +1704,27 @@ body {
     const areaD = `${d} L ${x(maxT).toFixed(1)} ${y(0).toFixed(1)} L ${x(minT).toFixed(1)} ${y(0).toFixed(1)} Z`;
 
     return `
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" data-w="${W}" data-h="${H}" data-padl="${padL}" data-padr="${padR}" data-padt="${padT}" data-padb="${padB}" data-mint="${minT}" data-maxt="${maxT}">
         ${gridYs.map(p => `
           <line x1="${padL}" y1="${y(p).toFixed(1)}" x2="${W - padR}" y2="${y(p).toFixed(1)}" stroke="var(--chart-grid)"/>
-          <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${p}%</text>
+          <text x="${padL - 5}" y="${(y(p) + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${p}%</text>
         `).join("")}
-        ${gridTs.map(t => `
-          <text x="${x(t).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
+        ${gridTicks.map(tk => `
+          <text x="${x(tk.tC).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${tk.label}</text>
         `).join("")}
-        <rect x="${emergX.toFixed(1)}" y="${padT}" width="${Math.max(0, W - padR - emergX).toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+        <rect x="${emergX.toFixed(1)}" y="${padT}" width="${emergW.toFixed(1)}" height="${plotH}" fill="var(--crit-soft)"/>
+        ${emergLabel}
         <line x1="${emergX.toFixed(1)}" y1="${padT}" x2="${emergX.toFixed(1)}" y2="${padT + plotH}" stroke="var(--crit)" stroke-dasharray="4 3" stroke-width="1.2"/>
         <path d="${areaD}" fill="var(--accent-soft)"/>
         <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linejoin="round"/>
         ${liveMarker}
+        ${hoverNodes}
       </svg>`;
   }
 
-  function renderHistorySvgInner(points, monitorOnly = false) {
-    const W = monitorOnly ? 560 : 430, H = 168, padL = 34, padR = monitorOnly ? 38 : 34, padT = 14, padB = 26;
+  function renderHistorySvgInner(points, monitorOnly = false, containerWidth = 0) {
+    const W = Math.max(240, Math.round(containerWidth || (monitorOnly ? 600 : 340)));
+    const H = 168, padL = 34, padR = monitorOnly ? 38 : 34, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
@@ -1538,21 +1778,23 @@ body {
       : [0, 50, 100].map(p => ({ y: yP(p), label: `${p}%` }));
 
     return `
-      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <svg class="chart-svg" viewBox="0 0 ${W} ${H}" data-w="${W}" data-h="${H}" data-padl="${padL}" data-padr="${padR}" data-padt="${padT}" data-padb="${padB}" data-mint="${minT}" data-maxt="${maxT}">
         ${tTicks.map(t => `
           <line x1="${padL}" y1="${yT(t).toFixed(1)}" x2="${W - padR}" y2="${yT(t).toFixed(1)}" stroke="var(--chart-grid)"/>
-          <text x="${padL - 5}" y="${(yT(t) + 3).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="9" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
+          <text x="${padL - 5}" y="${(yT(t) + 3).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="9.5" font-family="var(--font-mono)">${fmtTemp(t, false)}</text>
         `).join("")}
         ${rightTicks.map(t => `
-          <text x="${W - padR + 5}" y="${(t.y + 3).toFixed(1)}" text-anchor="start" fill="var(--purple)" font-size="9" font-family="var(--font-mono)">${t.label}</text>
+          <text x="${W - padR + 5}" y="${(t.y + 3).toFixed(1)}" text-anchor="start" fill="var(--purple)" font-size="9.5" font-family="var(--font-mono)">${t.label}</text>
         `).join("")}
-        <text x="${padL}" y="${H - 7}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(firstTime)}</text>
-        <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(midTime)}</text>
-        <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(lastTime)}</text>
+        <text x="${padL}" y="${H - 7}" text-anchor="start" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${esc(firstTime)}</text>
+        <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 7}" text-anchor="middle" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${esc(midTime)}</text>
+        <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${esc(lastTime)}</text>
         ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
         ${exhaustPath ? `<path d="${exhaustPath}" fill="none" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="2 3" opacity="0.8"/>` : ""}
         ${rightPath ? `<path d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
         ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
+        <line class="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" style="display:none"/>
+        <circle class="chart-hover-dot" cx="0" cy="0" r="4" fill="var(--accent)" stroke="var(--surface)" stroke-width="1.6" style="display:none"/>
       </svg>`;
   }
 
@@ -1590,7 +1832,10 @@ body {
             <span data-slot="curve-title">Fan Curve</span>
             <span style="font-family:var(--font-mono)" data-slot="curve-sub"></span>
           </div>
-          <div data-slot="curve-svg"></div>
+          <div class="chart-wrap" data-curve-host="${server.index}">
+            <div data-slot="curve-svg"></div>
+            <div class="chart-tooltip"></div>
+          </div>
         </div>`}
         <div class="panel-box">
           <div class="panel-title">
@@ -1617,38 +1862,178 @@ body {
     const ovBtn = article.querySelector("[data-override-srv]");
     if (ovBtn) ovBtn.addEventListener("click", () => openOverrideModal(server.name));
 
+    const curveWrap = article.querySelector("[data-curve-host]");
+    if (curveWrap) {
+      const tip = curveWrap.querySelector(".chart-tooltip");
+      curveWrap.addEventListener("mousemove", (ev) => {
+        const srv = latestStatus && latestStatus.servers ? latestStatus.servers[server.index] : null;
+        const svg = curveWrap.querySelector("svg.chart-svg");
+        if (!srv || !svg || !tip) return;
+        const rect = svg.getBoundingClientRect();
+        const W = Number(svg.dataset.w) || rect.width || 250;
+        const H = Number(svg.dataset.h) || 168;
+        const padL = Number(svg.dataset.padl) || 34;
+        const padR = Number(svg.dataset.padr) || 12;
+        const padT = Number(svg.dataset.padt) || 14;
+        const padB = Number(svg.dataset.padb) || 26;
+        const minT = Number(svg.dataset.mint) || 25;
+        const maxT = Number(svg.dataset.maxt) || 85;
+        const plotW = Math.max(1, W - padL - padR);
+        const plotH = Math.max(1, H - padT - padB);
+        const svgX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
+        const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+        const tempC = Math.round(minT + rel * (maxT - minT));
+        const crossX = padL + rel * plotW;
+
+        const isEmerg = tempC >= srv.emergency_threshold_c;
+        const isPidSrv = srv.control_strategy === "pid" && srv.pid_target_temp_c != null;
+        let dutyText = "";
+        let dotY = null;
+
+        if (isEmerg) {
+          dutyText = "Emergency · Dell Auto";
+        } else if (isPidSrv) {
+          dutyText = `PID target ${fmtTemp(srv.pid_target_temp_c)} (${srv.pid_min_fan_pct}–${srv.pid_max_fan_pct}%)`;
+        } else {
+          const bands = srv.fan_curve || [];
+          if (bands.length) {
+            if (srv.curve_interpolation === "linear" && bands.length >= 2) {
+              let pct = bands[bands.length - 1].fan_pct;
+              if (tempC <= bands[0].temp_gte_c) pct = bands[0].fan_pct;
+              else {
+                for (let i = 0; i < bands.length - 1; i++) {
+                  const lo = bands[i], hi = bands[i + 1];
+                  if (tempC >= lo.temp_gte_c && tempC <= hi.temp_gte_c) {
+                    const f = (tempC - lo.temp_gte_c) / Math.max(1, hi.temp_gte_c - lo.temp_gte_c);
+                    pct = Math.round(lo.fan_pct + f * (hi.fan_pct - lo.fan_pct));
+                    break;
+                  }
+                }
+              }
+              dutyText = `Linear: ${pct}%`;
+              dotY = padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+            } else {
+              let bIdx = 0;
+              for (let i = 0; i < bands.length; i++) {
+                if (tempC >= bands[i].temp_gte_c) bIdx = i; else break;
+              }
+              const pct = bands[bIdx].fan_pct;
+              dutyText = `Band ${bIdx}: ${pct}% (≥${fmtTemp(bands[bIdx].temp_gte_c)})`;
+              dotY = padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+            }
+          }
+        }
+
+        const cross = svg.querySelector(".chart-crosshair");
+        if (cross) {
+          cross.setAttribute("x1", crossX.toFixed(1));
+          cross.setAttribute("x2", crossX.toFixed(1));
+          cross.style.display = "";
+        }
+        const dot = svg.querySelector(".chart-hover-dot");
+        if (dot) {
+          if (dotY != null) {
+            dot.setAttribute("cx", crossX.toFixed(1));
+            dot.setAttribute("cy", dotY.toFixed(1));
+            dot.setAttribute("fill", isEmerg ? "var(--crit)" : "var(--accent)");
+            dot.style.display = "";
+          } else {
+            dot.style.display = "none";
+          }
+        }
+
+        tip.style.display = "block";
+        tip.innerHTML = `<div class="tip-head">${fmtTemp(tempC)}</div><div>${esc(dutyText)}</div>`;
+        const wrapRect = curveWrap.getBoundingClientRect();
+        const rawX = ev.clientX - wrapRect.left;
+        const tipX = rawX + 12 + tip.offsetWidth > wrapRect.width - 6
+          ? Math.max(6, rawX - tip.offsetWidth - 12)
+          : Math.max(6, rawX + 12);
+        tip.style.left = `${tipX}px`;
+        tip.style.top = `8px`;
+      });
+      curveWrap.addEventListener("mouseleave", () => {
+        if (tip) tip.style.display = "none";
+        const cross = curveWrap.querySelector(".chart-crosshair");
+        const dot = curveWrap.querySelector(".chart-hover-dot");
+        if (cross) cross.style.display = "none";
+        if (dot) dot.style.display = "none";
+      });
+    }
+
     const histWrap = article.querySelector("[data-history-host]");
     if (histWrap) {
       const tip = histWrap.querySelector(".chart-tooltip");
       histWrap.addEventListener("mousemove", (ev) => {
         const monitorOnly = histWrap.getAttribute("data-monitor-only") === "1";
         const points = (historyCache[server.index] || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
-        if (!tip || points.length < 2) return;
-        const rect = histWrap.getBoundingClientRect();
-        const rel = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-        const p = points[Math.round(rel * (points.length - 1))];
+        const svg = histWrap.querySelector("svg.chart-svg");
+        if (!tip || !svg || points.length < 2) return;
+        const svgRect = svg.getBoundingClientRect();
+        const wrapRect = histWrap.getBoundingClientRect();
+        const W = Number(svg.dataset.w) || svgRect.width || 340;
+        const H = Number(svg.dataset.h) || 168;
+        const padL = Number(svg.dataset.padl) || 34;
+        const padR = Number(svg.dataset.padr) || (monitorOnly ? 38 : 34);
+        const padT = Number(svg.dataset.padt) || 14;
+        const padB = Number(svg.dataset.padb) || 26;
+        const minT = Number(svg.dataset.mint) || 20;
+        const maxT = Number(svg.dataset.maxt) || 80;
+        const plotW = Math.max(1, W - padL - padR);
+        const plotH = Math.max(1, H - padT - padB);
+        const svgX = ((ev.clientX - svgRect.left) / Math.max(1, svgRect.width)) * W;
+        const rel = Math.max(0, Math.min(1, (svgX - padL) / plotW));
+        const idx = Math.round(rel * (points.length - 1));
+        const p = points[idx];
         if (!p) return;
+
+        const crossX = padL + (idx / (points.length - 1)) * plotW;
+        const cross = svg.querySelector(".chart-crosshair");
+        if (cross) {
+          cross.setAttribute("x1", crossX.toFixed(1));
+          cross.setAttribute("x2", crossX.toFixed(1));
+          cross.style.display = "";
+        }
+        const dot = svg.querySelector(".chart-hover-dot");
+        if (dot) {
+          if (p.cpu_temp_c != null) {
+            const dotY = padT + plotH - ((p.cpu_temp_c - minT) / Math.max(1, maxT - minT)) * plotH;
+            dot.setAttribute("cx", crossX.toFixed(1));
+            dot.setAttribute("cy", dotY.toFixed(1));
+            dot.style.display = "";
+          } else {
+            dot.style.display = "none";
+          }
+        }
+
         tip.style.display = "block";
         const sockEntries = Object.entries(p.cpu_temps_c || {});
         const cpuTip = p.cpu_temp_c != null
-          ? (sockEntries.length >= 2
-              ? `CPU: ${fmtTemp(p.cpu_temp_c)} (${sockEntries.map(([k, v]) => `${esc(k)} ${fmtTemp(v, false)}`).join(" / ")})`
-              : `CPU: ${fmtTemp(p.cpu_temp_c)}`)
+          ? `<span class="tip-item"><span class="legend-dot" style="background:var(--accent);margin:0"></span>CPU ${fmtTemp(p.cpu_temp_c)}${sockEntries.length >= 2 ? ` (${sockEntries.map(([k, v]) => `${esc(k)} ${fmtTemp(v, false)}`).join("/")})` : ""}</span>`
           : null;
-        tip.innerHTML = [
-          `<strong>${esc(p.ts || "")}</strong>`,
+        const items = [
           cpuTip,
-          p.inlet_temp_c != null ? `Inlet: ${fmtTemp(p.inlet_temp_c)}` : null,
-          p.exhaust_temp_c != null ? `Exhaust: ${fmtTemp(p.exhaust_temp_c)}` : null,
-          p.fan_pct != null ? `Fan: ${p.fan_pct}%` : null,
-          p.max_fan_rpm != null ? `RPM: ${p.max_fan_rpm.toLocaleString()}` : null,
-          p.power_watts != null ? `${p.power_watts}W` : null,
-        ].filter(Boolean).join(" · ");
-        const tipX = Math.min(rect.width - tip.offsetWidth - 6, Math.max(6, ev.clientX - rect.left + 10));
+          p.inlet_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--ok);margin:0"></span>Inlet ${fmtTemp(p.inlet_temp_c)}</span>` : null,
+          p.exhaust_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--warn);margin:0"></span>Exh ${fmtTemp(p.exhaust_temp_c)}</span>` : null,
+          p.fan_pct != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--purple);margin:0"></span>Fan ${p.fan_pct}%</span>` : null,
+          p.max_fan_rpm != null ? `<span class="tip-item">RPM ${p.max_fan_rpm.toLocaleString()}</span>` : null,
+          p.power_watts != null ? `<span class="tip-item">${p.power_watts}W</span>` : null,
+        ].filter(Boolean).join("");
+        tip.innerHTML = `<div class="tip-head">${esc(p.ts || "")}</div><div class="tip-grid">${items}</div>`;
+        const rawX = ev.clientX - wrapRect.left;
+        const tipX = rawX + 12 + tip.offsetWidth > wrapRect.width - 6
+          ? Math.max(6, rawX - tip.offsetWidth - 12)
+          : Math.max(6, rawX + 12);
         tip.style.left = `${tipX}px`;
         tip.style.top = `8px`;
       });
-      histWrap.addEventListener("mouseleave", () => { if (tip) tip.style.display = "none"; });
+      histWrap.addEventListener("mouseleave", () => {
+        if (tip) tip.style.display = "none";
+        const cross = histWrap.querySelector(".chart-crosshair");
+        const dot = histWrap.querySelector(".chart-hover-dot");
+        if (cross) cross.style.display = "none";
+        if (dot) dot.style.display = "none";
+      });
     }
     return article;
   }
@@ -1688,7 +2073,7 @@ body {
           <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
         </div>`);
       if (server.tuning_suggestion) {
-        warnItems.push(`<div class="host-warn-pill info"><strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span></div>`);
+        warnItems.push(`<div class="host-warn-pill tip"><strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span></div>`);
       }
       const allHints = server.thermal_health_hints || [];
       const activeHints = allHints.filter(h => !isHintAcked(server.name, h));
@@ -1720,12 +2105,17 @@ body {
       if (server.curve_advice) {
         const isOpen = openAdvisorDetails.has(server.index) ? "open" : "";
         warnItems.push(`
-          <details class="host-warn-pill info" data-advisor-idx="${server.index}" ${isOpen} style="display:block;cursor:pointer">
-            <summary style="font-weight:600">Learned Curve Advisor (${server.curve_advice.samples} samples · click for backtest &amp; JSON)</summary>
-            <div style="margin-top:6px;line-height:1.45">${esc(server.curve_advice.summary)}</div>
-            <div style="margin-top:6px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              <code style="font-family:var(--font-mono);font-size:0.72rem;word-break:break-all">${esc(server.curve_advice.suggested_json)}</code>
-              <button type="button" class="btn btn-sm" data-copy-curve="${esc(server.curve_advice.suggested_json)}">Copy JSON</button>
+          <details class="advisor-drawer" data-advisor-idx="${server.index}" ${isOpen}>
+            <summary>
+              <span class="advisor-summary-left"><span class="advisor-chevron" aria-hidden="true">▸</span><span>Learned Curve Advisor (${server.curve_advice.samples} samples)</span></span>
+              <span class="advisor-pill">Backtest &amp; JSON</span>
+            </summary>
+            <div class="advisor-body">
+              <div style="margin-top:8px;line-height:1.45">${esc(server.curve_advice.summary)}</div>
+              <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <code style="font-family:var(--font-mono);font-size:0.72rem;word-break:break-all;color:var(--text)">${esc(server.curve_advice.suggested_json)}</code>
+                <button type="button" class="btn btn-sm" data-copy-curve="${esc(server.curve_advice.suggested_json)}">Copy JSON</button>
+              </div>
             </div>
           </details>`);
       }
@@ -1742,15 +2132,14 @@ body {
           });
         }
         warnContainer.querySelectorAll("[data-copy-curve]").forEach(btn => {
-          btn.addEventListener("click", (ev) => {
+          btn.addEventListener("click", async (ev) => {
             ev.stopPropagation();
             const text = btn.dataset.copyCurve || "";
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(text).then(() => {
-                const orig = btn.textContent;
-                btn.textContent = "Copied!";
-                setTimeout(() => { btn.textContent = orig; }, 1600);
-              }).catch(() => {});
+            const ok = await copyToClipboard(text);
+            if (ok) {
+              const orig = btn.textContent;
+              btn.textContent = "Copied!";
+              setTimeout(() => { btn.textContent = orig; }, 1600);
             }
           });
         });
@@ -1815,14 +2204,22 @@ body {
         ? (dwellLeft > 0 ? `Dwell ${dwellLeft}s left` : `Dwell ready`)
         : `Hold ${effDwell}s`;
 
-      const ambientLine = [
-        server.inlet_temp_c != null ? `Inlet ${fmtTemp(server.inlet_temp_c)}` : null,
-        server.exhaust_temp_c != null ? `Exhaust ${fmtTemp(server.exhaust_temp_c)}` : null,
-      ].filter(Boolean).join(" · ") || "No ambient sensors";
+      let ambientPrimary = fmtTemp(server.inlet_temp_c);
+      let ambientLine = "No ambient sensors";
+      if (server.inlet_temp_c != null && server.exhaust_temp_c != null) {
+        const riseC = server.exhaust_temp_c - server.inlet_temp_c;
+        const riseText = `${riseC >= 0 ? "+" : ""}${fmtTempDiff(riseC)} rise`;
+        ambientLine = `Exhaust ${fmtTemp(server.exhaust_temp_c)} · ${riseText}`;
+      } else if (server.inlet_temp_c != null) {
+        ambientLine = "Inlet sensor only";
+      } else if (server.exhaust_temp_c != null) {
+        ambientPrimary = fmtTemp(server.exhaust_temp_c);
+        ambientLine = "Exhaust sensor only";
+      }
 
       const cpuSocketEntries = Object.entries(server.cpu_temps_c || {});
       const cpuSocketsHtml = cpuSocketEntries.length >= 2
-        ? `<div class="socket-row" title="Individual CPU socket temperatures">${cpuSocketEntries.map(([k, v]) => `<span>${esc(k)} ${fmtTemp(v, false)}</span>`).join("")}${server.cpu_socket_skew_c != null ? `<span class="${server.cpu_socket_skew_c >= 10 ? "socket-skew-hi" : ""}">${fmtDelta(server.cpu_socket_skew_c)}</span>` : ""}</div>`
+        ? `<div class="socket-row" title="Individual CPU socket temperatures">${cpuSocketEntries.map(([k, v]) => `<span>${esc(k)} ${fmtTemp(v, false)}</span>`).join(" ")}${server.cpu_socket_skew_c != null ? ` <span class="${server.cpu_socket_skew_c >= 10 ? "socket-skew-hi" : ""}">${fmtDelta(server.cpu_socket_skew_c)}</span>` : ""}</div>`
         : "";
 
       const fanControlHtml = isMonitorOnly
@@ -1835,7 +2232,7 @@ body {
           ? `<div class="metric-box">
               <div class="label">PID Fan Duty</div>
               <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
-              <div class="sub">Target ${fmtTemp(server.pid_target_temp_c)} ±${server.pid_deadband_c ?? 2}° (${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%)</div>
+              <div class="sub">Target ${fmtTemp(server.pid_target_temp_c)} ±${fmtTempDiff(server.pid_deadband_c ?? 2)} (${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%)</div>
             </div>`
           : `<div class="metric-box">
               <div class="label">Target Fan Duty</div>
@@ -1852,7 +2249,7 @@ body {
         : `<div class="metric-box">
             <div class="label">Damping &amp; Guard</div>
             <div class="val" style="font-size:0.95rem;margin-top:5px">${esc(dwellText)}</div>
-            <div class="sub">Hyst -${effHyst}°C${server.adaptive_damping_level > 0 ? " (auto)" : ""} · ${server.max_fan_rpm_guard ? `Max ${server.max_fan_rpm_guard}` : "No RPM cap"}</div>
+            <div class="sub">Hyst -${fmtTempDiff(effHyst)}${server.adaptive_damping_level > 0 ? " (auto)" : ""} · ${server.max_fan_rpm_guard ? `Max ${server.max_fan_rpm_guard}` : "No RPM cap"}</div>
           </div>`;
 
       metricsEl.innerHTML = `
@@ -1860,13 +2257,13 @@ body {
           <div class="label">CPU Max Temp</div>
           <div class="val" style="color:${tCol}">${fmtTemp(server.cpu_temp_c)}</div>
           ${cpuSocketsHtml}
-          <div class="sub">${isMonitorOnly ? "Alert" : "Emerg"} ${fmtTemp(server.emergency_threshold_c)}${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${(server.temp_slope_c_per_min > 0 ? "+" : "")}${Number(server.temp_slope_c_per_min).toFixed(1)}°C/m` : ""}</div>
+          <div class="sub">${isMonitorOnly ? "Alert" : "Emerg"} ${fmtTemp(server.emergency_threshold_c)}${Math.abs(server.temp_slope_c_per_min || 0) >= 0.5 ? ` · ${fmtSlope(server.temp_slope_c_per_min)}` : ""}</div>
           <div class="temp-bar"><div style="width:${tempPct}%;background:${tCol}"></div></div>
         </div>
         ${fanControlHtml}
         <div class="metric-box">
           <div class="label">Ambient Air</div>
-          <div class="val" style="font-size:0.98rem;margin-top:5px">${fmtTemp(server.inlet_temp_c)}</div>
+          <div class="val" style="font-size:0.98rem;margin-top:5px">${ambientPrimary}</div>
           <div class="sub">${esc(ambientLine)}</div>
         </div>
         ${dampingHtml}`;
@@ -1897,24 +2294,25 @@ body {
       }
     }
 
-    // Curve & History SVGs
+    // Curve & History SVGs (matched to rendered container width to avoid aspect-ratio distortion)
     if (!isMonitorOnly) {
       const curveTitle = article.querySelector('[data-slot="curve-title"]');
       const curveSub = article.querySelector('[data-slot="curve-sub"]');
       const curveSvg = article.querySelector('[data-slot="curve-svg"]');
       if (curveTitle) curveTitle.textContent = isPid ? "PID Envelope" : (server.curve_interpolation === "linear" ? "Linear Curve" : "Fan Curve");
       if (curveSub) curveSub.textContent = isPid ? `${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%` : `${(server.fan_curve || []).length} bands`;
-      if (curveSvg) curveSvg.innerHTML = renderCurveSvg(server);
+      if (curveSvg) curveSvg.innerHTML = renderCurveSvg(server, null, null, curveSvg.clientWidth);
     }
     const histTitle = article.querySelector('[data-slot="hist-title"]');
     if (histTitle) histTitle.textContent = `History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})`;
     const histSvg = article.querySelector('[data-slot="hist-svg"]');
-    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(historyCache[server.index] || [], isMonitorOnly);
+    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(historyCache[server.index] || [], isMonitorOnly, histSvg.clientWidth);
   }
 
   function renderFleetTable(data) {
     const tbody = document.getElementById("fleet-table-body");
     if (!tbody) return;
+    const controlEnabled = Boolean(data.web_ui_control_enabled);
     tbody.innerHTML = (data.servers || []).map(s => {
       const isMon = Boolean(s.monitor_only || s.mode === "monitor-only");
       const unacked = (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h));
@@ -1931,6 +2329,7 @@ body {
         <td>${s.power_watts != null ? `${s.power_watts} W` : "--"}</td>
         <td>
           ${!isMon ? `<button class="btn btn-sm" data-tbl-sandbox="${s.index}">Sandbox</button>` : ""}
+          ${!isMon && controlEnabled ? `<button class="btn btn-sm" data-tbl-override="${esc(s.name)}">Override</button>` : ""}
           <button class="btn btn-sm" data-tbl-probe="${s.index}">Probe</button>
         </td>
       </tr>`;
@@ -1940,6 +2339,9 @@ body {
     });
     tbody.querySelectorAll("[data-tbl-sandbox]").forEach(b => {
       b.addEventListener("click", () => openSandboxModal(Number(b.getAttribute("data-tbl-sandbox"))));
+    });
+    tbody.querySelectorAll("[data-tbl-override]").forEach(b => {
+      b.addEventListener("click", () => openOverrideModal(b.getAttribute("data-tbl-override") || ""));
     });
   }
 
@@ -2225,7 +2627,8 @@ body {
     const interp = document.getElementById("sb-interp").value || "step";
     const sorted = sandboxBands.slice().sort((a, b) => a.temp_gte_c - b.temp_gte_c);
 
-    document.getElementById("sb-curve-svg").innerHTML = renderCurveSvg(srv, sorted, interp);
+    const sbSvgEl = document.getElementById("sb-curve-svg");
+    sbSvgEl.innerHTML = renderCurveSvg(srv, sorted, interp, sbSvgEl.clientWidth);
     const pts = historyCache[sandboxHostIdx] || [];
     const curStats = simulateCurveReplay(srv.fan_curve || [], pts, srv.hysteresis_down_c, srv.min_step_hold_seconds, srv.curve_interpolation || "step");
     const simStats = simulateCurveReplay(sorted, pts, hyst, dwell, interp);
@@ -2246,7 +2649,8 @@ body {
 
   function renderSandboxBandRows() {
     const list = document.getElementById("sb-bands-list");
-    list.innerHTML = sandboxBands.map((b, i) => `
+    const header = `<div class="sandbox-band-head"><span>CPU Temp ≥ (°C)</span><span>Fan Duty (%)</span><span></span></div>`;
+    list.innerHTML = header + sandboxBands.map((b, i) => `
       <div class="sandbox-band-row">
         <input class="input" type="number" data-sb-temp="${i}" value="${b.temp_gte_c}" aria-label="Band ${i} temp °C">
         <input class="input" type="number" min="1" max="100" data-sb-pct="${i}" value="${b.fan_pct}" aria-label="Band ${i} fan %">
@@ -2275,9 +2679,20 @@ body {
     });
   }
 
+  let lastFocusedTrigger = null;
+  function closeModalEl(el) {
+    if (!el || !el.classList.contains("open")) return;
+    el.classList.remove("open");
+    if (lastFocusedTrigger && typeof lastFocusedTrigger.focus === "function") {
+      lastFocusedTrigger.focus();
+      lastFocusedTrigger = null;
+    }
+  }
+
   function openSandboxModal(hostIdx) {
     const srv = latestStatus && latestStatus.servers ? latestStatus.servers[hostIdx] : null;
     if (!srv) return;
+    lastFocusedTrigger = document.activeElement;
     sandboxHostIdx = hostIdx;
     sandboxBands = (srv.fan_curve || [{ temp_gte_c: 0, fan_pct: 15 }]).map(b => ({ temp_gte_c: b.temp_gte_c, fan_pct: b.fan_pct }));
     document.getElementById("sandbox-title").textContent = `Curve Sandbox — ${srv.name}`;
@@ -2285,12 +2700,14 @@ body {
     document.getElementById("sb-dwell").value = srv.min_step_hold_seconds;
     document.getElementById("sb-interp").value = srv.curve_interpolation || "step";
     renderSandboxBandRows();
-    refreshSandbox();
     sbModal.classList.add("open");
+    refreshSandbox();
+    const closeBtn = document.getElementById("btn-close-sandbox");
+    if (closeBtn) closeBtn.focus();
   }
 
-  document.getElementById("btn-close-sandbox").addEventListener("click", () => sbModal.classList.remove("open"));
-  sbModal.addEventListener("click", (e) => { if (e.target === sbModal) sbModal.classList.remove("open"); });
+  document.getElementById("btn-close-sandbox").addEventListener("click", () => closeModalEl(sbModal));
+  sbModal.addEventListener("click", (e) => { if (e.target === sbModal) closeModalEl(sbModal); });
   document.getElementById("sb-hyst").addEventListener("input", refreshSandbox);
   document.getElementById("sb-dwell").addEventListener("input", refreshSandbox);
   document.getElementById("sb-interp").addEventListener("change", refreshSandbox);
@@ -2302,24 +2719,27 @@ body {
   });
   document.getElementById("sb-copy-json").addEventListener("click", async () => {
     const txt = document.getElementById("sb-json-out").value;
-    try {
-      await navigator.clipboard.writeText(txt);
-      document.getElementById("sb-status").textContent = "Copied servers.json snippet to clipboard.";
-    } catch (_) {}
+    const ok = await copyToClipboard(txt);
+    document.getElementById("sb-status").textContent = ok
+      ? "Copied servers.json snippet to clipboard."
+      : "Copy failed — select and copy the JSON snippet manually.";
   });
 
   // --- Opt-In Token-Gated Override Modal ---
   const ovModal = document.getElementById("override-modal");
   function openOverrideModal(serverName) {
+    lastFocusedTrigger = document.activeElement;
     overrideTargetServer = serverName;
     document.getElementById("override-title").textContent = `Temporary Override — ${serverName}`;
     document.getElementById("ov-token").value = sessionStorage.getItem("dmfc-ctrl-token") || "";
     document.getElementById("ov-ttl").value = (latestStatus && latestStatus.override_ttl_minutes) || 120;
     document.getElementById("ov-status").textContent = "";
     ovModal.classList.add("open");
+    const tokenInp = document.getElementById("ov-token");
+    if (tokenInp) tokenInp.focus();
   }
-  document.getElementById("btn-close-override").addEventListener("click", () => ovModal.classList.remove("open"));
-  ovModal.addEventListener("click", (e) => { if (e.target === ovModal) ovModal.classList.remove("open"); });
+  document.getElementById("btn-close-override").addEventListener("click", () => closeModalEl(ovModal));
+  ovModal.addEventListener("click", (e) => { if (e.target === ovModal) closeModalEl(ovModal); });
   document.getElementById("btn-apply-override").addEventListener("click", async () => {
     const token = document.getElementById("ov-token").value.trim();
     const profile = document.getElementById("ov-profile").value;
@@ -2336,7 +2756,7 @@ body {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       statusEl.textContent = `Applied '${data.profile}' for ${overrideTargetServer}.`;
-      setTimeout(() => { ovModal.classList.remove("open"); refreshAll(false); }, 600);
+      setTimeout(() => { closeModalEl(ovModal); refreshAll(false); }, 600);
     } catch (err) {
       statusEl.textContent = `Error: ${err.message}`;
     }
@@ -2364,11 +2784,14 @@ body {
   }
 
   function openReportModal(mode = "probe", hostIndex = null) {
+    lastFocusedTrigger = document.activeElement;
     setReportMode(mode);
     if (hostIndex != null) document.getElementById("probe-host-select").value = String(hostIndex);
     approveChk.checked = false;
     updateSubmitEnabled();
     modal.classList.add("open");
+    const closeBtn = document.getElementById("btn-close-modal");
+    if (closeBtn) closeBtn.focus();
     generateReport();
   }
 
@@ -2404,21 +2827,33 @@ body {
   }
 
   document.getElementById("btn-contribute").addEventListener("click", () => openReportModal("probe"));
-  document.getElementById("btn-close-modal").addEventListener("click", () => modal.classList.remove("open"));
-  modal.addEventListener("click", (e) => { if (e.target === modal) modal.classList.remove("open"); });
+  document.getElementById("btn-close-modal").addEventListener("click", () => closeModalEl(modal));
+  modal.addEventListener("click", (e) => { if (e.target === modal) closeModalEl(modal); });
   document.getElementById("tab-probe").addEventListener("click", () => { setReportMode("probe"); generateReport(); });
   document.getElementById("tab-summary").addEventListener("click", () => { setReportMode("summary"); generateReport(); });
   document.getElementById("btn-generate-report").addEventListener("click", generateReport);
 
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (modal.classList.contains("open")) closeModalEl(modal);
+    else if (sbModal.classList.contains("open")) closeModalEl(sbModal);
+    else if (ovModal.classList.contains("open")) closeModalEl(ovModal);
+  });
+
+  let resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      if (latestStatus) renderDashboard(latestStatus);
+      if (sbModal.classList.contains("open")) refreshSandbox();
+    }, 120);
+  });
+
   document.getElementById("btn-copy-md").addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(mdArea.value);
-      modalStatus.textContent = "Copied scrubbed Markdown to clipboard.";
-    } catch {
-      mdArea.select();
-      document.execCommand("copy");
-      modalStatus.textContent = "Copied scrubbed Markdown to clipboard.";
-    }
+    const ok = await copyToClipboard(mdArea.value);
+    modalStatus.textContent = ok
+      ? "Copied scrubbed Markdown to clipboard."
+      : "Copy failed — select and copy the Markdown manually.";
   });
 
   btnOpenGh.addEventListener("click", async () => {
@@ -2438,7 +2873,7 @@ body {
       if (markdown.length <= 5000) {
         params.set("probe_output", markdown);
       } else {
-        try { await navigator.clipboard.writeText(markdown); } catch {}
+        await copyToClipboard(markdown);
         params.set("probe_output", "Report was copied to your clipboard because it exceeded URL length limits — press Ctrl+V / Cmd+V here.");
         modalStatus.textContent = "Full report copied to clipboard; paste it in the GitHub issue form.";
       }
@@ -2447,7 +2882,7 @@ body {
       if (markdown.length <= 5000) {
         params.set("body", markdown);
       } else {
-        try { await navigator.clipboard.writeText(markdown); } catch {}
+        await copyToClipboard(markdown);
         params.set("body", "Summary was copied to your clipboard — press Ctrl+V / Cmd+V here.");
         modalStatus.textContent = "Full summary copied to clipboard; paste it in the GitHub issue form.";
       }

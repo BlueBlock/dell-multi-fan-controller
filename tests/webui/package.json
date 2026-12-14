@@ -1,0 +1,15 @@
+{
+  "name": "dell-multi-fan-controller-webui-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Portable Playwright Web UI end-to-end test suite for dell-multi-fan-controller (--demo-ui)",
+  "type": "module",
+  "scripts": {
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "screenshots": "node capture-screenshots.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}
