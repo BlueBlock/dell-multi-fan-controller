@@ -5981,8 +5981,7 @@ ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
                 "idrac_host": "192.0.2.10",
                 "admin_username": "root",
                 "admin_password": "SuperSecretRootPassword!",
-                "new_username": "dmfc-fanctrl",
-                "privilege_level": "operator"
+                "new_username": "dmfc-fanctrl"
             })
             .to_string(),
         ),
@@ -5995,7 +5994,8 @@ ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["slot"], 3);
     assert_eq!(parsed["username"], "dmfc-fanctrl");
-    assert_eq!(parsed["privilege_level"], "operator");
+    // Omitted privilege_level defaults to administrator (required by Dell iDRAC for OEM 0x30).
+    assert_eq!(parsed["privilege_level"], "administrator");
     assert_eq!(parsed["root_discarded"], true);
     assert_eq!(parsed["probe"]["model"], "PowerEdge R730xd");
     assert_eq!(parsed["probe"]["pcie_response_enabled"], true);
@@ -6024,7 +6024,7 @@ ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
                     "ipmi_interface": "lanplus",
                     "idrac_host": "192.0.2.10",
                     "idrac_username": "dmfc-fanctrl",
-                    "ipmi_privilege_level": "operator",
+                    "ipmi_privilege_level": "administrator",
                     "password_mode": "staged_secret",
                     "preset": "quiet-2u"
                 }]
@@ -6040,6 +6040,6 @@ ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
     assert_eq!(loaded[0].idrac_password.expose(), stored_pw);
     assert_eq!(
         loaded[0].ipmi_privilege_level,
-        Some(IpmiPrivilegeLevel::Operator)
+        Some(IpmiPrivilegeLevel::Administrator)
     );
 }

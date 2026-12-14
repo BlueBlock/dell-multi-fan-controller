@@ -4,6 +4,22 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.1] - 2026-12-14
+
+### Fixed
+- **Dell iDRAC OEM `0x30` Provisioning Privilege Default (`src/web.rs`, `web/index.html`):**
+  - Live verification on Dell PowerEdge R630 (iDRAC8 `2.86`) confirmed that while standard read-only IPMI (`mc info`, `fru`, `sdr`, `chassis power status`) works cleanly at `-L USER` and `-L OPERATOR`, Dell OEM NetFn `0x30` raw commands (`0x30 0x30` manual fan control and `0x30 0xce` PCIe query) require `ADMINISTRATOR` privilege.
+  - Updated **Auto-Create Dedicated Account** (in both the First-Run Setup Wizard and Settings Server Editor) to default to an isolated dedicated `ADMINISTRATOR` account (`dmfc-fanctrl`, unique 20-char random password, `root` still discarded immediately) for active fan control, and automatically switch to read-only `USER` privilege when `monitor_only` is checked.
+- **Graceful HTTP Worker Drain on Setup-to-Active Handoff (`src/web.rs`):**
+  - `spawn_web_server` now drains in-flight HTTP workers (up to `1s`) before exiting on stop so `POST /api/wizard/complete` always flushes its `200 OK` JSON response cleanly before releasing port `8080` to the active controller.
+
+### Security
+- **Supply-Chain Hardening (`deploy/Dockerfile`, `deny.toml`, `.github/workflows/ci.yml`, `SECURITY.md`):**
+  - Removed unattended Dependabot auto-merge (`.github/workflows/dependabot-automerge.yml`) so all dependency PRs require manual human diff review after the 7-day cooldown.
+  - Pinned Docker base images (`rust:1-alpine`, `alpine:3.25`) to immutable multi-arch `@sha256:` OCI digests.
+  - Upgraded `deny.toml` `yanked` policy from `warn` to `deny` and switched CI Playwright installs to `npm ci --ignore-scripts`.
+  - Added SHA-pinned Trivy image vulnerability & secret scanning gate (`HIGH`/`CRITICAL`) in read-only CI and SBOM + SLSA Build Provenance attestations (`actions/attest-build-provenance`) on GHCR releases.
+
 ## [1.13.0] - 2026-12-14
 
 ### Added

@@ -1314,9 +1314,9 @@ summary:focus-visible,
             <div class="field-group">
               <label for="wiz-prov-priv">IPMI Privilege Level (<code>-L</code>)</label>
               <select class="select" id="wiz-prov-priv">
-                <option value="operator">OPERATOR (Recommended for fan control)</option>
-                <option value="user">USER / Read-Only (Best for iDRAC9/10 monitor_only)</option>
-                <option value="administrator">ADMINISTRATOR (If firmware blocks raw 0x30 at Operator)</option>
+                <option value="administrator">ADMINISTRATOR (Required by Dell iDRAC for active 0x30 fan control)</option>
+                <option value="user">USER / Read-Only (Recommended for monitor_only servers)</option>
+                <option value="operator">OPERATOR (Read-only on iDRAC7/8; OEM 0x30 requires Admin)</option>
               </select>
             </div>
             <div class="field-group" style="justify-content:flex-end">
@@ -1743,9 +1743,9 @@ summary:focus-visible,
                 <div class="field-group">
                   <label for="ed-prov-priv">IPMI Privilege Level (<code>-L</code>)</label>
                   <select class="select" id="ed-prov-priv">
-                    <option value="operator">OPERATOR (Recommended for fan control)</option>
-                    <option value="user">USER / Read-Only (Best for iDRAC9/10 monitor_only)</option>
-                    <option value="administrator">ADMINISTRATOR (If firmware blocks raw 0x30 at Operator)</option>
+                    <option value="administrator">ADMINISTRATOR (Required by Dell iDRAC for active 0x30 fan control)</option>
+                    <option value="user">USER / Read-Only (Recommended for monitor_only servers)</option>
+                    <option value="operator">OPERATOR (Read-only on iDRAC7/8; OEM 0x30 requires Admin)</option>
                   </select>
                 </div>
                 <div class="field-group" style="justify-content:flex-end">
@@ -3638,6 +3638,11 @@ summary:focus-visible,
   document.getElementById("wiz-srv-iface")?.addEventListener("change", toggleWizIfaceFields);
   document.getElementById("wiz-srv-pw-mode")?.addEventListener("change", toggleWizIfaceFields);
 
+  document.getElementById("wiz-srv-monitor")?.addEventListener("change", (e) => {
+    const sel = document.getElementById("wiz-prov-priv");
+    if (sel && sel.value !== "operator") sel.value = e.target.checked ? "user" : "administrator";
+  });
+
   document.getElementById("btn-wiz-provision")?.addEventListener("click", async () => {
     const box = document.getElementById("wiz-probe-result");
     const srvName = (document.getElementById("wiz-srv-name")?.value || "").trim();
@@ -3645,7 +3650,7 @@ summary:focus-visible,
     const adminUser = (document.getElementById("wiz-prov-admin-user")?.value || "root").trim();
     const adminPw = document.getElementById("wiz-prov-admin-pw")?.value || "";
     const newUser = (document.getElementById("wiz-prov-new-user")?.value || "dmfc-fanctrl").trim();
-    const privLevel = document.getElementById("wiz-prov-priv")?.value || "operator";
+    const privLevel = document.getElementById("wiz-prov-priv")?.value || "administrator";
     if (!srvName || !host || !adminPw) {
       if (box) { box.classList.add("visible"); box.innerHTML = `<span style="color:var(--crit)">Enter Server Name, iDRAC Host, and temporary Admin Password first.</span>`; }
       return;
@@ -4021,6 +4026,11 @@ summary:focus-visible,
     document.getElementById("set-server-editor").style.display = "none";
   });
 
+  document.getElementById("ed-monitor")?.addEventListener("change", (e) => {
+    const sel = document.getElementById("ed-prov-priv");
+    if (sel && sel.value !== "operator") sel.value = e.target.checked ? "user" : "administrator";
+  });
+
   document.getElementById("btn-ed-provision")?.addEventListener("click", async () => {
     setSettingsError("");
     const box = document.getElementById("ed-probe-result");
@@ -4029,7 +4039,7 @@ summary:focus-visible,
     const adminUser = (document.getElementById("ed-prov-admin-user")?.value || "root").trim();
     const adminPw = document.getElementById("ed-prov-admin-pw")?.value || "";
     const newUser = (document.getElementById("ed-prov-new-user")?.value || "dmfc-fanctrl").trim();
-    const privLevel = document.getElementById("ed-prov-priv")?.value || "operator";
+    const privLevel = document.getElementById("ed-prov-priv")?.value || "administrator";
     if (!srvName || !host || !adminPw) {
       box.classList.add("visible");
       box.innerHTML = `<span style="color:var(--crit)">Enter Server Name, iDRAC Host, and temporary Admin Password first.</span>`;

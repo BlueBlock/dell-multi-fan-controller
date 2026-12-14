@@ -30,7 +30,7 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
 - **Optional Hot-Standby High Availability (`ha`):** Run a zero-dependency active-standby pair across two hosts using built-in HTTP `/healthz` peer monitoring (`0` IPMI writes while standing by, automatic failover after `90s`, clean failback without stomping Primary, and shared `servers.json` via `HA_ROLE` / `HA_PRIMARY_URL`).
 - **Real-world fleet resilience & mixed-generation monitoring:** Skips powered-off hosts without error spam, supports per-server read-only `"monitor_only": true` mode for newer iDRAC9 (`>= 3.34`) / iDRAC10 hosts (0 IPMI writes, full Web UI / Prometheus / MQTT / alert telemetry), immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
-- **Interactive First-Time Setup Wizard, Settings UI & Auto-Created Least-Privilege iDRAC Accounts:** When `/app/config` is mounted read-write (default on Unraid, TrueNAS SCALE, and Home Assistant Add-on), boot with **zero passwords in YAML/XML** and configure your entire fleet in the browser — claim the one-time setup token from container logs (or auto-authenticate via verified Home Assistant Ingress), enter each server's `root` password once to automatically create a dedicated least-privilege iDRAC IPMI user (`OPERATOR` or `USER`, unique 20-character random password via `ipmitool shell` stdin) and immediately discard `root`, test & auto-detect presets, and live-reload servers anytime with zero container restart. Read-only `:ro` Docker/Kubernetes mounts remain strictly read-only.
+- **Interactive First-Time Setup Wizard, Settings UI & Auto-Created Dedicated iDRAC Accounts:** When `/app/config` is mounted read-write (default on Unraid, TrueNAS SCALE, and Home Assistant Add-on), boot with **zero passwords in YAML/XML** and configure your entire fleet in the browser — claim the one-time setup token from container logs (or auto-authenticate via verified Home Assistant Ingress), enter each server's `root` password once to automatically create an isolated dedicated iDRAC IPMI user (`ADMINISTRATOR` for active Dell OEM `0x30 0x30` fan control, or read-only `USER` for `monitor_only` servers, with a unique 20-character random password via `ipmitool shell` stdin) and immediately discard `root`, test & auto-detect presets, and live-reload servers anytime with zero container restart. Read-only `:ro` Docker/Kubernetes mounts remain strictly read-only.
 - **Hardened write-only credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), keeps stored credentials **strictly write-only** (never returned in HTML/JSON/logs/metrics) inside `0600` `.secrets/` files with optional `DMFC_MASTER_KEY` ChaCha20-Poly1305 encryption at rest, defends against Host-Swap credential exfiltration, and still supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
 ---
@@ -69,7 +69,7 @@ The single Rust binary embeds an offline, zero-CDN Web UI on port **`8080`** (en
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.13.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.13.1 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 # Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
@@ -229,7 +229,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.13.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.13.1 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -269,7 +269,7 @@ Mount `/app/config` read-write (`:rw`) with no `servers.json` and zero passwords
 2. Open `http://<host-ip>:8080` (or **Open Web UI** in Home Assistant Ingress).
 3. **Standalone Docker / Unraid / TrueNAS:** Grab the one-time `First-Run Admin Setup Token` printed in container logs and set your Admin password. *(Home Assistant Ingress auto-authenticates via verified Supervisor proxy headers.)*
 4. Add each Dell PowerEdge server:
-   - **Recommended — Auto-Create Dedicated Account:** Enter the server's iDRAC IP and `root` password once. The controller creates a dedicated least-privilege IPMI user (e.g. `fanctl` at `OPERATOR` or `USER` privilege) with a unique 20-character random password via `ipmitool shell` over stdin, stores it **write-only** in `.secrets/<server>` (`0600`, encrypted with ChaCha20-Poly1305 when `DMFC_MASTER_KEY` is set), verifies connectivity, and immediately discards `root`.
+   - **Recommended — Auto-Create Dedicated Account:** Enter the server's iDRAC IP and `root` password once. The controller creates an isolated dedicated IPMI user (`dmfc-fanctrl`, `ADMINISTRATOR` as required by Dell iDRAC for OEM `0x30 0x30` fan writes or read-only `USER` for `monitor_only` servers) with a unique 20-character random password via `ipmitool shell` over stdin, stores it **write-only** in `.secrets/<server>` (`0600`, encrypted with ChaCha20-Poly1305 when `DMFC_MASTER_KEY` is set), verifies connectivity, and immediately discards `root`.
    - Or choose **Store write-only password** (for an existing iDRAC user) or **Environment variable** (`IDRAC_PW_*`).
    - Click **Test & Auto-Detect** to verify IPMI reachability and auto-select a recommended preset (or `monitor_only` on locked iDRAC9/10 firmware).
 5. Click **Save & Start Fan Control** — fan control begins immediately with zero container restart. Manage servers and global settings anytime from the **Settings** modal (including migrating existing `root` servers to dedicated accounts).
@@ -308,7 +308,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.1
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -358,7 +358,7 @@ Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`,
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.1
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -392,7 +392,7 @@ networks:
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.13.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y.Z`** (e.g. `:1.13.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
 - **`:X.Y`** (e.g. `:1.13`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
@@ -575,7 +575,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `pid_profile` | string / null | `null` | Optional friendly PID tuning preset (`"gentle"`, `"balanced"`, `"responsive"`) for `control_strategy: "pid"` |
 | `pid` | object / null | `null` | Target-Temp PID parameters: `{ target_temp_c (< emergency_threshold_c), min_fan_pct, max_fan_pct, deadband_c, kp, ki, kd, max_step_up_pct, max_step_down_pct }` |
 | `ipmi_interface` | string | `"lanplus"` | `"lanplus"` (remote iDRAC) or `"open"` (local `/dev/ipmi0` bare-metal IPMI; auto-selected when `idrac_host: "local"`, zero creds needed) |
-| `ipmi_privilege_level` | string / null | `null` | Optional IPMI session privilege (`"user"`, `"operator"`, or `"administrator"` → `ipmitool -L`); automatically set by **Auto-Create Dedicated Account** (`"operator"` for fan control, `"user"` for `monitor_only`) |
+| `ipmi_privilege_level` | string / null | `null` | Optional IPMI session privilege (`"user"`, `"operator"`, or `"administrator"` → `ipmitool -L`); automatically set by **Auto-Create Dedicated Account** (`"administrator"` for active Dell OEM `0x30` fan control, `"user"` for read-only `monitor_only`) |
 | `ipmi_cipher_suite` / `ipmi_port` / `ipmi_batch_mode` | int / bool | `null` / `false` | Optional `-C <cipher>`, `-p <port>`, and single-session `ipmitool shell` batch polling (`ipmi_batch_mode: true`) |
 | `control_sensors` | array | `[]` | Optional custom SDR temperature sensor names/substrings to treat as CPU control sensors (e.g. `["CPU1 Temp"]` for iDRAC6 R710) |
 | `extra_sdr_sensors` | array | `[]` | Additional iDRAC SDR thermal sensors (`name`, `match_pattern`, `fan_curve`, `emergency_threshold_c`) arbitrated via `max(duty)` |

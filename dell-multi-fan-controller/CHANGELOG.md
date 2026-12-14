@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.13.1
+
+- Updated **Auto-Create Dedicated Account** default privilege for active fan control to a dedicated isolated `ADMINISTRATOR` account (`dmfc-fanctrl`, unique 20-char random password, `root` still discarded) because Dell iDRAC requires `ADMINISTRATOR` privilege for OEM NetFn `0x30` raw fan commands (`0x30 0x30` / `0x30 0xce`); `monitor_only` servers automatically select read-only `USER` privilege.
+- Added graceful HTTP worker draining on Setup-to-Active handoff so `POST /api/wizard/complete` always flushes its `200 OK` response before releasing port `8080`.
+- First release published with Trivy image scan gating, digest-pinned Docker base images, SBOM, and SLSA Build Provenance attestations.
+
 ## 1.13.0
 
 - Interactive **First-Time Setup Wizard & Settings UI** over Home Assistant Ingress — add, test, edit, and remove Dell PowerEdge servers directly in the Web UI with live worker hot-reload (zero add-on restart needed).

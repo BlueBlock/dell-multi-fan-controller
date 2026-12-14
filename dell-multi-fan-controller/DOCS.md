@@ -23,7 +23,7 @@ Manage custom temperature-to-fan curves across one or more Dell PowerEdge iDRAC 
    - *(Optional)* Add `name: DMFC_MASTER_KEY`, `value: <passphrase>` under **`Secret environment variables`** to encrypt stored `.secrets/` files at rest with ChaCha20-Poly1305.
 2. Click **Open Web UI** (over Home Assistant Ingress — you are automatically authenticated by Home Assistant Supervisor, no extra setup token or login needed).
 3. Follow the **First-Time Setup Wizard** to add one or more Dell PowerEdge servers:
-   - **Recommended:** Choose **Auto-Create Dedicated Account** per server — enter the iDRAC `root` password once, and the add-on creates a dedicated least-privilege IPMI user (e.g. `fanctl` with `OPERATOR` or `USER` privilege) with a unique 20-character random password, stores it **write-only** under `/addon_configs/<repo>_dell_multi_fan_controller/.secrets/` (`0600`), verifies connectivity, and immediately discards the `root` password.
+   - **Recommended:** Choose **Auto-Create Dedicated Account** per server — enter the iDRAC `root` password once, and the add-on creates a dedicated IPMI user (`dmfc-fanctrl`, `ADMINISTRATOR` for active Dell OEM `0x30 0x30` fan control or read-only `USER` for `monitor_only` servers) with a unique 20-character random password, stores it **write-only** under `/addon_configs/<repo>_dell_multi_fan_controller/.secrets/` (`0600`), verifies connectivity, and immediately discards the `root` password.
    - Or choose **Store write-only password** (for an existing iDRAC user) or **Environment variable** (referencing masked `IDRAC_PW_*` entries from the add-on's **`Secret environment variables`** list).
    - Click **Test & Auto-Detect** to verify IPMI reachability and auto-select a recommended preset (or `monitor_only` for locked iDRAC9/10 firmware).
 4. Click **Save & Start Fan Control** — workers start immediately with zero add-on restart. You can add, edit, migrate, or remove servers anytime later from the **Settings** button in the Web UI.
@@ -45,8 +45,8 @@ You can still create `/addon_configs/<repo>_dell_multi_fan_controller/servers.js
       "enabled": true,
       "preset": "balanced-1u",
       "idrac_host": "192.0.2.10",
-      "idrac_username": "fanctl",
-      "ipmi_privilege_level": "operator",
+      "idrac_username": "dmfc-fanctrl",
+      "ipmi_privilege_level": "administrator",
       "idrac_password_env": "IDRAC_PW_COMPUTE_01",
       "emergency_threshold_c": 74,
       "force_static_mode": true

@@ -24,7 +24,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
@@ -694,7 +694,10 @@ pub fn route_request_full<R: IpmiRunner>(
                         return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
                     }
                 },
-                None => IpmiPrivilegeLevel::Operator,
+                // Default to ADMINISTRATOR because Dell iDRAC requires ADMINISTRATOR privilege
+                // for OEM NetFn 0x30 raw fan commands (0x30 0x30 / 0x30 0xce). Callers creating
+                // monitor_only accounts pass "user" for read-only least privilege.
+                None => IpmiPrivilegeLevel::Administrator,
             };
             let new_username = req
                 .new_username
@@ -1286,6 +1289,12 @@ pub fn spawn_web_server(
                     thread::sleep(Duration::from_millis(200));
                 }
             }
+        }
+        // Gracefully drain any in-flight HTTP worker (e.g. POST /api/wizard/complete flushing
+        // its 200 OK JSON response) before shutting down and releasing the bound port.
+        let drain_deadline = Instant::now() + Duration::from_secs(1);
+        while active_workers.load(Ordering::SeqCst) > 0 && Instant::now() < drain_deadline {
+            thread::sleep(Duration::from_millis(10));
         }
     });
 
