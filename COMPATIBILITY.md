@@ -121,7 +121,7 @@ Run the built-in **read-only, scrubbed** probe (never changes fan speeds or iDRA
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.11.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.11.1 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 

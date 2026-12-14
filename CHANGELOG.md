@@ -4,6 +4,15 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.1] - 2026-12-13
+
+### Added
+- **Web UI Footer with GitHub, Docs & Feedback Links (`web/index.html`):**
+  - Added a subtle, zero-telemetry 1-line footer visible in both the live dashboard and First-Time Setup mode displaying the running version (`v1.11.1`) alongside direct links (`rel="noopener noreferrer"`) to **GitHub**, **Docs**, and **Feedback & Issues** (`issues/new/choose`).
+
+### Fixed
+- **Unraid template (`deploy/unraid-template.xml`):** Removed the blank optional `/dev/ipmi0` `Device` entry (which caused Unraid 7.4.1 `dockerMan` to pass `--device=''`) and redundant `TZ=UTC` override so Unraid's native host timezone passes through automatically; added `<ReadMe>` and `<Requires>` tags and pointed `<TemplateURL>` to `BlueBlock/unraid-ca-templates`.
+
 ## [1.11.0] - 2026-12-13
 
 ### Added

@@ -1011,6 +1011,38 @@ summary:focus-visible,
   flex-wrap: wrap;
 }
 
+.app-footer {
+  margin-top: 22px;
+  padding: 14px 4px 4px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 18px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.app-footer-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.app-footer a {
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+.app-footer a:hover,
+.app-footer a:focus-visible {
+  text-decoration: underline;
+  outline-offset: 2px;
+}
+
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
@@ -1184,6 +1216,15 @@ summary:focus-visible,
       <div class="empty-note">No notable transitions recorded yet.</div>
     </div>
   </section>
+
+  <footer class="app-footer" id="app-footer">
+    <span>dell-multi-fan-controller <span id="footer-version">v--</span> · Zero telemetry · Offline Web UI</span>
+    <nav class="app-footer-links" aria-label="Project and feedback links">
+      <a href="https://github.com/BlueBlock/dell-multi-fan-controller" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://github.com/BlueBlock/dell-multi-fan-controller#readme" target="_blank" rel="noopener noreferrer">Docs</a>
+      <a href="https://github.com/BlueBlock/dell-multi-fan-controller/issues/new/choose" target="_blank" rel="noopener noreferrer" id="footer-feedback-link">Feedback &amp; Issues</a>
+    </nav>
+  </footer>
 </div>
 
 <!-- Diagnostics & Scrubbed GitHub Report Modal -->
@@ -2490,6 +2531,8 @@ summary:focus-visible,
   function renderDashboard(data) {
     latestStatus = data;
     document.getElementById("version-badge").textContent = `v${data.version}`;
+    const footerVer = document.getElementById("footer-version");
+    if (footerVer) footerVer.textContent = `v${data.version}`;
     const haBadge = document.getElementById("ha-badge");
     if (haBadge && data.ha && data.ha.role && data.ha.role !== "standalone") {
       haBadge.style.display = "inline-flex";

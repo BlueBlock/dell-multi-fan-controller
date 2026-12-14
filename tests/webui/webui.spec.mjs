@@ -88,6 +88,12 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("iDRAC ONLINE");
     await expect(page.locator("#server-3 .host-warn-pill.info")).toContainText("Host is powered off");
 
+    // Subtle zero-telemetry footer links to GitHub, Docs, and Feedback/Issues.
+    await expect(page.locator("#footer-version")).toHaveText(/^v\d+\.\d+\.\d+/);
+    const fbLink = page.locator("#footer-feedback-link");
+    await expect(fbLink).toHaveAttribute("href", "https://github.com/BlueBlock/dell-multi-fan-controller/issues/new/choose");
+    await expect(fbLink).toHaveAttribute("rel", "noopener noreferrer");
+
     health.assertHealthy();
   });
 
@@ -354,7 +360,7 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          version: "1.11.0",
+          version: "1.11.1",
           demo_mode: false,
           awaiting_config: true,
           config_path: "/app/config/servers.json",
