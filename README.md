@@ -290,7 +290,7 @@ services:
 ```
 
 > [!TIP]
-> Mount the **config directory** (`./config:/app/config:ro`), not a single file, so atomic editor saves (`vim`, `nano`, Ansible) do not break the bind mount. If your Docker bridge cannot route UDP 623 to your management VLAN, uncomment `network_mode: host`.
+> Mount the **config directory** (`./config:/app/config:ro`), not a single file, so atomic editor saves (`vim`, `nano`, Ansible) do not break the bind mount. If your iDRACs live on a dedicated management VLAN, see [Management VLANs & Networking](#management-vlans--networking) below.
 
 ### 4. Review canary telemetry & promote to continuous mode
 
@@ -306,6 +306,49 @@ sudo install -m 0755 target/release/dell-multi-fan-controller /usr/local/bin/del
 dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json --check-config
 dell-multi-fan-controller --config /etc/dell-fan-controller/servers.json
 ```
+
+### Management VLANs & Networking
+
+Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`, no L2 broadcast or same-subnet requirement), so a single controller instance can manage iDRACs across one or more dedicated management VLANs:
+
+- **Firewall rules:** Allow **UDP `623`** (or your custom `ipmi_port`) from the controller host/container to your iDRAC VLAN(s), with stateful return traffic permitted. Note that IPMI RMCP+ uses UDP, not TCP `443`.
+- **Docker host vs. bridge networking:** If your default Docker bridge cannot route to the management VLAN — or your firewall only allows the host IP — uncomment `network_mode: host` in `deploy/docker-compose.yml` (or attach the container to a Docker `macvlan` / `ipvlan` network on the management VLAN).
+- **Multi-homed hosts & Web UI isolation:** When running on a host with interfaces on both a LAN VLAN and an iDRAC VLAN, the OS routing table automatically sends IPMI traffic over the iDRAC VLAN. Pin `web_ui_bind` / `WEB_UI_BIND` (e.g., `198.51.100.20:8080`) to your LAN IP so the Web UI is not exposed on the management VLAN.
+- **VLAN tagging:** The container runs unprivileged (non-root) and does not perform 802.1Q tagging internally — handle VLAN tagging on your switch, hypervisor, host subinterface (e.g., `eth0.20`), or Docker `macvlan`/`ipvlan` network.
+
+<details>
+  <summary>Example: attaching the container directly to an iDRAC VLAN with Docker <code>macvlan</code></summary>
+
+```yaml
+services:
+  dell-multi-fan-controller:
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.11.1
+    container_name: dell-multi-fan-controller
+    restart: unless-stopped
+    environment:
+      CONFIG_PATH: /app/config/servers.json
+      IDRAC_PW_COMPUTE_01: "${IDRAC_PW_COMPUTE_01}"
+    volumes:
+      - ./config:/app/config:ro
+      - ./logs:/logs
+    networks:
+      idrac_vlan:
+        ipv4_address: 192.0.2.50
+
+networks:
+  idrac_vlan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0.20 # Host 802.1Q subinterface for your management VLAN
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24
+          gateway: 192.0.2.1
+```
+
+> Replace `eth0.20` and the RFC 5737 documentation subnet (`192.0.2.0/24`) with your own host VLAN interface and management subnet. If you also want the Web UI reachable on a separate LAN/bridge network, attach a second Docker network to the service.
+
+</details>
 
 ---
 
