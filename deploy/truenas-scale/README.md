@@ -2,7 +2,15 @@
 
 `dell-multi-fan-controller` runs as a single ~25 MB non-root Alpine container and natively supports TrueNAS SCALE's default `apps` user (`UID/GID 568:568`).
 
-## Quick Install via Custom App (YAML)
+## Option 1: Official TrueNAS Community Apps Catalog (Recommended)
+
+`dell-multi-fan-controller` is published in the official [TrueNAS Community Apps Catalog](https://apps.truenas.com/catalog/dell-multi-fan-controller_community/):
+
+1. In the **TrueNAS SCALE** Web UI, open **Apps -> Discover Apps** and search for **Dell Multi-Fan Controller**.
+2. Click **Install**, set your timezone (`TZ`), choose your `config` and `logs` storage (TrueNAS `ix_volume` datasets or host paths), and keep the default web port (`30669`, or pick another port).
+3. After the container starts, open the **Web UI** portal (`http://<truenas-scale-ip>:30669`), grab the one-time `First-Run Admin Setup Token` from the app logs, set your Admin password, and add your Dell PowerEdge server(s) in the First-Time Setup Wizard.
+
+## Option 2: Quick Install via Custom App (YAML)
 
 1. **Create datasets** on your TrueNAS SCALE pool (for example `tank/apps/dell-multi-fan-controller/config` and `tank/apps/dell-multi-fan-controller/logs`).
    - Grant the built-in `apps` user (`568:568`) **read/write** access to both `config` (for the First-Time Setup Wizard & write-only `.secrets/`) and `logs`.

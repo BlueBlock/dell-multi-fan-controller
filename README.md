@@ -265,8 +265,8 @@ This automatically reads rotated backups (`.1`, `.2`, ...), anonymizes server na
 
 Mount `/app/config` read-write (`:rw`) with no `servers.json` and zero passwords in your Compose/template:
 
-1. Start the container (e.g., via Unraid Community Applications, TrueNAS SCALE Custom App / Community App, Home Assistant Add-on, or Docker Compose with `./config:/app/config:rw`).
-2. Open `http://<host-ip>:8080` (or **Open Web UI** in Home Assistant Ingress).
+1. Start the container (e.g., via the [TrueNAS Community Apps Catalog](https://apps.truenas.com/catalog/dell-multi-fan-controller_community/) — default port `30669` — Unraid Community Applications, Home Assistant Add-on, or Docker Compose with `./config:/app/config:rw`).
+2. Open `http://<host-ip>:8080` (`http://<truenas-ip>:30669` on the TrueNAS Community App, or **Open Web UI** in Home Assistant Ingress).
 3. **Standalone Docker / Unraid / TrueNAS:** Grab the one-time `First-Run Admin Setup Token` printed in container logs and set your Admin password. *(Home Assistant Ingress auto-authenticates via verified Supervisor proxy headers.)*
 4. Add each Dell PowerEdge server:
    - **Recommended — Auto-Create Dedicated Account:** Enter the server's iDRAC IP and `root` password once. The controller creates an isolated dedicated IPMI user (`dmfc-fanctrl`, `ADMINISTRATOR` as required by Dell iDRAC for OEM `0x30 0x30` fan writes or read-only `USER` for `monitor_only` servers) with a unique 20-character random password via `ipmitool shell` over stdin, stores it **write-only** in `.secrets/<server>` (`0600`, encrypted with ChaCha20-Poly1305 when `DMFC_MASTER_KEY` is set), verifies connectivity, and immediately discards `root`.
@@ -483,7 +483,7 @@ See [config/servers.example.json](config/servers.example.json) for a concise qui
 Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controller/`:
 - **Home Assistant Add-on (HAOS / Supervised):** [repository.yaml](repository.yaml) & [dell-multi-fan-controller/](dell-multi-fan-controller/) (Ingress sidebar Web UI, `services: mqtt:want` Mosquitto auto-discovery, masked `env_vars`, and `demo_mode`)
 - **Docker Compose:** [deploy/docker-compose.yml](deploy/docker-compose.yml) (uses built-in `--healthcheck` Docker `HEALTHCHECK`)
-- **TrueNAS SCALE (24.10+):** [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
+- **TrueNAS SCALE (24.10+):** Official [TrueNAS Community Apps Catalog](https://apps.truenas.com/catalog/dell-multi-fan-controller_community/) (`Apps -> Discover Apps -> Dell Multi-Fan Controller`, default port `30669`), or Custom App YAML at [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
 - **Unraid Community Applications:** [BlueBlock/unraid-ca-templates](https://github.com/BlueBlock/unraid-ca-templates) (reference copy at [deploy/unraid-template.xml](deploy/unraid-template.xml), runs as `nobody:users` `99:100`)
 - **Grafana Dashboard:** [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)
 - **Bare-Metal Linux (`systemd`):** [deploy/dell-multi-fan-controller.service](deploy/dell-multi-fan-controller.service)
