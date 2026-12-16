@@ -305,7 +305,7 @@ jobs:
           "${bin}" --version
           "${bin}" --help >/dev/null
           file "${bin}"
-          file "${bin}" | grep -q "statically linked"
+          file "${bin}" | grep -Eq "statically linked|static-pie linked"
           mkdir -p dist/pkg
           cp "${bin}" LICENSE README.md dist/pkg/
           tar -C dist/pkg -czf "dist/dell-multi-fan-controller-${REF_NAME}-linux-${ARCH}-musl.tar.gz" \
