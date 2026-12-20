@@ -9,10 +9,10 @@ use dell_multi_fan_controller::auth::{
 };
 use dell_multi_fan_controller::config::{
     load_config_metadata_only, load_config_with_env, mqtt_config_from_env, parse_raw_sequences,
-    ControlStrategy, ControllerConfig, CurveInterpolation, DebugLogMode, ExternalSensorConfig,
-    ExternalSensorFormat, ExternalSensorSource, ExtraSdrSensorConfig, FanBand, FanZoneConfig,
-    HaConfig, HaRole, IpmiInterface, IpmiPrivilegeLevel, MqttConfig, PidConfig, SecretString,
-    ServerConfig, WebhookConfig, WebhookFormat,
+    BmcVendor, ControlStrategy, ControllerConfig, CurveInterpolation, DebugLogMode,
+    ExternalSensorConfig, ExternalSensorFormat, ExternalSensorSource, ExtraSdrSensorConfig,
+    FanBand, FanZoneConfig, HaConfig, HaRole, IpmiInterface, IpmiPrivilegeLevel, MqttConfig,
+    PidConfig, SecretString, ServerConfig, WebhookConfig, WebhookFormat,
 };
 use dell_multi_fan_controller::controller::{
     apply_inlet_boost, apply_inlet_boost_with_hysteresis, apply_shutdown_safety,
@@ -29,10 +29,11 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, find_available_user_slot, generate_ipmi_password,
-    is_raw_fan_control_rejected, parse_chassis_power_status, parse_fan_rpms, parse_fan_sensors,
-    parse_ipmi_user_list, parse_power_watts, parse_temperature_sensors, parse_temperatures,
-    ChassisPowerState, IpmiRunner,
+    build_ipmitool_args, effective_supermicro_auto_mode, find_available_user_slot,
+    generate_ipmi_password, is_raw_fan_control_rejected, parse_chassis_power_status,
+    parse_fan_rpms, parse_fan_sensors, parse_ipmi_user_list, parse_power_watts,
+    parse_supermicro_fan_mode, parse_temperature_sensors, parse_temperatures,
+    provision_dedicated_idrac_user, supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
     build_connect_packet, build_fan_discovery_message, build_publish_packet,
@@ -6042,4 +6043,256 @@ ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit
         loaded[0].ipmi_privilege_level,
         Some(IpmiPrivilegeLevel::Administrator)
     );
+}
+
+fn supermicro_test_server() -> ServerConfig {
+    ServerConfig {
+        name: "sm-node-01".to_string(),
+        enabled: true,
+        bmc_vendor: BmcVendor::Supermicro,
+        supermicro_zones: vec![0, 1],
+        supermicro_auto_mode: None,
+        idrac_host: "192.0.2.20".to_string(),
+        idrac_username: "fanctl".to_string(),
+        idrac_password: SecretString::new("test-pass"),
+        hysteresis_down_c: 2,
+        min_step_hold_seconds: 120,
+        emergency_threshold_c: 75,
+        emergency_release_delta_c: 4,
+        reassert_static_every_loops: 10,
+        fan_curve: vec![
+            FanBand {
+                temp_gte_c: 0,
+                fan_pct: 25,
+            },
+            FanBand {
+                temp_gte_c: 55,
+                fan_pct: 45,
+            },
+            FanBand {
+                temp_gte_c: 65,
+                fan_pct: 70,
+            },
+        ],
+        ..ServerConfig::default()
+    }
+}
+
+#[test]
+fn supermicro_config_parsing_and_validation() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let raw = json!({
+        "servers": [
+            {
+                "name": "dell-default",
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password_env": "TEST_SM_PW",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}]
+            },
+            {
+                "name": "sm-x11",
+                "bmc_vendor": "supermicro",
+                "supermicro_zones": [0, 1, 0],
+                "supermicro_auto_mode": 2,
+                "idrac_host": "192.0.2.20",
+                "idrac_username": "fanctl",
+                "idrac_password_env": "TEST_SM_PW",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let mut env = HashMap::new();
+    env.insert("TEST_SM_PW".to_string(), "secret".to_string());
+
+    let lookup = |k: &str| env.get(k).cloned();
+    let (_ctrl, servers) = load_config_with_env(&cfg_path, lookup).unwrap();
+    assert_eq!(servers[0].bmc_vendor, BmcVendor::Dell);
+    assert_eq!(servers[1].bmc_vendor, BmcVendor::Supermicro);
+    assert_eq!(servers[1].supermicro_zones, vec![0, 1]);
+    assert_eq!(servers[1].supermicro_auto_mode, Some(2));
+
+    // Reject Full manual mode (1) as supermicro_auto_mode.
+    let bad_mode = json!({
+        "servers": [{
+            "name": "sm-bad",
+            "bmc_vendor": "supermicro",
+            "supermicro_auto_mode": 1,
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "fanctl",
+            "idrac_password_env": "TEST_SM_PW",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&bad_mode).unwrap()).unwrap();
+    assert!(load_config_with_env(&cfg_path, lookup)
+        .unwrap_err()
+        .contains("supermicro_auto_mode cannot be 1"));
+
+    // Reject empty supermicro_zones.
+    let bad_zones = json!({
+        "servers": [{
+            "name": "sm-bad-zones",
+            "bmc_vendor": "supermicro",
+            "supermicro_zones": [],
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "fanctl",
+            "idrac_password_env": "TEST_SM_PW",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&bad_zones).unwrap()).unwrap();
+    assert!(load_config_with_env(&cfg_path, lookup)
+        .unwrap_err()
+        .contains("supermicro_zones must not be empty"));
+}
+
+#[test]
+fn supermicro_mode_helpers_never_restore_full_mode() {
+    assert_eq!(parse_supermicro_fan_mode(" 02\n"), Some(2));
+    assert_eq!(parse_supermicro_fan_mode("0x0a"), Some(10));
+    assert_eq!(parse_supermicro_fan_mode("not-hex"), None);
+    assert_eq!(supermicro_mode_name(2), "Optimal");
+    assert_eq!(supermicro_mode_name(4), "Heavy IO");
+    assert_eq!(supermicro_mode_name(10), "Performance");
+
+    let mut srv = supermicro_test_server();
+    // Captured Optimal (0x02) is preserved.
+    assert_eq!(effective_supermicro_auto_mode(&srv, Some(2)), 2);
+    // Captured Full (0x01) falls back safely to Standard (0x00).
+    assert_eq!(effective_supermicro_auto_mode(&srv, Some(1)), 0);
+    // Missing capture falls back to Standard (0x00).
+    assert_eq!(effective_supermicro_auto_mode(&srv, None), 0);
+    // Explicit override always wins.
+    srv.supermicro_auto_mode = Some(4);
+    assert_eq!(effective_supermicro_auto_mode(&srv, Some(2)), 4);
+}
+
+#[test]
+fn supermicro_captures_auto_mode_sets_zones_and_restores_on_emergency_and_shutdown() {
+    let srv = supermicro_test_server();
+    let state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+
+    let sm_temp_sdr = "\
+CPU Temp         | 01h | ok  |  3.1 | 48 degrees C
+System Temp      | 02h | ok  |  7.1 | 31 degrees C
+";
+    let sm_fan_sdr = "\
+FAN1             | 41h | ok  | 29.1 | 1800 RPM
+FANA             | 42h | ok  | 29.2 | 1200 RPM
+";
+
+    // Tick 1: reads temps, fans, captures prior mode 0x02 (Optimal), enters Full (0x01), sets zone 0 & 1 to 25% (0x19).
+    let mock1 = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 02\n", "", "", ""]);
+    let st1 = control_server(&mock1, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+    assert!(st1.initialized);
+    assert_eq!(st1.saved_supermicro_mode, Some(2));
+    assert_eq!(st1.fan_pct, 25);
+    assert_eq!(
+        mock1.recorded_args(),
+        vec![
+            vec!["sdr", "type", "temperature"],
+            vec!["sdr", "type", "fan"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x19"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x19"],
+        ]
+    );
+
+    // Tick 2: emergency temperature restores captured Optimal (0x02), never Dell 0x30 0x30.
+    let hot_sdr = "CPU Temp         | 01h | ok  |  3.1 | 78 degrees C\n";
+    let mock2 = MockIpmi::from_outputs(&[hot_sdr, sm_fan_sdr, ""]);
+    let st2 = control_server(&mock2, &srv, &st1, 20, &mut logger, 1030.0).unwrap();
+    assert_eq!(st2.mode, ControlMode::DellDynamic);
+    assert_eq!(
+        mock2.recorded_args()[2],
+        vec!["raw", "0x30", "0x45", "0x01", "0x02"]
+    );
+
+    // Shutdown safety also restores captured Optimal (0x02).
+    let mock_shutdown = MockIpmi::from_outputs(&[""]);
+    let mut states = HashMap::new();
+    states.insert(srv.name.clone(), st1);
+    apply_shutdown_safety_with_states(&mock_shutdown, &[srv], Some(&states), 20);
+    assert_eq!(
+        mock_shutdown.recorded_args(),
+        vec![vec!["raw", "0x30", "0x45", "0x01", "0x02"]]
+    );
+}
+
+#[test]
+fn supermicro_already_in_full_falls_back_to_standard_on_shutdown() {
+    let srv = supermicro_test_server();
+    let state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let sm_temp_sdr = "CPU Temp | 01h | ok | 3.1 | 44 degrees C\n";
+    let sm_fan_sdr = "FAN1 | 41h | ok | 29.1 | 1900 RPM\n";
+
+    // BMC reports Full (0x01) at startup — do not save 0x01 as auto mode.
+    let mock = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 01\n", "", "", ""]);
+    let st = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+    assert_eq!(st.saved_supermicro_mode, None);
+
+    let mock_shutdown = MockIpmi::from_outputs(&[""]);
+    let mut states = HashMap::new();
+    states.insert(srv.name.clone(), st);
+    apply_shutdown_safety_with_states(&mock_shutdown, &[srv], Some(&states), 20);
+    assert_eq!(
+        mock_shutdown.recorded_args(),
+        vec![vec!["raw", "0x30", "0x45", "0x01", "0x00"]]
+    );
+}
+
+#[test]
+fn supermicro_monitor_only_issues_zero_raw_writes() {
+    let mut srv = supermicro_test_server();
+    srv.monitor_only = true;
+    let state = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let sm_temp_sdr = "CPU Temp | 01h | ok | 3.1 | 46 degrees C\n";
+    let sm_fan_sdr = "FAN1 | 41h | ok | 29.1 | 1800 RPM\n";
+
+    let mock = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr]);
+    let st = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
+    assert_eq!(st.mode, ControlMode::MonitorOnly);
+    assert!(mock
+        .recorded_args()
+        .iter()
+        .all(|args| args.first().map(String::as_str) != Some("raw")));
+}
+
+#[test]
+fn supermicro_probe_and_provisioning_guard() {
+    let srv = supermicro_test_server();
+    let mock = MockIpmi::from_results(vec![
+        Ok("Manufacturer Name : Supermicro\nFirmware Revision : 1.74\n"),
+        Ok("Board Mfg : Supermicro\nBoard Product : X11SSL-F\n"),
+        Ok("CPU Temp | 01h | ok | 3.1 | 42 degrees C\n"),
+        Ok("FAN1 | 41h | ok | 29.1 | 1800 RPM\n"),
+        Ok(" 02\n"),
+        Err("ipmitool failed rc=1 stderr=Invalid command (rsp=0xc1)"),
+    ]);
+
+    let report = run_probe(&mock, &srv, 10);
+    assert_eq!(report.bmc_vendor, "supermicro");
+    assert_eq!(report.pcie_response_status, "0x02 (Optimal)");
+    let md = report.to_markdown("sm-node-01");
+    assert!(md.contains("Supermicro fan mode"));
+    assert!(!md.contains("Dell 3rd-party PCIe"));
+    let starter = report.to_starter_config_json("192.0.2.20", "fanctl");
+    assert!(starter.contains("\"bmc_vendor\": \"supermicro\""));
+    assert!(starter.contains("\"monitor_only\": true"));
+    // Verify Dell PCIe query was never sent.
+    let calls = mock.recorded_args();
+    assert!(calls.iter().all(|c| !c.contains(&"0xce".to_string())));
+
+    // Dedicated iDRAC user provisioning must refuse Supermicro targets cleanly.
+    let err =
+        provision_dedicated_idrac_user(&mock, &srv, "dmfc-user", IpmiPrivilegeLevel::Operator, 10)
+            .unwrap_err();
+    assert!(err.contains("only supported for Dell iDRAC"));
 }

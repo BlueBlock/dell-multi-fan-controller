@@ -1,5 +1,7 @@
 use crate::auth::random_bytes;
-use crate::config::{FanZoneConfig, IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig};
+use crate::config::{
+    BmcVendor, FanZoneConfig, IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig,
+};
 use crate::controller::log_line;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -699,6 +701,181 @@ pub fn apply_user_static<R: IpmiRunner>(
     Ok(())
 }
 
+/// Human-readable label for a Supermicro IPMI fan mode byte (`raw 0x30 0x45 0x00`).
+pub fn supermicro_mode_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "Standard",
+        1 => "Full",
+        2 => "Optimal",
+        3 => "PUE/2",
+        4 => "Heavy IO",
+        5 => "PUE3",
+        6 => "Liquid Cooling",
+        7 => "Smart",
+        8 => "PUE",
+        9 => "Smart Cooling",
+        10 => "Performance",
+        11 => "Silent",
+        _ => "Unknown",
+    }
+}
+
+/// Parse the single hex byte returned by `ipmitool raw 0x30 0x45 0x00` (e.g. `" 02\n"` -> `Some(2)`).
+pub fn parse_supermicro_fan_mode(raw: &str) -> Option<u8> {
+    let tok = raw.split_whitespace().next()?;
+    let hex = tok
+        .strip_prefix("0x")
+        .or_else(|| tok.strip_prefix("0X"))
+        .unwrap_or(tok);
+    if hex.is_empty() || hex.len() > 2 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
+}
+
+/// Read the current Supermicro BMC fan mode byte via `raw 0x30 0x45 0x00` (strictly read-only).
+pub fn read_supermicro_fan_mode<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    timeout_seconds: u64,
+) -> Result<u8, String> {
+    let out = runner.run(server, &["raw", "0x30", "0x45", "0x00"], timeout_seconds)?;
+    parse_supermicro_fan_mode(&out).ok_or_else(|| {
+        format!(
+            "unrecognized Supermicro fan mode response from 0x30 0x45 0x00: '{}'",
+            out.trim()
+        )
+    })
+}
+
+/// Choose which Supermicro automatic fan mode byte to restore on emergency or shutdown:
+/// explicit `supermicro_auto_mode` wins, else the mode captured before our first override
+/// (never restoring `0x01` Full manual mode), else `0x00` (Standard).
+pub fn effective_supermicro_auto_mode(server: &ServerConfig, captured_mode: Option<u8>) -> u8 {
+    if let Some(explicit) = server.supermicro_auto_mode {
+        return explicit;
+    }
+    match captured_mode {
+        Some(m) if m != 0x01 => m,
+        _ => 0x00,
+    }
+}
+
+fn annotate_supermicro_fan_write_error(err: String) -> String {
+    let lower = err.to_ascii_lowercase();
+    if is_raw_fan_control_rejected(&err)
+        || lower.contains("rsp=0xcc")
+        || lower.contains("invalid data field")
+    {
+        format!(
+            "manual Supermicro fan control (0x30 0x45 / 0x30 0x70) rejected by BMC ({err}) - check board generation (X14/H14 OpenBMC vs ATEN use different commands), supermicro_zones, or set \"monitor_only\": true"
+        )
+    } else {
+        err
+    }
+}
+
+/// Set the Supermicro BMC fan mode (`raw 0x30 0x45 0x01 <mode>`).
+pub fn apply_supermicro_mode<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    mode: u8,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    let mode_hex = format!("0x{mode:02x}");
+    runner
+        .run(
+            server,
+            &["raw", "0x30", "0x45", "0x01", &mode_hex],
+            timeout_seconds,
+        )
+        .map(|_| ())
+        .map_err(annotate_supermicro_fan_write_error)
+}
+
+fn run_pre_static_raw_commands<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    for raw_seq in &server.pre_static_raw_commands {
+        let mut args: Vec<&str> = Vec::with_capacity(1 + raw_seq.len());
+        args.push("raw");
+        for byte in raw_seq {
+            args.push(byte.as_str());
+        }
+        if let Err(err) = runner.run(server, &args, timeout_seconds) {
+            let msg = format!(
+                "[{}] pre-static-raw-failed seq={} err={err}",
+                server.name,
+                raw_seq.join(" ")
+            );
+            if server.pre_static_raw_required {
+                return Err(msg);
+            }
+            log_line(&msg);
+        }
+    }
+    Ok(())
+}
+
+/// Experimental clean-room Supermicro X9-X13 manual fan control:
+/// switches BMC to Full mode (`0x30 0x45 0x01 0x01`) and sets duty per configured zone
+/// (`0x30 0x70 0x66 0x01 <zone> <pct>`).
+pub fn apply_supermicro_static<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    let clamped_pct = fan_pct.clamp(1, 100);
+    let pct_hex = format!("0x{clamped_pct:02x}");
+
+    run_pre_static_raw_commands(runner, server, timeout_seconds)?;
+    apply_supermicro_mode(runner, server, 0x01, timeout_seconds)?;
+
+    for &zone in server.effective_supermicro_zones() {
+        let zone_hex = format!("0x{zone:02x}");
+        runner
+            .run(
+                server,
+                &["raw", "0x30", "0x70", "0x66", "0x01", &zone_hex, &pct_hex],
+                timeout_seconds,
+            )
+            .map_err(annotate_supermicro_fan_write_error)?;
+    }
+    Ok(())
+}
+
+/// Vendor-dispatched handoff to BMC automatic fan control.
+pub fn apply_bmc_dynamic<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    saved_supermicro_mode: Option<u8>,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    match server.bmc_vendor {
+        BmcVendor::Dell => apply_dell_dynamic(runner, server, timeout_seconds),
+        BmcVendor::Supermicro => {
+            let mode = effective_supermicro_auto_mode(server, saved_supermicro_mode);
+            apply_supermicro_mode(runner, server, mode, timeout_seconds)
+        }
+    }
+}
+
+/// Vendor-dispatched manual fan duty write.
+pub fn apply_bmc_static<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    timeout_seconds: u64,
+) -> Result<(), String> {
+    match server.bmc_vendor {
+        BmcVendor::Dell => apply_user_static(runner, server, fan_pct, timeout_seconds),
+        BmcVendor::Supermicro => apply_supermicro_static(runner, server, fan_pct, timeout_seconds),
+    }
+}
+
 /// Parsed user slot entry from `ipmitool user list 1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpmiUserSlot {
@@ -837,6 +1014,12 @@ pub fn provision_dedicated_idrac_user<R: IpmiRunner>(
     timeout_seconds: u64,
 ) -> Result<ProvisionedIpmiAccount, String> {
     let username = validate_ipmi_username(desired_username)?;
+    if admin_server.bmc_vendor != BmcVendor::Dell {
+        return Err(
+            "Dedicated IPMI user auto-provisioning is currently only supported for Dell iDRAC targets; create the account in the Supermicro BMC UI and enter its credentials manually"
+                .to_string(),
+        );
+    }
 
     let list_out = runner
         .run(admin_server, &["user", "list", "1"], timeout_seconds)

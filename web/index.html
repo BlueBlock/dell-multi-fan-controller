@@ -2720,6 +2720,7 @@ summary:focus-visible,
         <h3 class="server-name">${esc(server.name)}</h3>
         ${statusBadge(server)}
         ${idracBadge(server)}
+        ${server.bmc_vendor === "supermicro" ? `<span class="badge badge-accent" title="Experimental Supermicro BMC driver">SUPERMICRO EXP</span>` : ""}
         ${!isMonitorOnly && server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
         ${!isMonitorOnly && server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
         ${!isMonitorOnly && server.exhaust_boost_active ? `<span class="badge badge-warn" title="Exhaust temp/delta boost active">EXHAUST BOOST</span>` : ""}

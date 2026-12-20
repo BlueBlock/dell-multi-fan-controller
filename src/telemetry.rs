@@ -182,6 +182,7 @@ pub struct LiveHostSnapshot {
     pub emergency_threshold_c: i32,
     pub emergency_release_delta_c: i32,
     pub monitor_only: bool,
+    pub bmc_vendor: String,
     pub force_static_mode: bool,
     pub shutdown_fan_pct: Option<u8>,
     pub max_fan_rpm_guard: Option<u32>,
@@ -285,6 +286,7 @@ impl LiveHostSnapshot {
             emergency_threshold_c: server.emergency_threshold_c,
             emergency_release_delta_c: server.emergency_release_delta_c,
             monitor_only: server.monitor_only,
+            bmc_vendor: server.bmc_vendor.as_str().to_string(),
             force_static_mode: server.force_static_mode,
             shutdown_fan_pct: server.shutdown_fan_pct,
             max_fan_rpm_guard: server.max_fan_rpm_guard,
@@ -1005,6 +1007,7 @@ impl TelemetryState {
                 host.emergency_threshold_c = srv.emergency_threshold_c;
                 host.emergency_release_delta_c = srv.emergency_release_delta_c;
                 host.monitor_only = srv.monitor_only;
+                host.bmc_vendor = srv.bmc_vendor.as_str().to_string();
                 host.thermal_hints_enabled = srv.thermal_hints_enabled;
                 host.thermal_hint_skew_threshold_c = srv.thermal_hint_skew_threshold_c;
                 host.recompute_thermal_health_hints();
