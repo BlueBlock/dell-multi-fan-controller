@@ -17,7 +17,8 @@ LABEL org.opencontainers.image.title="dell-multi-fan-controller" \
       org.opencontainers.image.source="https://github.com/BlueBlock/dell-multi-fan-controller" \
       org.opencontainers.image.licenses="MIT"
 
-RUN apk add --no-cache ipmitool tzdata ca-certificates curl \
+RUN apk upgrade --no-cache \
+  && apk add --no-cache ipmitool tzdata ca-certificates curl \
   && adduser -D -u 1000 -s /sbin/nologin appuser \
   && mkdir -p /app/config /logs \
   && chown -R appuser:appuser /app /logs \
