@@ -36,8 +36,9 @@ use dell_multi_fan_controller::ipmi::{
     provision_dedicated_idrac_user, supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
-    build_connect_packet, build_fan_discovery_message, build_publish_packet,
-    build_server_discovery_messages, build_server_discovery_messages_for_server,
+    build_connect_packet, build_fan_discovery_message, build_fan_discovery_message_for_vendor,
+    build_publish_packet, build_server_discovery_messages,
+    build_server_discovery_messages_for_server, build_server_discovery_messages_for_vendor,
     build_subscribe_packet, drain_incoming_mqtt_publishes, encode_remaining_length, ha_birth_topic,
     parse_connack, server_profile_command_topic, server_state_topic, slugify,
     spawn_mqtt_client_full, spawn_mqtt_publisher,
@@ -49,7 +50,7 @@ use dell_multi_fan_controller::probe::{
 use dell_multi_fan_controller::schedule::{
     active_schedule_at, parse_hhmm, OverrideMode, OverrideStore, ScheduleRule,
 };
-use dell_multi_fan_controller::settings::SettingsStore;
+use dell_multi_fan_controller::settings::{SettingsStore, TestServerRequest};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
@@ -94,6 +95,7 @@ Fan3             | 32h | ok  |  7.1 | 3480 RPM
 struct MockIpmi {
     responses: Mutex<VecDeque<Result<String, String>>>,
     calls: Mutex<Vec<(String, Vec<String>, u64)>>,
+    settle_delays_ms: Mutex<Vec<u64>>,
 }
 
 impl MockIpmi {
@@ -101,6 +103,7 @@ impl MockIpmi {
         Self {
             responses: Mutex::new(outputs.iter().map(|s| Ok((*s).to_string())).collect()),
             calls: Mutex::new(Vec::new()),
+            settle_delays_ms: Mutex::new(Vec::new()),
         }
     }
 
@@ -113,6 +116,7 @@ impl MockIpmi {
                     .collect(),
             ),
             calls: Mutex::new(Vec::new()),
+            settle_delays_ms: Mutex::new(Vec::new()),
         }
     }
 
@@ -123,6 +127,10 @@ impl MockIpmi {
             .iter()
             .map(|(_, args, _)| args.clone())
             .collect()
+    }
+
+    fn recorded_delays_ms(&self) -> Vec<u64> {
+        self.settle_delays_ms.lock().unwrap().clone()
     }
 }
 
@@ -143,6 +151,13 @@ impl IpmiRunner for MockIpmi {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Ok(String::new()))
+    }
+
+    fn settle_delay(&self, duration: std::time::Duration) {
+        self.settle_delays_ms
+            .lock()
+            .unwrap()
+            .push(duration.as_millis() as u64);
     }
 }
 
@@ -6185,8 +6200,9 @@ FAN1             | 41h | ok  | 29.1 | 1800 RPM
 FANA             | 42h | ok  | 29.2 | 1200 RPM
 ";
 
-    // Tick 1: reads temps, fans, captures prior mode 0x02 (Optimal), enters Full (0x01), sets zone 0 & 1 to 25% (0x19).
-    let mock1 = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 02\n", "", "", ""]);
+    // Tick 1: reads temps, fans, captures prior mode 0x02 (Optimal), checks current mode (0x02),
+    // enters Full (0x01) + 2500ms settle, writes zone 0, 200ms pause, writes zone 1 to 25% (0x19).
+    let mock1 = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 02\n", " 02\n", "", "", ""]);
     let st1 = control_server(&mock1, &srv, &state, 20, &mut logger, 1000.0).unwrap();
     assert!(st1.initialized);
     assert_eq!(st1.saved_supermicro_mode, Some(2));
@@ -6197,11 +6213,13 @@ FANA             | 42h | ok  | 29.2 | 1200 RPM
             vec!["sdr", "type", "temperature"],
             vec!["sdr", "type", "fan"],
             vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x00"],
             vec!["raw", "0x30", "0x45", "0x01", "0x01"],
             vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x19"],
             vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x19"],
         ]
     );
+    assert_eq!(mock1.recorded_delays_ms(), vec![2500, 200]);
 
     // Tick 2: emergency temperature restores captured Optimal (0x02), never Dell 0x30 0x30.
     let hot_sdr = "CPU Temp         | 01h | ok  |  3.1 | 78 degrees C\n";
@@ -6232,10 +6250,11 @@ fn supermicro_already_in_full_falls_back_to_standard_on_shutdown() {
     let sm_temp_sdr = "CPU Temp | 01h | ok | 3.1 | 44 degrees C\n";
     let sm_fan_sdr = "FAN1 | 41h | ok | 29.1 | 1900 RPM\n";
 
-    // BMC reports Full (0x01) at startup — do not save 0x01 as auto mode.
-    let mock = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 01\n", "", "", ""]);
+    // BMC reports Full (0x01) at startup — do not save 0x01 as auto mode and skip redundant mode write.
+    let mock = MockIpmi::from_outputs(&[sm_temp_sdr, sm_fan_sdr, " 01\n", " 01\n", "", ""]);
     let st = control_server(&mock, &srv, &state, 20, &mut logger, 1000.0).unwrap();
     assert_eq!(st.saved_supermicro_mode, None);
+    assert_eq!(mock.recorded_delays_ms(), vec![200]);
 
     let mock_shutdown = MockIpmi::from_outputs(&[""]);
     let mut states = HashMap::new();
@@ -6360,14 +6379,158 @@ fn supermicro_fan_zones_apply_per_zone_offsets() {
         max_pct: Some(80),
     }];
 
-    let mock = MockIpmi::from_outputs(&["", "", ""]);
+    // Already in Full (0x01) -> skips redundant Full mode write and 2500ms settle delay.
+    let mock = MockIpmi::from_outputs(&[" 01\n", "", ""]);
     apply_supermicro_static(&mock, &srv, 40, 20).unwrap();
     assert_eq!(
         mock.recorded_args(),
         vec![
-            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x45", "0x00"],
             vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x28"],
             vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x1e"],
         ]
     );
+    assert_eq!(mock.recorded_delays_ms(), vec![200]);
+}
+
+#[test]
+fn supermicro_skips_full_mode_rewrite_when_already_full_and_recovers_on_drift() {
+    let srv = supermicro_test_server();
+
+    // Case 1: Already in Full (0x01) during step change -> no mode rewrite, no 2500ms settle.
+    let mock_full = MockIpmi::from_outputs(&[" 01\n", "", ""]);
+    apply_supermicro_static(&mock_full, &srv, 50, 20).unwrap();
+    assert!(!mock_full.recorded_args().contains(&vec![
+        "raw".into(),
+        "0x30".into(),
+        "0x45".into(),
+        "0x01".into(),
+        "0x01".into()
+    ]));
+    assert_eq!(mock_full.recorded_delays_ms(), vec![200]);
+
+    // Case 2: BMC drifted back to Standard (0x00) -> re-enters Full + 2500ms settle + writes zones.
+    let mock_drift = MockIpmi::from_outputs(&[" 00\n", "", "", ""]);
+    apply_supermicro_static(&mock_drift, &srv, 50, 20).unwrap();
+    assert_eq!(
+        mock_drift.recorded_args(),
+        vec![
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x32"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x32"],
+        ]
+    );
+    assert_eq!(mock_drift.recorded_delays_ms(), vec![2500, 200]);
+}
+
+#[test]
+fn supermicro_zone_rejection_reports_actionable_zone_hint() {
+    let srv = supermicro_test_server();
+    let mock = MockIpmi::from_results(vec![
+        Ok(" 01\n"),
+        Ok(""),
+        Err("ipmitool failed rc=1 stderr=Invalid data field in request (rsp=0xcc)"),
+    ]);
+
+    let err = apply_supermicro_static(&mock, &srv, 40, 20).unwrap_err();
+    assert!(err.contains("zone 0x01"));
+    assert!(err.contains("supermicro_zones"));
+    let sanitized = sanitize_command_error(&err);
+    assert!(sanitized.contains("zone 0x01"));
+    assert!(sanitized.contains("supermicro_zones: [0]"));
+}
+
+#[test]
+fn supermicro_mqtt_discovery_uses_supermicro_device_metadata() {
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: None,
+        password: None,
+        client_id: "dmfc-test".to_string(),
+        topic_prefix: "dmfc".to_string(),
+        discovery_prefix: "homeassistant".to_string(),
+        publish_individual_fans: true,
+        allow_control: true,
+    };
+
+    let msgs = build_server_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "truenas-x10",
+        false,
+        false,
+        BmcVendor::Supermicro,
+    );
+    let reachable = msgs
+        .iter()
+        .find(|(t, _)| t.ends_with("/reachable/config"))
+        .expect("reachable discovery payload");
+    let parsed: serde_json::Value = serde_json::from_str(&reachable.1).unwrap();
+    assert_eq!(parsed["name"], "BMC Reachable");
+    assert_eq!(
+        parsed["device"]["manufacturer"],
+        "Supermicro (dell-multi-fan-controller)"
+    );
+    assert_eq!(
+        parsed["device"]["model"],
+        "Supermicro IPMI Fan Controller (Experimental)"
+    );
+
+    let (_topic, fan_payload) = build_fan_discovery_message_for_vendor(
+        &mqtt_cfg,
+        "truenas-x10",
+        "FAN1",
+        BmcVendor::Supermicro,
+    );
+    let fan_json: serde_json::Value = serde_json::from_str(&fan_payload).unwrap();
+    assert_eq!(
+        fan_json["device"]["manufacturer"],
+        "Supermicro (dell-multi-fan-controller)"
+    );
+    assert_eq!(
+        OverrideMode::parse_profile("BMC Auto").unwrap(),
+        OverrideMode::DellAuto
+    );
+}
+
+#[test]
+fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let raw = json!({
+        "servers": [{
+            "name": "truenas-x10",
+            "enabled": true,
+            "bmc_vendor": "supermicro",
+            "supermicro_zones": [0],
+            "supermicro_auto_mode": 2,
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "ADMIN",
+            "idrac_password": "secret",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 35}]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let store = SettingsStore::new(cfg_path, true);
+    let req = TestServerRequest {
+        original_name: Some("truenas-x10".to_string()),
+        name: Some("truenas-x10".to_string()),
+        bmc_vendor: None,
+        ipmi_interface: Some("lanplus".to_string()),
+        idrac_host: "192.0.2.20".to_string(),
+        idrac_username: "ADMIN".to_string(),
+        ipmi_port: None,
+        ipmi_cipher_suite: None,
+        ipmi_privilege_level: None,
+        password_mode: Some("keep".to_string()),
+        password: None,
+        idrac_password_env: None,
+        timeout_seconds: Some(10),
+    };
+    let resolved = store.resolve_test_server_config(&req).unwrap();
+    assert_eq!(resolved.bmc_vendor, BmcVendor::Supermicro);
+    assert_eq!(resolved.supermicro_zones, vec![0]);
 }

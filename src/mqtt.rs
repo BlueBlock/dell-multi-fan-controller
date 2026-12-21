@@ -9,7 +9,9 @@
 //!   1. External thermal sensors (GPU/NVMe/HDD/HBA temps published to broker topics).
 //!   2. Opt-in Home Assistant bi-directional profile `select` (`mqtt.allow_control: true`).
 
-use crate::config::{ExternalSensorFormat, ExternalSensorSource, MqttConfig, ServerConfig};
+use crate::config::{
+    BmcVendor, ExternalSensorFormat, ExternalSensorSource, MqttConfig, ServerConfig,
+};
 use crate::controller::log_line;
 use crate::external::{parse_external_temp, ExternalTempStore};
 use crate::schedule::{OverrideMode, OverrideStore};
@@ -259,12 +261,24 @@ pub fn server_profile_command_topic(cfg: &MqttConfig, server_name: &str) -> Stri
     )
 }
 
-fn device_object(server_name: &str, server_slug: &str) -> Value {
+fn device_object_for_vendor(server_name: &str, server_slug: &str, vendor: BmcVendor) -> Value {
+    let (name, manufacturer, model) = match vendor {
+        BmcVendor::Dell => (
+            format!("Dell Fan Controller ({server_name})"),
+            "Dell (dell-multi-fan-controller)",
+            "PowerEdge iDRAC Fan Controller",
+        ),
+        BmcVendor::Supermicro => (
+            format!("Supermicro Fan Controller ({server_name})"),
+            "Supermicro (dell-multi-fan-controller)",
+            "Supermicro IPMI Fan Controller (Experimental)",
+        ),
+    };
     json!({
         "identifiers": [format!("dmfc_{server_slug}")],
-        "name": format!("Dell Fan Controller ({server_name})"),
-        "manufacturer": "Dell (dell-multi-fan-controller)",
-        "model": "PowerEdge iDRAC Fan Controller",
+        "name": name,
+        "manufacturer": manufacturer,
+        "model": model,
         "sw_version": env!("CARGO_PKG_VERSION"),
     })
 }
@@ -275,7 +289,7 @@ pub fn build_server_discovery_messages(
     cfg: &MqttConfig,
     server_name: &str,
 ) -> Vec<(String, String)> {
-    build_server_discovery_messages_for_server(cfg, server_name, false, false)
+    build_server_discovery_messages_for_vendor(cfg, server_name, false, false, BmcVendor::Dell)
 }
 
 /// Build HA discovery messages tailored to `monitor_only`, `poll_power_watts`, and `cfg.allow_control`.
@@ -285,11 +299,28 @@ pub fn build_server_discovery_messages_for_server(
     monitor_only: bool,
     poll_power_watts: bool,
 ) -> Vec<(String, String)> {
+    build_server_discovery_messages_for_vendor(
+        cfg,
+        server_name,
+        monitor_only,
+        poll_power_watts,
+        BmcVendor::Dell,
+    )
+}
+
+/// Build HA discovery messages with vendor-appropriate device metadata (`Dell` or `Supermicro`).
+pub fn build_server_discovery_messages_for_vendor(
+    cfg: &MqttConfig,
+    server_name: &str,
+    monitor_only: bool,
+    poll_power_watts: bool,
+    vendor: BmcVendor,
+) -> Vec<(String, String)> {
     let slug = slugify(server_name);
     let node_id = format!("dmfc_{slug}");
     let state_topic = server_state_topic(cfg, server_name);
     let avail_topic = availability_topic(cfg);
-    let device = device_object(server_name, &slug);
+    let device = device_object_for_vendor(server_name, &slug, vendor);
 
     struct EntitySpec {
         component: &'static str,
@@ -454,7 +485,11 @@ pub fn build_server_discovery_messages_for_server(
         EntitySpec {
             component: "binary_sensor",
             object_id: "reachable",
-            name: "iDRAC Reachable",
+            name: if vendor == BmcVendor::Supermicro {
+                "BMC Reachable"
+            } else {
+                "iDRAC Reachable"
+            },
             value_template: "{{ value_json.online }}",
             unit: None,
             device_class: Some("connectivity"),
@@ -575,6 +610,15 @@ pub fn build_fan_discovery_message(
     server_name: &str,
     fan_name: &str,
 ) -> (String, String) {
+    build_fan_discovery_message_for_vendor(cfg, server_name, fan_name, BmcVendor::Dell)
+}
+
+pub fn build_fan_discovery_message_for_vendor(
+    cfg: &MqttConfig,
+    server_name: &str,
+    fan_name: &str,
+    vendor: BmcVendor,
+) -> (String, String) {
     let srv_slug = slugify(server_name);
     let fan_slug = slugify(fan_name);
     let node_id = format!("dmfc_{srv_slug}");
@@ -595,7 +639,7 @@ pub fn build_fan_discovery_message(
         "availability_topic": availability_topic(cfg),
         "payload_available": "online",
         "payload_not_available": "offline",
-        "device": device_object(server_name, &srv_slug),
+        "device": device_object_for_vendor(server_name, &srv_slug, vendor),
     });
     (topic, payload.to_string())
 }
@@ -867,6 +911,7 @@ pub fn spawn_mqtt_client_full(
         name: String,
         monitor_only: bool,
         poll_power_watts: bool,
+        bmc_vendor: BmcVendor,
     }
     let server_metas: Vec<ServerMeta> = servers
         .iter()
@@ -874,7 +919,12 @@ pub fn spawn_mqtt_client_full(
             name: s.name.clone(),
             monitor_only: s.monitor_only,
             poll_power_watts: s.poll_power_watts,
+            bmc_vendor: s.bmc_vendor,
         })
+        .collect();
+    let vendor_by_server: HashMap<String, BmcVendor> = server_metas
+        .iter()
+        .map(|m| (m.name.clone(), m.bmc_vendor))
         .collect();
 
     // Map subscribed MQTT topics -> (server_name, sensor_name, optional json_path).
@@ -932,11 +982,12 @@ pub fn spawn_mqtt_client_full(
             return false;
         }
         for meta in server_metas {
-            for (topic, payload) in build_server_discovery_messages_for_server(
+            for (topic, payload) in build_server_discovery_messages_for_vendor(
                 cfg,
                 &meta.name,
                 meta.monitor_only,
                 meta.poll_power_watts,
+                meta.bmc_vendor,
             ) {
                 if sess.publish(&topic, &payload, true).is_err() {
                     return false;
@@ -945,8 +996,12 @@ pub fn spawn_mqtt_client_full(
             if cfg.publish_individual_fans {
                 if let Some(fans) = discovered_fans.get(&meta.name) {
                     for fan_name in fans {
-                        let (topic, payload) =
-                            build_fan_discovery_message(cfg, &meta.name, fan_name);
+                        let (topic, payload) = build_fan_discovery_message_for_vendor(
+                            cfg,
+                            &meta.name,
+                            fan_name,
+                            meta.bmc_vendor,
+                        );
                         if sess.publish(&topic, &payload, true).is_err() {
                             return false;
                         }
@@ -1199,8 +1254,16 @@ pub fn spawn_mqtt_client_full(
                     if let Some(ref mut sess) = session {
                         let mut ok = true;
                         for fan_name in newly_discovered {
-                            let (topic, payload) =
-                                build_fan_discovery_message(&cfg, &server_name, &fan_name);
+                            let vendor = vendor_by_server
+                                .get(&server_name)
+                                .copied()
+                                .unwrap_or(BmcVendor::Dell);
+                            let (topic, payload) = build_fan_discovery_message_for_vendor(
+                                &cfg,
+                                &server_name,
+                                &fan_name,
+                                vendor,
+                            );
                             if sess.publish(&topic, &payload, true).is_err() {
                                 ok = false;
                                 break;

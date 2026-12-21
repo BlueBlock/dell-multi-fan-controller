@@ -282,6 +282,20 @@ fn escape_md_cell(value: &str) -> String {
 
 /// Sanitize raw command errors so target hostnames, IPs, usernames, or stderr banners never leak.
 pub fn sanitize_command_error(err: &str) -> String {
+    if let Some(rest) = err
+        .split("manual Supermicro fan control rejected for zone ")
+        .nth(1)
+    {
+        let zone_tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == 'x' || *c == 'X')
+            .collect();
+        if !zone_tok.is_empty() {
+            return format!(
+                "manual Supermicro fan control rejected for zone {zone_tok} - try setting supermicro_zones: [0] or monitor_only: true"
+            );
+        }
+    }
     if err.contains("manual Supermicro fan control") {
         "manual Supermicro fan control (0x30 0x45 / 0x30 0x70) rejected by BMC - check board generation or set monitor_only: true".to_string()
     } else if err.contains("manual fan control (0x30 0x30) rejected") {

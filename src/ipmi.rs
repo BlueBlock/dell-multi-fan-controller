@@ -60,6 +60,11 @@ pub trait IpmiRunner {
         }
         Ok(combined)
     }
+
+    /// Optional hardware settle delay after BMC fan-mode transitions or between raw zone writes.
+    /// Defaults to a no-op so `MockIpmi` unit tests remain instant; `IpmitoolRunner` sleeps
+    /// interruptibly while checking its shutdown stop flag.
+    fn settle_delay(&self, _duration: Duration) {}
 }
 
 /// Build the `ipmitool` argv list. Password is never placed on argv; `-E` reads `IPMI_PASSWORD`.
@@ -214,6 +219,21 @@ impl IpmitoolRunner {
 }
 
 impl IpmiRunner for IpmitoolRunner {
+    fn settle_delay(&self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            if self
+                .stop_flag
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+            {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+    }
+
     fn run(
         &self,
         server: &ServerConfig,
@@ -800,6 +820,20 @@ fn annotate_supermicro_fan_write_error(err: String) -> String {
     }
 }
 
+fn annotate_supermicro_zone_write_error(zone: u8, err: String) -> String {
+    let lower = err.to_ascii_lowercase();
+    if is_raw_fan_control_rejected(&err)
+        || lower.contains("rsp=0xcc")
+        || lower.contains("invalid data field")
+    {
+        format!(
+            "manual Supermicro fan control rejected for zone 0x{zone:02x} ({err}) - if your board only supports zone 0, set \"supermicro_zones\": [0] (or \"monitor_only\": true)"
+        )
+    } else {
+        err
+    }
+}
+
 /// Set the Supermicro BMC fan mode (`raw 0x30 0x45 0x01 <mode>`).
 pub fn apply_supermicro_mode<R: IpmiRunner>(
     runner: &R,
@@ -845,8 +879,9 @@ fn run_pre_static_raw_commands<R: IpmiRunner>(
 }
 
 /// Experimental clean-room Supermicro X9-X13 manual fan control:
-/// switches BMC to Full mode (`0x30 0x45 0x01 0x01`) and sets duty per configured zone
-/// (`0x30 0x70 0x66 0x01 <zone> <pct>`).
+/// verifies Full mode (`0x30 0x45 0x00` -> `0x01`), only transitions into Full mode (+ 2.5s BMC
+/// settle pause) when not already in Full mode to avoid 100% fan spikes on every step, and sets
+/// duty per configured zone (`0x30 0x70 0x66 0x01 <zone> <pct>`) with a 200ms inter-zone pause.
 pub fn apply_supermicro_static<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -856,9 +891,20 @@ pub fn apply_supermicro_static<R: IpmiRunner>(
     let clamped_pct = fan_pct.clamp(1, 100);
 
     run_pre_static_raw_commands(runner, server, timeout_seconds)?;
-    apply_supermicro_mode(runner, server, 0x01, timeout_seconds)?;
 
-    for &zone in server.effective_supermicro_zones() {
+    let already_full = matches!(
+        read_supermicro_fan_mode(runner, server, timeout_seconds),
+        Ok(0x01)
+    );
+    if !already_full {
+        apply_supermicro_mode(runner, server, 0x01, timeout_seconds)?;
+        runner.settle_delay(Duration::from_millis(2500));
+    }
+
+    for (idx, &zone) in server.effective_supermicro_zones().iter().enumerate() {
+        if idx > 0 {
+            runner.settle_delay(Duration::from_millis(200));
+        }
         let effective_pct = server
             .fan_zones
             .iter()
@@ -872,7 +918,7 @@ pub fn apply_supermicro_static<R: IpmiRunner>(
                 &["raw", "0x30", "0x70", "0x66", "0x01", &zone_hex, &pct_hex],
                 timeout_seconds,
             )
-            .map_err(annotate_supermicro_fan_write_error)?;
+            .map_err(|e| annotate_supermicro_zone_write_error(zone, e))?;
     }
     Ok(())
 }
