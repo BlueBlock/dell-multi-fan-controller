@@ -29,10 +29,10 @@ use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
 };
 use dell_multi_fan_controller::ipmi::{
-    build_ipmitool_args, effective_supermicro_auto_mode, find_available_user_slot,
-    generate_ipmi_password, is_raw_fan_control_rejected, parse_chassis_power_status,
-    parse_fan_rpms, parse_fan_sensors, parse_ipmi_user_list, parse_power_watts,
-    parse_supermicro_fan_mode, parse_temperature_sensors, parse_temperatures,
+    apply_supermicro_static, build_ipmitool_args, effective_supermicro_auto_mode,
+    find_available_user_slot, generate_ipmi_password, is_raw_fan_control_rejected,
+    parse_chassis_power_status, parse_fan_rpms, parse_fan_sensors, parse_ipmi_user_list,
+    parse_power_watts, parse_supermicro_fan_mode, parse_temperature_sensors, parse_temperatures,
     provision_dedicated_idrac_user, supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use dell_multi_fan_controller::mqtt::{
@@ -6274,14 +6274,20 @@ fn supermicro_probe_and_provisioning_guard() {
         Ok("CPU Temp | 01h | ok | 3.1 | 42 degrees C\n"),
         Ok("FAN1 | 41h | ok | 29.1 | 1800 RPM\n"),
         Ok(" 02\n"),
+        Ok(" 32\n"),
+        Ok(" 1e\n"),
         Err("ipmitool failed rc=1 stderr=Invalid command (rsp=0xc1)"),
     ]);
 
     let report = run_probe(&mock, &srv, 10);
     assert_eq!(report.bmc_vendor, "supermicro");
-    assert_eq!(report.pcie_response_status, "0x02 (Optimal)");
+    assert_eq!(
+        report.pcie_response_status,
+        "0x02 (Optimal); zone 0=50%, zone 1=30%"
+    );
     let md = report.to_markdown("sm-node-01");
     assert!(md.contains("Supermicro fan mode"));
+    assert!(md.contains("zone 0=50%, zone 1=30%"));
     assert!(!md.contains("Dell 3rd-party PCIe"));
     let starter = report.to_starter_config_json("192.0.2.20", "fanctl");
     assert!(starter.contains("\"bmc_vendor\": \"supermicro\""));
@@ -6289,10 +6295,79 @@ fn supermicro_probe_and_provisioning_guard() {
     // Verify Dell PCIe query was never sent.
     let calls = mock.recorded_args();
     assert!(calls.iter().all(|c| !c.contains(&"0xce".to_string())));
+    assert!(calls.contains(&vec![
+        "raw".to_string(),
+        "0x30".to_string(),
+        "0x70".to_string(),
+        "0x66".to_string(),
+        "0x00".to_string(),
+        "0x00".to_string()
+    ]));
+    assert!(calls.contains(&vec![
+        "raw".to_string(),
+        "0x30".to_string(),
+        "0x70".to_string(),
+        "0x66".to_string(),
+        "0x00".to_string(),
+        "0x01".to_string()
+    ]));
 
     // Dedicated iDRAC user provisioning must refuse Supermicro targets cleanly.
     let err =
         provision_dedicated_idrac_user(&mock, &srv, "dmfc-user", IpmiPrivilegeLevel::Operator, 10)
             .unwrap_err();
     assert!(err.contains("only supported for Dell iDRAC"));
+}
+
+#[test]
+fn supermicro_x10_vcpuvrm_not_misclassified_as_cpu_socket() {
+    let x10_temp_sdr = "\
+CPU Temp         | 01h | ok  |  3.1 | 50 degrees C
+PCH Temp         | 0Ah | ok  |  7.3 | 48 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 30 degrees C
+Peripheral Temp  | 0Ch | ok  |  7.2 | 39 degrees C
+VcpuVRM Temp     | 10h | ok  |  8.1 | 41 degrees C
+VmemABVRM Temp   | 12h | ok  |  8.2 | 36 degrees C
+DIMMA1 Temp      | B0h | ok  | 32.64 | 34 degrees C
+DIMMA2 Temp      | B1h | ns  | 32.65 | No Reading
+";
+    let (cpu_sensors, all_temps) = parse_temperature_sensors(x10_temp_sdr);
+    assert_eq!(cpu_sensors, vec![("CPU Temp".to_string(), 50)]);
+    assert!(all_temps
+        .iter()
+        .any(|(name, t)| name == "VcpuVRM Temp" && *t == 41));
+
+    let x10_fan_sdr = "\
+FAN1             | 41h | ok  | 29.1 | 1800 RPM
+FAN2             | 42h | ok  | 29.2 | 3100 RPM
+FAN3             | 43h | ok  | 29.3 | 3200 RPM
+FAN4             | 44h | ok  | 29.4 | 3000 RPM
+FAN5             | 45h | ns  | 29.5 | No Reading
+";
+    let fans = parse_fan_sensors(x10_fan_sdr);
+    assert_eq!(fans.len(), 4);
+    assert!(fans.iter().all(|f| !f.degraded));
+}
+
+#[test]
+fn supermicro_fan_zones_apply_per_zone_offsets() {
+    let mut srv = supermicro_test_server();
+    srv.supermicro_zones = vec![0, 1];
+    srv.fan_zones = vec![FanZoneConfig {
+        fan_id: 1,
+        offset_pct: -10,
+        min_pct: Some(20),
+        max_pct: Some(80),
+    }];
+
+    let mock = MockIpmi::from_outputs(&["", "", ""]);
+    apply_supermicro_static(&mock, &srv, 40, 20).unwrap();
+    assert_eq!(
+        mock.recorded_args(),
+        vec![
+            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x28"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x1e"],
+        ]
+    );
 }

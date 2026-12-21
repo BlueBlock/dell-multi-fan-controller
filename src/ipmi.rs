@@ -429,8 +429,11 @@ pub fn parse_temperature_sensors_with_filter(
             if custom_patterns.iter().any(|p| lower_name.contains(p)) {
                 cpu_zone.push((name.to_string(), temp));
             }
-        } else if lower_name.contains("cpu") || entity.starts_with("3.") {
-            // Prefer CPU-like sensors. On Dell, entity 3.x commonly maps to CPU zone.
+        } else if entity.starts_with("3.")
+            || (lower_name.contains("cpu") && !lower_name.contains("vrm"))
+        {
+            // Prefer CPU-like sensors. Entity 3.x maps to Processor; exclude VRM sensors
+            // (e.g., Supermicro `VcpuVRM Temp` on entity 8.x) from auto-detected CPU sockets.
             let label = if name.eq_ignore_ascii_case("temp") {
                 match entity.strip_prefix("3.") {
                     Some(idx) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
@@ -748,6 +751,28 @@ pub fn read_supermicro_fan_mode<R: IpmiRunner>(
     })
 }
 
+/// Read the current duty cycle percentage (`0..=100`) for one Supermicro fan zone via
+/// `raw 0x30 0x70 0x66 0x00 <zone>` (strictly read-only).
+pub fn read_supermicro_zone_duty<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    zone: u8,
+    timeout_seconds: u64,
+) -> Result<u8, String> {
+    let zone_hex = format!("0x{zone:02x}");
+    let out = runner.run(
+        server,
+        &["raw", "0x30", "0x70", "0x66", "0x00", &zone_hex],
+        timeout_seconds,
+    )?;
+    parse_supermicro_fan_mode(&out).ok_or_else(|| {
+        format!(
+            "unrecognized Supermicro zone 0x{zone:02x} duty response: '{}'",
+            out.trim()
+        )
+    })
+}
+
 /// Choose which Supermicro automatic fan mode byte to restore on emergency or shutdown:
 /// explicit `supermicro_auto_mode` wins, else the mode captured before our first override
 /// (never restoring `0x01` Full manual mode), else `0x00` (Standard).
@@ -829,13 +854,18 @@ pub fn apply_supermicro_static<R: IpmiRunner>(
     timeout_seconds: u64,
 ) -> Result<(), String> {
     let clamped_pct = fan_pct.clamp(1, 100);
-    let pct_hex = format!("0x{clamped_pct:02x}");
 
     run_pre_static_raw_commands(runner, server, timeout_seconds)?;
     apply_supermicro_mode(runner, server, 0x01, timeout_seconds)?;
 
     for &zone in server.effective_supermicro_zones() {
+        let effective_pct = server
+            .fan_zones
+            .iter()
+            .find(|z| z.fan_id == zone)
+            .map_or(clamped_pct, |z| compute_zone_fan_pct(z, clamped_pct));
         let zone_hex = format!("0x{zone:02x}");
+        let pct_hex = format!("0x{effective_pct:02x}");
         runner
             .run(
                 server,

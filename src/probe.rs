@@ -1,6 +1,7 @@
 use crate::config::{BmcVendor, ServerConfig};
 use crate::ipmi::{
-    parse_fan_rpms, parse_supermicro_fan_mode, parse_temperatures, supermicro_mode_name, IpmiRunner,
+    parse_fan_rpms, parse_supermicro_fan_mode, parse_temperatures, read_supermicro_zone_duty,
+    supermicro_mode_name, IpmiRunner,
 };
 
 const MC_INFO_ALLOWLIST: &[&str] = &[
@@ -757,7 +758,7 @@ pub fn run_probe<R: IpmiRunner>(
         };
 
     let (pcie_response_status, manual_fan_support) = if server.bmc_vendor == BmcVendor::Supermicro {
-        let mode_status =
+        let mut mode_status =
             match runner.run(server, &["raw", "0x30", "0x45", "0x00"], timeout_seconds) {
                 Ok(out) => {
                     succeeded += 1;
@@ -774,6 +775,22 @@ pub fn run_probe<R: IpmiRunner>(
                     sanitize_command_error(&err)
                 ),
             };
+
+        let mut zone_parts = Vec::new();
+        for &zone in server.effective_supermicro_zones() {
+            match read_supermicro_zone_duty(runner, server, zone, timeout_seconds) {
+                Ok(pct) => {
+                    succeeded += 1;
+                    zone_parts.push(format!("zone {zone}={pct}%"));
+                }
+                Err(err) => {
+                    zone_parts.push(format!("zone {zone}=err({})", sanitize_command_error(&err)));
+                }
+            }
+        }
+        if !zone_parts.is_empty() {
+            mode_status = format!("{mode_status}; {}", zone_parts.join(", "));
+        }
 
         let openbmc_probe = match runner.run(
             server,
