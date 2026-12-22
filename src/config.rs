@@ -401,6 +401,8 @@ pub struct ServerConfig {
     pub exhaust_fan_offset_pct: u8,
     pub exhaust_delta_boost_c: Option<i32>,
     pub exhaust_emergency_threshold_c: Option<i32>,
+    pub inlet_sensor: Option<String>,
+    pub exhaust_sensor: Option<String>,
     pub control_sensors: Vec<String>,
     pub extra_sdr_sensors: Vec<ExtraSdrSensorConfig>,
     pub external_sensors: Vec<ExternalSensorConfig>,
@@ -458,6 +460,8 @@ impl Default for ServerConfig {
             exhaust_fan_offset_pct: 5,
             exhaust_delta_boost_c: None,
             exhaust_emergency_threshold_c: None,
+            inlet_sensor: None,
+            exhaust_sensor: None,
             control_sensors: Vec::new(),
             extra_sdr_sensors: Vec::new(),
             external_sensors: Vec::new(),
@@ -857,6 +861,10 @@ struct RawServerDefaults {
     #[serde(default)]
     exhaust_emergency_threshold_c: Option<i32>,
     #[serde(default)]
+    inlet_sensor: Option<String>,
+    #[serde(default)]
+    exhaust_sensor: Option<String>,
+    #[serde(default)]
     curve_interpolation: Option<String>,
     #[serde(default)]
     min_fan_delta_pct: Option<i64>,
@@ -1003,6 +1011,10 @@ struct RawServer {
     exhaust_delta_boost_c: Option<i32>,
     #[serde(default)]
     exhaust_emergency_threshold_c: Option<i32>,
+    #[serde(default)]
+    inlet_sensor: Option<String>,
+    #[serde(default)]
+    exhaust_sensor: Option<String>,
     #[serde(default)]
     control_sensors: Vec<String>,
     #[serde(default)]
@@ -2349,6 +2361,21 @@ where
             SecretString::new(String::new())
         };
 
+        let inlet_sensor = item
+            .inlet_sensor
+            .as_deref()
+            .or(defs.inlet_sensor.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let exhaust_sensor = item
+            .exhaust_sensor
+            .as_deref()
+            .or(defs.exhaust_sensor.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let control_sensors: Vec<String> = item
             .control_sensors
             .into_iter()
@@ -2645,6 +2672,8 @@ where
             exhaust_fan_offset_pct: exhaust_fan_offset_raw as u8,
             exhaust_delta_boost_c,
             exhaust_emergency_threshold_c,
+            inlet_sensor,
+            exhaust_sensor,
             control_sensors,
             extra_sdr_sensors,
             external_sensors,

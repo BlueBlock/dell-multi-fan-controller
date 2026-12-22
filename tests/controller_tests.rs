@@ -6534,3 +6534,49 @@ fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
     assert_eq!(resolved.bmc_vendor, BmcVendor::Supermicro);
     assert_eq!(resolved.supermicro_zones, vec![0]);
 }
+
+#[test]
+fn custom_inlet_and_exhaust_sensor_mapping_populates_snapshot_and_inherits_defaults() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let raw = json!({
+        "defaults": {
+            "inlet_sensor": "System Temp"
+        },
+        "servers": [{
+            "name": "truenas-x10",
+            "enabled": true,
+            "bmc_vendor": "supermicro",
+            "monitor_only": true,
+            "exhaust_sensor": "PCH Temp",
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "ADMIN",
+            "idrac_password_env": "TEST_SM_PW"
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let mut env = HashMap::new();
+    env.insert("TEST_SM_PW".to_string(), "secret".to_string());
+
+    let (_ctrl, servers) = load_config_with_env(&cfg_path, |k| env.get(k).cloned()).unwrap();
+    let srv = &servers[0];
+    assert_eq!(srv.inlet_sensor.as_deref(), Some("System Temp"));
+    assert_eq!(srv.exhaust_sensor.as_deref(), Some("PCH Temp"));
+
+    let x10_temp_sdr = "\
+CPU Temp         | 01h | ok  |  3.1 | 52 degrees C
+PCH Temp         | 0Ah | ok  |  7.3 | 50 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 33 degrees C
+Peripheral Temp  | 0Ch | ok  |  7.2 | 41 degrees C
+VcpuVRM Temp     | 10h | ok  |  8.1 | 43 degrees C
+";
+    let x10_fan_sdr = "FAN1             | 41h | ok  | 29.1 | 2200 RPM\n";
+    let mock = MockIpmi::from_outputs(&[x10_temp_sdr, x10_fan_sdr]);
+    let state = initial_state(srv);
+    let mut logger = DebugLogger::new(None);
+    let (_st, snap) =
+        control_server_with_snapshot(&mock, srv, &state, 20, &mut logger, 1000.0).unwrap();
+    assert_eq!(snap.cpu_temp_c, Some(52));
+    assert_eq!(snap.inlet_temp_c, Some(33));
+    assert_eq!(snap.exhaust_temp_c, Some(50));
+}

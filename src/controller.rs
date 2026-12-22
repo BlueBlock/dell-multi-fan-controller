@@ -674,18 +674,46 @@ fn json_opt_u32(val: Option<u32>) -> Value {
     }
 }
 
-fn extract_ambient_temps(all_temps: &[(String, i32)]) -> (Option<i32>, Option<i32>) {
-    let mut inlet = None;
-    let mut exhaust = None;
-    for (name, temp) in all_temps {
-        let lower = name.to_ascii_lowercase();
-        if inlet.is_none() && (lower.contains("inlet") || lower.contains("ambient")) {
-            inlet = Some(*temp);
-        }
-        if exhaust.is_none() && lower.contains("exhaust") {
-            exhaust = Some(*temp);
-        }
+fn match_named_sensor(all_temps: &[(String, i32)], pattern: &str) -> Option<i32> {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return None;
     }
+    // Prefer exact case-insensitive sensor name match, falling back to substring match.
+    if let Some((_, temp)) = all_temps
+        .iter()
+        .find(|(name, _)| name.trim().to_ascii_lowercase() == pat)
+    {
+        return Some(*temp);
+    }
+    all_temps
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains(&pat))
+        .map(|(_, temp)| *temp)
+}
+
+fn extract_ambient_temps(
+    all_temps: &[(String, i32)],
+    inlet_sensor: Option<&str>,
+    exhaust_sensor: Option<&str>,
+) -> (Option<i32>, Option<i32>) {
+    let inlet = match inlet_sensor {
+        Some(pat) => match_named_sensor(all_temps, pat),
+        None => all_temps
+            .iter()
+            .find(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("inlet") || lower.contains("ambient")
+            })
+            .map(|(_, t)| *t),
+    };
+    let exhaust = match exhaust_sensor {
+        Some(pat) => match_named_sensor(all_temps, pat),
+        None => all_temps
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase().contains("exhaust"))
+            .map(|(_, t)| *t),
+    };
     (inlet, exhaust)
 }
 
@@ -825,7 +853,11 @@ pub fn control_server_full<R: IpmiRunner>(
         parse_temperature_sensors_with_filter(&sdr, &server.control_sensors);
     let cpu_temps: Vec<i32> = cpu_sensors.iter().map(|(_, t)| *t).collect();
     let cpu_temps_c: BTreeMap<String, i32> = cpu_sensors.into_iter().collect();
-    let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
+    let (inlet_temp, exhaust_temp) = extract_ambient_temps(
+        &all_temps,
+        server.inlet_sensor.as_deref(),
+        server.exhaust_sensor.as_deref(),
+    );
 
     let parsed_fans = parse_fan_sensors(&fan_sdr);
     let max_fan_rpm = parsed_fans.iter().map(|f| f.rpm).max();
