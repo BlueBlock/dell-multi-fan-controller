@@ -1258,12 +1258,21 @@ summary:focus-visible,
             <input class="input" id="wiz-srv-name" placeholder="e.g. r730xd-main">
           </div>
           <div class="field-group">
+            <label for="wiz-srv-vendor">BMC Vendor</label>
+            <select class="select" id="wiz-srv-vendor">
+              <option value="dell">Dell PowerEdge (iDRAC)</option>
+              <option value="supermicro">Supermicro X9–X13 (Experimental)</option>
+            </select>
+          </div>
+          <div class="field-group">
             <label for="wiz-srv-iface">Connection Mode</label>
             <select class="select" id="wiz-srv-iface">
-              <option value="lanplus">Remote iDRAC (IPMI-over-LAN)</option>
+              <option value="lanplus">Remote BMC (IPMI-over-LAN)</option>
               <option value="open">Local Bare-Metal (/dev/ipmi0, no password)</option>
             </select>
           </div>
+        </div>
+        <div class="form-row-3">
           <div class="field-group">
             <label for="wiz-srv-preset">Fan Curve Preset</label>
             <select class="select" id="wiz-srv-preset">
@@ -1272,6 +1281,23 @@ summary:focus-visible,
               <option value="nvme-storage">nvme-storage (R730xd NVMe/HDD)</option>
               <option value="tower-quiet">tower-quiet (T320/T430/T630)</option>
             </select>
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-inlet">Inlet Sensor Override (optional)</label>
+            <input class="input" id="wiz-srv-inlet" placeholder="auto (e.g. System Temp)">
+          </div>
+          <div class="field-group">
+            <label for="wiz-srv-exhaust">Exhaust Sensor Override (optional)</label>
+            <input class="input" id="wiz-srv-exhaust" placeholder="auto (e.g. PCH Temp)">
+          </div>
+        </div>
+        <div class="form-row" id="wiz-sm-row" style="display:none">
+          <div class="field-group">
+            <label for="wiz-srv-sm-zones">Supermicro Fan Zones (comma-separated, default 0, 1)</label>
+            <input class="input" id="wiz-srv-sm-zones" value="0, 1" placeholder="e.g. 0, 1 or 0">
+          </div>
+          <div class="field-group" style="justify-content:flex-end;font-size:0.78rem;color:var(--text-muted)">
+            Experimental X9–X13 / ATEN support (create your IPMI account in Supermicro BMC UI and enter credentials below).
           </div>
         </div>
         <div class="form-row-3" id="wiz-remote-fields">
@@ -1352,7 +1378,7 @@ summary:focus-visible,
         <div style="display:flex;gap:16px;flex-wrap:wrap">
           <label class="check-row"><input type="checkbox" id="wiz-srv-monitor"><span>Monitor-Only (iDRAC9 ≥ 3.34 / iDRAC10 — 0 fan writes)</span></label>
           <label class="check-row"><input type="checkbox" id="wiz-srv-static" checked><span>Force Static Mode (never revert to loud Dell auto)</span></label>
-          <label class="check-row"><input type="checkbox" id="wiz-srv-pcie"><span>Disable Dell 3rd-Party PCIe Fan Response (<code>0x30 0xce</code>)</span></label>
+          <label class="check-row" id="wiz-pcie-wrap"><input type="checkbox" id="wiz-srv-pcie"><span>Disable Dell 3rd-Party PCIe Fan Response (<code>0x30 0xce</code>)</span></label>
         </div>
         <div class="probe-result-box" id="wiz-probe-result"></div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -1686,12 +1712,21 @@ summary:focus-visible,
                 <input class="input" id="ed-name" placeholder="e.g. r630-backup">
               </div>
               <div class="field-group">
+                <label for="ed-vendor">BMC Vendor</label>
+                <select class="select" id="ed-vendor">
+                  <option value="dell">Dell PowerEdge (iDRAC)</option>
+                  <option value="supermicro">Supermicro X9–X13 (Experimental)</option>
+                </select>
+              </div>
+              <div class="field-group">
                 <label for="ed-iface">Connection Mode</label>
                 <select class="select" id="ed-iface">
-                  <option value="lanplus">Remote iDRAC (lanplus)</option>
+                  <option value="lanplus">Remote BMC (lanplus)</option>
                   <option value="open">Local Bare-Metal (/dev/ipmi0)</option>
                 </select>
               </div>
+            </div>
+            <div class="form-row-3">
               <div class="field-group">
                 <label for="ed-preset">Fan Curve Preset</label>
                 <select class="select" id="ed-preset">
@@ -1701,6 +1736,23 @@ summary:focus-visible,
                   <option value="nvme-storage">nvme-storage</option>
                   <option value="tower-quiet">tower-quiet</option>
                 </select>
+              </div>
+              <div class="field-group">
+                <label for="ed-inlet">Inlet Sensor Override (optional)</label>
+                <input class="input" id="ed-inlet" placeholder="auto (e.g. System Temp)">
+              </div>
+              <div class="field-group">
+                <label for="ed-exhaust">Exhaust Sensor Override (optional)</label>
+                <input class="input" id="ed-exhaust" placeholder="auto (e.g. PCH Temp)">
+              </div>
+            </div>
+            <div class="form-row" id="ed-sm-row" style="display:none">
+              <div class="field-group">
+                <label for="ed-sm-zones">Supermicro Fan Zones (comma-separated)</label>
+                <input class="input" id="ed-sm-zones" value="0, 1" placeholder="e.g. 0, 1 or 0">
+              </div>
+              <div class="field-group" style="justify-content:flex-end;font-size:0.78rem;color:var(--text-muted)">
+                Experimental X9–X13 / ATEN support (Dell-only auto-provisioning &amp; PCIe toggle are hidden).
               </div>
             </div>
             <div class="form-row-3" id="ed-remote-fields">
@@ -1782,7 +1834,7 @@ summary:focus-visible,
               <label class="check-row"><input type="checkbox" id="ed-enabled" checked><span>Enabled</span></label>
               <label class="check-row"><input type="checkbox" id="ed-monitor"><span>Monitor-Only (iDRAC9/10)</span></label>
               <label class="check-row"><input type="checkbox" id="ed-static" checked><span>Force Static Mode</span></label>
-              <label class="check-row"><input type="checkbox" id="ed-pcie"><span>Disable Dell 3rd-Party PCIe Response</span></label>
+              <label class="check-row" id="ed-pcie-wrap"><input type="checkbox" id="ed-pcie"><span>Disable Dell 3rd-Party PCIe Response</span></label>
               <label class="check-row"><input type="checkbox" id="ed-watts"><span>Poll Power Watts (DCMI)</span></label>
             </div>
             <div class="probe-result-box" id="ed-probe-result"></div>
@@ -1863,7 +1915,7 @@ summary:focus-visible,
             <option value="Normal">Normal (Resume Automatic Curve)</option>
             <option value="Quiet">Quiet (Reduced Duty)</option>
             <option value="Turbo">Turbo (High Cooling Boost)</option>
-            <option value="Dell Auto">Dell Auto (iDRAC Dynamic)</option>
+            <option value="Dell Auto">BMC Auto (iDRAC / Supermicro Auto)</option>
           </select>
         </div>
         <div class="field-group">
@@ -2559,7 +2611,7 @@ summary:focus-visible,
         let dotY = null;
 
         if (isEmerg) {
-          dutyText = "Emergency · Dell Auto";
+          dutyText = server.bmc_vendor === "supermicro" ? "Emergency · BMC Auto" : "Emergency · Dell Auto";
         } else if (isPidSrv) {
           dutyText = `PID target ${fmtTemp(srv.pid_target_temp_c)} (${srv.pid_min_fan_pct}–${srv.pid_max_fan_pct}%)`;
         } else {
@@ -3622,20 +3674,44 @@ summary:focus-visible,
 
   let wizProvisionedMeta = null;
 
+  function parseZoneCsv(raw) {
+    const out = [];
+    for (const part of String(raw || "").split(/[,\s]+/)) {
+      const t = part.trim();
+      if (!t) continue;
+      const n = Number(t);
+      if (Number.isInteger(n) && n >= 0 && n <= 15 && !out.includes(n)) out.push(n);
+    }
+    return out;
+  }
+
   function toggleWizIfaceFields() {
+    const vendor = document.getElementById("wiz-srv-vendor")?.value || "dell";
+    const isSm = vendor === "supermicro";
     const iface = document.getElementById("wiz-srv-iface")?.value || "lanplus";
-    const pwMode = document.getElementById("wiz-srv-pw-mode")?.value || "provision";
+    const pwSel = document.getElementById("wiz-srv-pw-mode");
+    if (pwSel) {
+      const provOpt = pwSel.querySelector('option[value="provision"]');
+      if (provOpt) { provOpt.hidden = isSm; provOpt.disabled = isSm; }
+      if (isSm && pwSel.value === "provision") pwSel.value = "secret_file";
+    }
+    const pwMode = pwSel?.value || "provision";
     const isLocal = iface === "open";
     const rem = document.getElementById("wiz-remote-fields");
     const provBox = document.getElementById("wiz-provision-box");
     const secRow = document.getElementById("wiz-pw-secret-row");
     const envRow = document.getElementById("wiz-pw-env-row");
+    const smRow = document.getElementById("wiz-sm-row");
+    const pcieWrap = document.getElementById("wiz-pcie-wrap");
     if (rem) rem.style.display = isLocal ? "none" : "grid";
-    if (provBox) provBox.style.display = (!isLocal && pwMode === "provision") ? "flex" : "none";
+    if (provBox) provBox.style.display = (!isLocal && !isSm && pwMode === "provision") ? "flex" : "none";
     if (secRow) secRow.style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
     if (envRow) envRow.style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
+    if (smRow) smRow.style.display = isSm ? "grid" : "none";
+    if (pcieWrap) pcieWrap.style.display = isSm ? "none" : "inline-flex";
   }
 
+  document.getElementById("wiz-srv-vendor")?.addEventListener("change", toggleWizIfaceFields);
   document.getElementById("wiz-srv-iface")?.addEventListener("change", toggleWizIfaceFields);
   document.getElementById("wiz-srv-pw-mode")?.addEventListener("change", toggleWizIfaceFields);
 
@@ -3718,9 +3794,18 @@ summary:focus-visible,
       ? null
       : (isStaged ? wizProvisionedMeta.privilege_level : (document.getElementById("wiz-srv-priv")?.value || null));
     const emerg = Number(document.getElementById("wiz-srv-emerg")?.value || 74);
+    const vendor = document.getElementById("wiz-srv-vendor")?.value || "dell";
+    const isSm = vendor === "supermicro";
+    const smZones = isSm ? parseZoneCsv(document.getElementById("wiz-srv-sm-zones")?.value) : [];
+    const inletSensor = (document.getElementById("wiz-srv-inlet")?.value || "").trim();
+    const exhaustSensor = (document.getElementById("wiz-srv-exhaust")?.value || "").trim();
     return {
       name,
       enabled: true,
+      bmc_vendor: vendor,
+      supermicro_zones: isSm && smZones.length ? smZones : null,
+      inlet_sensor: inletSensor || null,
+      exhaust_sensor: exhaustSensor || null,
       ipmi_interface: iface,
       idrac_host: host,
       idrac_username: isLocal ? "" : (isStaged ? wizProvisionedMeta.username : (document.getElementById("wiz-srv-user")?.value || "").trim()),
@@ -3731,7 +3816,7 @@ summary:focus-visible,
       preset: document.getElementById("wiz-srv-preset")?.value || "balanced-1u",
       monitor_only: Boolean(document.getElementById("wiz-srv-monitor")?.checked),
       force_static_mode: Boolean(document.getElementById("wiz-srv-static")?.checked),
-      disable_pcie_response: Boolean(document.getElementById("wiz-srv-pcie")?.checked),
+      disable_pcie_response: isSm ? false : Boolean(document.getElementById("wiz-srv-pcie")?.checked),
       emergency_threshold_c: emerg,
     };
   }
@@ -3843,14 +3928,26 @@ summary:focus-visible,
   let edProvisionedMeta = null;
 
   function toggleEdIfaceFields() {
+    const vendor = document.getElementById("ed-vendor")?.value || "dell";
+    const isSm = vendor === "supermicro";
     const iface = document.getElementById("ed-iface")?.value || "lanplus";
-    const pwMode = document.getElementById("ed-pw-mode")?.value || "secret_file";
+    const pwSel = document.getElementById("ed-pw-mode");
+    if (pwSel) {
+      const provOpt = pwSel.querySelector('option[value="provision"]');
+      if (provOpt) { provOpt.hidden = isSm; provOpt.disabled = isSm; }
+      if (isSm && pwSel.value === "provision") pwSel.value = "secret_file";
+    }
+    const pwMode = pwSel?.value || "secret_file";
     const isLocal = iface === "open";
     document.getElementById("ed-remote-fields").style.display = isLocal ? "none" : "grid";
     const provBox = document.getElementById("ed-provision-box");
-    if (provBox) provBox.style.display = (!isLocal && pwMode === "provision") ? "flex" : "none";
+    if (provBox) provBox.style.display = (!isLocal && !isSm && pwMode === "provision") ? "flex" : "none";
     document.getElementById("ed-pw-secret-row").style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
     document.getElementById("ed-pw-env-row").style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
+    const smRow = document.getElementById("ed-sm-row");
+    const pcieWrap = document.getElementById("ed-pcie-wrap");
+    if (smRow) smRow.style.display = isSm ? "grid" : "none";
+    if (pcieWrap) pcieWrap.style.display = isSm ? "none" : "inline-flex";
     checkEditorHostSwapWarning();
   }
 
@@ -3866,7 +3963,7 @@ summary:focus-visible,
     warn.style.display = (changed && pwMode === "secret_file" && !pw) ? "flex" : "none";
   }
 
-  ["ed-iface", "ed-pw-mode"].forEach(id => document.getElementById(id)?.addEventListener("change", toggleEdIfaceFields));
+  ["ed-vendor", "ed-iface", "ed-pw-mode"].forEach(id => document.getElementById(id)?.addEventListener("change", toggleEdIfaceFields));
   ["ed-host", "ed-user", "ed-pw"].forEach(id => document.getElementById(id)?.addEventListener("input", checkEditorHostSwapWarning));
 
   function openServerEditor(srv = null) {
@@ -3874,8 +3971,12 @@ summary:focus-visible,
     edProvisionedMeta = null;
     const ed = document.getElementById("set-server-editor");
     if (ed) ed.style.display = "flex";
-    document.getElementById("set-editor-title").textContent = srv ? `Edit Server: ${srv.name}` : "Add New Dell PowerEdge Server";
+    document.getElementById("set-editor-title").textContent = srv ? `Edit Server: ${srv.name}` : "Add New Server";
     document.getElementById("ed-name").value = srv ? srv.name : "";
+    document.getElementById("ed-vendor").value = (srv && srv.bmc_vendor) ? srv.bmc_vendor : "dell";
+    document.getElementById("ed-sm-zones").value = (srv && srv.supermicro_zones && srv.supermicro_zones.length) ? srv.supermicro_zones.join(", ") : "0, 1";
+    document.getElementById("ed-inlet").value = (srv && srv.inlet_sensor) ? srv.inlet_sensor : "";
+    document.getElementById("ed-exhaust").value = (srv && srv.exhaust_sensor) ? srv.exhaust_sensor : "";
     document.getElementById("ed-iface").value = srv ? srv.ipmi_interface : "lanplus";
     document.getElementById("ed-host").value = srv ? srv.idrac_host : "";
     document.getElementById("ed-user").value = srv ? srv.idrac_username : "dmfc-fanctrl";
@@ -3912,7 +4013,7 @@ summary:focus-visible,
       return `
         <div class="settings-server-row">
           <div class="settings-server-meta">
-            <strong>${esc(s.name)} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
+            <strong>${esc(s.name)} ${s.bmc_vendor === "supermicro" ? `<span class="badge badge-accent">SUPERMICRO EXP</span>` : ""} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
             <span class="settings-server-sub">${s.ipmi_interface === "open" ? "local" : `${esc(s.idrac_host)} · ${esc(s.idrac_username)}`} · Emerg ${s.emergency_threshold_c}°C</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
@@ -4084,10 +4185,19 @@ summary:focus-visible,
     const pwMode = isLocal
       ? "none"
       : (isStaged ? "staged_secret" : (pwModeUi === "env" ? "env" : (editingOriginalServer && !pw ? "keep" : "secret_file")));
+    const vendor = document.getElementById("ed-vendor").value || "dell";
+    const isSm = vendor === "supermicro";
+    const smZones = isSm ? parseZoneCsv(document.getElementById("ed-sm-zones")?.value) : [];
+    const inletSensor = (document.getElementById("ed-inlet")?.value || "").trim();
+    const exhaustSensor = (document.getElementById("ed-exhaust")?.value || "").trim();
     return {
       original_name: editingOriginalServer ? editingOriginalServer.name : null,
       name,
       enabled: document.getElementById("ed-enabled").checked,
+      bmc_vendor: vendor,
+      supermicro_zones: isSm ? smZones : [],
+      inlet_sensor: inletSensor,
+      exhaust_sensor: exhaustSensor,
       ipmi_interface: iface,
       idrac_host: host,
       idrac_username: isLocal ? "" : (isStaged ? edProvisionedMeta.username : document.getElementById("ed-user").value.trim()),
@@ -4098,7 +4208,7 @@ summary:focus-visible,
       preset: document.getElementById("ed-preset").value || null,
       monitor_only: document.getElementById("ed-monitor").checked,
       force_static_mode: document.getElementById("ed-static").checked,
-      disable_pcie_response: document.getElementById("ed-pcie").checked,
+      disable_pcie_response: isSm ? false : document.getElementById("ed-pcie").checked,
       poll_power_watts: document.getElementById("ed-watts").checked,
       emergency_threshold_c: Number(document.getElementById("ed-emerg").value || 74),
     };

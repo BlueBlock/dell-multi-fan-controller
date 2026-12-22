@@ -107,6 +107,11 @@ pub struct ServerSettingsView {
     pub name: String,
     pub enabled: bool,
     pub monitor_only: bool,
+    pub bmc_vendor: String,
+    pub supermicro_zones: Vec<u8>,
+    pub supermicro_auto_mode: Option<u8>,
+    pub inlet_sensor: Option<String>,
+    pub exhaust_sensor: Option<String>,
     pub preset: Option<String>,
     pub ipmi_interface: String,
     pub idrac_host: String,
@@ -163,6 +168,16 @@ pub struct ServerUpsertRequest {
     pub enabled: bool,
     #[serde(default)]
     pub monitor_only: bool,
+    #[serde(default)]
+    pub bmc_vendor: Option<String>,
+    #[serde(default)]
+    pub supermicro_zones: Option<Vec<u8>>,
+    #[serde(default)]
+    pub supermicro_auto_mode: Option<u8>,
+    #[serde(default)]
+    pub inlet_sensor: Option<String>,
+    #[serde(default)]
+    pub exhaust_sensor: Option<String>,
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
@@ -243,6 +258,8 @@ pub struct TestServerRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub bmc_vendor: Option<String>,
+    #[serde(default)]
+    pub supermicro_zones: Option<Vec<u8>>,
     #[serde(default)]
     pub ipmi_interface: Option<String>,
     #[serde(default)]
@@ -459,6 +476,11 @@ impl SettingsStore {
                 name: srv.name.clone(),
                 enabled: srv.enabled,
                 monitor_only: srv.monitor_only,
+                bmc_vendor: srv.bmc_vendor.as_str().to_string(),
+                supermicro_zones: srv.supermicro_zones.clone(),
+                supermicro_auto_mode: srv.supermicro_auto_mode,
+                inlet_sensor: srv.inlet_sensor.clone(),
+                exhaust_sensor: srv.exhaust_sensor.clone(),
                 preset,
                 ipmi_interface: srv.ipmi_interface.as_str().to_string(),
                 idrac_host: srv.idrac_host.clone(),
@@ -578,7 +600,7 @@ impl SettingsStore {
             return Err("Config directory is mounted read-only; wizard cannot save".to_string());
         }
         if req.servers.is_empty() {
-            return Err("Add at least one Dell PowerEdge server before saving".to_string());
+            return Err("Add at least one server before saving".to_string());
         }
         if !req.servers.iter().any(|s| s.enabled) {
             return Err("At least one server must be enabled".to_string());
@@ -860,18 +882,23 @@ impl SettingsStore {
             },
         };
 
-        let supermicro_zones: Vec<u8> = existing_raw
-            .as_ref()
-            .and_then(|raw| raw.get("supermicro_zones"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_u64())
-                    .filter(|&z| z <= 15)
-                    .map(|z| z as u8)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let supermicro_zones: Vec<u8> = match req.supermicro_zones.as_ref() {
+            Some(zones) if !zones.is_empty() => {
+                zones.iter().copied().filter(|&z| z <= 15).collect()
+            }
+            _ => existing_raw
+                .as_ref()
+                .and_then(|raw| raw.get("supermicro_zones"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64())
+                        .filter(|&z| z <= 15)
+                        .map(|z| z as u8)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
 
         Ok(ServerConfig {
             name: req
@@ -1119,6 +1146,40 @@ impl SettingsStore {
         obj.insert("name".into(), json!(name));
         obj.insert("enabled".into(), json!(req.enabled));
         obj.insert("monitor_only".into(), json!(req.monitor_only));
+        if let Some(ref raw_vendor) = req.bmc_vendor {
+            let vendor = BmcVendor::parse(raw_vendor)?;
+            if vendor == BmcVendor::Supermicro {
+                obj.insert("bmc_vendor".into(), json!("supermicro"));
+            } else {
+                obj.remove("bmc_vendor");
+            }
+        }
+        if let Some(ref zones) = req.supermicro_zones {
+            if zones.is_empty() {
+                obj.remove("supermicro_zones");
+            } else {
+                obj.insert("supermicro_zones".into(), json!(zones));
+            }
+        }
+        if let Some(mode) = req.supermicro_auto_mode {
+            obj.insert("supermicro_auto_mode".into(), json!(mode));
+        }
+        if let Some(ref sensor) = req.inlet_sensor {
+            let trimmed = sensor.trim();
+            if trimmed.is_empty() {
+                obj.remove("inlet_sensor");
+            } else {
+                obj.insert("inlet_sensor".into(), json!(trimmed));
+            }
+        }
+        if let Some(ref sensor) = req.exhaust_sensor {
+            let trimmed = sensor.trim();
+            if trimmed.is_empty() {
+                obj.remove("exhaust_sensor");
+            } else {
+                obj.insert("exhaust_sensor".into(), json!(trimmed));
+            }
+        }
         if local_open {
             obj.insert("ipmi_interface".into(), json!("open"));
             obj.insert("idrac_host".into(), json!("local"));
