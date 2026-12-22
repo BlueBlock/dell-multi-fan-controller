@@ -50,7 +50,7 @@ use dell_multi_fan_controller::probe::{
 use dell_multi_fan_controller::schedule::{
     active_schedule_at, parse_hhmm, OverrideMode, OverrideStore, ScheduleRule,
 };
-use dell_multi_fan_controller::settings::{SettingsStore, TestServerRequest};
+use dell_multi_fan_controller::settings::{ServerUpsertRequest, SettingsStore, TestServerRequest};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::telemetry::TelemetryState;
 use dell_multi_fan_controller::web::{
@@ -6519,6 +6519,7 @@ fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
         original_name: Some("truenas-x10".to_string()),
         name: Some("truenas-x10".to_string()),
         bmc_vendor: None,
+        supermicro_zones: None,
         ipmi_interface: Some("lanplus".to_string()),
         idrac_host: "192.0.2.20".to_string(),
         idrac_username: "ADMIN".to_string(),
@@ -6533,6 +6534,48 @@ fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
     let resolved = store.resolve_test_server_config(&req).unwrap();
     assert_eq!(resolved.bmc_vendor, BmcVendor::Supermicro);
     assert_eq!(resolved.supermicro_zones, vec![0]);
+
+    // Round-trip save_server with Supermicro vendor, zones, and custom ambient sensors.
+    let upsert = ServerUpsertRequest {
+        original_name: Some("truenas-x10".to_string()),
+        name: "truenas-x10".to_string(),
+        enabled: true,
+        monitor_only: false,
+        bmc_vendor: Some("supermicro".to_string()),
+        supermicro_zones: Some(vec![0, 1]),
+        supermicro_auto_mode: Some(2),
+        inlet_sensor: Some("System Temp".to_string()),
+        exhaust_sensor: Some("PCH Temp".to_string()),
+        preset: Some("quiet-2u".to_string()),
+        ipmi_interface: Some("lanplus".to_string()),
+        idrac_host: "192.0.2.20".to_string(),
+        idrac_username: "ADMIN".to_string(),
+        ipmi_port: None,
+        ipmi_cipher_suite: None,
+        ipmi_privilege_level: None,
+        ipmi_batch_mode: None,
+        password_mode: Some("keep".to_string()),
+        password: None,
+        idrac_password_env: None,
+        emergency_threshold_c: Some(75),
+        hysteresis_down_c: None,
+        min_step_hold_seconds: None,
+        force_static_mode: Some(false),
+        shutdown_fan_pct: None,
+        max_fan_rpm_guard: None,
+        poll_power_watts: None,
+        detect_failed_fans: None,
+        auto_damp_hunting: None,
+        disable_pcie_response: Some(false),
+        fan_curve: None,
+    };
+    let view = store.save_server(&upsert).unwrap();
+    let saved = &view.servers[0];
+    assert_eq!(saved.bmc_vendor, "supermicro");
+    assert_eq!(saved.supermicro_zones, vec![0, 1]);
+    assert_eq!(saved.supermicro_auto_mode, Some(2));
+    assert_eq!(saved.inlet_sensor.as_deref(), Some("System Temp"));
+    assert_eq!(saved.exhaust_sensor.as_deref(), Some("PCH Temp"));
 }
 
 #[test]

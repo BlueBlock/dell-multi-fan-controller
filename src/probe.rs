@@ -60,7 +60,7 @@ impl ProbeReport {
             "- **Controller version:** `dell-multi-fan-controller {}`\n",
             self.controller_version
         ));
-        out.push_str("- **Probe mode:** Read-only (no fan speeds or iDRAC settings modified)\n");
+        out.push_str("- **Probe mode:** Read-only (no fan speeds or BMC settings modified)\n");
         out.push_str(
             "- **Privacy:** Allowlist-filtered & scrubbed (no IPs, hostnames, credentials, MACs, Service Tags, or serial numbers)\n\n",
         );

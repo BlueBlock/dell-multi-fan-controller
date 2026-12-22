@@ -1,7 +1,7 @@
 use dell_multi_fan_controller::auth::AuthManager;
 use dell_multi_fan_controller::config::{
-    load_config, load_config_metadata_only, mqtt_config_from_env, ControllerConfig, FanBand,
-    HaRole, MqttConfig, SecretString, ServerConfig,
+    load_config, load_config_metadata_only, mqtt_config_from_env, BmcVendor, ControllerConfig,
+    FanBand, HaRole, MqttConfig, SecretString, ServerConfig,
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_full, initial_state, log_line,
@@ -85,7 +85,7 @@ Usage:\n  \
   {name} --healthcheck [--config <path>] [--web-ui-bind <addr>]\n  \
   {name} --test-webhooks [--config <path>]\n  \
   {name} --probe [--config <path>] [--server <name>] [--generate-config]\n  \
-  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-timeout <sec>] [--generate-config]\n  \
+  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-vendor dell|supermicro] [--probe-timeout <sec>] [--generate-config]\n  \
   {name} --summarize-log <path> [--config <path>]\n  \
   {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
@@ -99,7 +99,8 @@ Options:\n  \
   --probe                  Run read-only scrubbed hardware probe for servers in servers.json\n  \
   --server <name>          Limit --probe to one server name from servers.json\n  \
   --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
-  --probe-user <user>      iDRAC username for --probe-host (default: root)\n  \
+  --probe-user <user>      BMC/iDRAC username for --probe-host (default: root)\n  \
+  --probe-vendor <vendor>  BMC vendor for --probe-host: dell (default) or supermicro\n  \
   --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
   --generate-config        Emit a starter servers.json server snippet alongside --probe / --probe-host\n  \
   --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
@@ -434,6 +435,7 @@ fn wait_for_initial_config(
 fn run_standalone_probe(
     host: String,
     user: String,
+    vendor: BmcVendor,
     timeout_seconds: u64,
     generate_config: bool,
 ) -> ExitCode {
@@ -449,6 +451,7 @@ fn run_standalone_probe(
 
     let server = ServerConfig {
         name: "probe".to_string(),
+        bmc_vendor: vendor,
         idrac_host: host.clone(),
         idrac_username: user.clone(),
         idrac_password: password,
@@ -461,7 +464,10 @@ fn run_standalone_probe(
         ..ServerConfig::default()
     };
 
-    eprintln!("Running read-only scrubbed hardware probe (timeout={timeout_seconds}s)...");
+    eprintln!(
+        "Running read-only scrubbed hardware probe (vendor={}, timeout={timeout_seconds}s)...",
+        vendor.as_str()
+    );
     let runner = IpmitoolRunner::default();
     let report = run_probe(&runner, &server, timeout_seconds);
 
@@ -599,6 +605,7 @@ fn main() -> ExitCode {
     let mut probe_server_filter: Option<String> = None;
     let mut probe_host: Option<String> = None;
     let mut probe_user = "root".to_string();
+    let mut probe_vendor = BmcVendor::Dell;
     let mut probe_timeout: u64 = 20;
     let mut summarize_log: Option<PathBuf> = None;
     let mut cli_config_path: Option<PathBuf> = None;
@@ -674,6 +681,22 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--probe-vendor" => {
+                i += 1;
+                match args.get(i).map(|v| BmcVendor::parse(v)) {
+                    Some(Ok(v)) => probe_vendor = v,
+                    Some(Err(err)) => {
+                        eprintln!("Fatal CLI error: --probe-vendor: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    None => {
+                        eprintln!(
+                            "Fatal CLI error: --probe-vendor requires 'dell' or 'supermicro'"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             "--probe-timeout" => {
                 i += 1;
                 match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
@@ -721,7 +744,13 @@ fn main() -> ExitCode {
     }
 
     if let Some(host) = probe_host {
-        return run_standalone_probe(host, probe_user, probe_timeout, generate_config);
+        return run_standalone_probe(
+            host,
+            probe_user,
+            probe_vendor,
+            probe_timeout,
+            generate_config,
+        );
     }
 
     let config_path = cli_config_path
