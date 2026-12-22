@@ -4,6 +4,27 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-22
+
+### Added
+- **Experimental Supermicro BMC Support (`X9`–`X13` / ATEN BMCs) (`src/config.rs`, `src/ipmi.rs`, `src/controller.rs`, `src/probe.rs`, `src/mqtt.rs`, `web/index.html`):**
+  - Opt-in per-server or `defaults` `"bmc_vendor": "supermicro"` mode (existing `v1.x` Dell configs remain unchanged and default to `"dell"`).
+  - Clean-room raw IPMI driver using `0x30 0x45` (fan mode) and `0x30 0x70 0x66` (per-zone duty across configurable `supermicro_zones`, default `[0, 1]`, with per-zone `fan_zones` offset/min/max support).
+  - Automatically captures the pre-override Supermicro fan mode byte (`0x30 0x45 0x00`, modes `0`–`11`) before entering Full (`0x01`) mode and restores that exact mode on emergency or shutdown (never restoring `0x01` Full; falls back to `0x00` Standard unless `supermicro_auto_mode` is configured).
+  - Checks current BMC fan mode before writing so band changes skip redundant `0x30 0x45 0x01 0x01` commands (preventing 100% ramp spikes), adds an interruptible 2.5s BMC settle delay on Full-mode transitions + 200ms inter-zone spacing, and surfaces zone-specific error hints (`zone 0x01`) if a single-zone board rejects zone 1.
+  - Community-verified on **Supermicro X10SRA-F** (AST2400 BMC, FW `3.88`) via read-only probe and active remote `lanplus` control (#20).
+  - Supermicro targets run read-only `0x30 0x45 0x00`, zone duty readback (`0x30 0x70 0x66 0x00 <zone>`), and an X14/H14 OpenBMC detection check in `--probe` / Web UI **Probe** (skipping Dell's `0x30 0xce` query), display a `SUPERMICRO EXP` badge in the Web UI, and register under Supermicro device metadata (`BMC Reachable`) in Home Assistant MQTT Auto-Discovery.
+  - Note: For on-host Supermicro setups requiring local `drivetemp`/`smartctl` HDD standby-guard or deep X14/H14 OpenBMC daemon control, see [petersulyok/smfc](https://github.com/petersulyok/smfc) (also acknowledged as a Supermicro protocol reference).
+- **Custom `inlet_sensor` & `exhaust_sensor` SDR Mapping (`src/config.rs`, `src/controller.rs`, `config/servers.schema.json`):**
+  - Added optional `"inlet_sensor"` and `"exhaust_sensor"` fields (server-level and `defaults`-inheritable; case-insensitive exact-then-substring match) so Supermicro (`System Temp`, `PCH Temp`, `Peripheral Temp`) and non-standard Dell boards populate the Web UI Inlet/Exhaust cards, history charts, Prometheus metrics, and Home Assistant MQTT sensors.
+
+### Fixed
+- **VRM Sensor Auto-Detection Filter (`src/ipmi.rs`):**
+  - Excluded VRM sensors (e.g. Supermicro `VcpuVRM Temp` on entity `8.1`) from auto-detected CPU sockets unless the SDR entity is `3.x` (Processor), preventing false multi-socket readouts and socket-skew hints.
+- **Settings UI "Test Connection" Vendor Preservation (`src/settings.rs`):**
+  - Preserves an existing server's `bmc_vendor` and `supermicro_zones` when running **Test Connection** in the Settings UI, and refuses Dell-only dedicated IPMI user auto-provisioning on Supermicro targets.
+- **Tests:** Expanded test suite to **120** Rust unit/integration tests and **9** Playwright Web UI E2E tests.
+
 ## [1.13.1] - 2026-12-14
 
 ### Fixed

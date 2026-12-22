@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.14.0
+
+- Added experimental **Supermicro BMC support (`X9`–`X13` / ATEN BMCs)** via `"bmc_vendor": "supermicro"` (remote IPMI `0x30 0x45` / `0x30 0x70 0x66` zone control with prior-mode capture/restore, BMC settle pauses, Supermicro `Probe` output, `SUPERMICRO EXP` UI badge, and Supermicro Home Assistant MQTT Auto-Discovery device metadata; verified on X10SRA-F).
+- Added optional `"inlet_sensor"` and `"exhaust_sensor"` SDR mapping for both Dell and Supermicro hosts (e.g., mapping `System Temp` / `PCH Temp` to Web UI cards, history charts, Prometheus, and Home Assistant MQTT).
+- Excluded VRM sensors (e.g., `VcpuVRM Temp` on entity `8.x`) from auto-detected CPU sockets to prevent false multi-socket skew hints.
+
 ## 1.13.1
 
 - Updated **Auto-Create Dedicated Account** default privilege for active fan control to a dedicated isolated `ADMINISTRATOR` account (`dmfc-fanctrl`, unique 20-char random password, `root` still discarded) because Dell iDRAC requires `ADMINISTRATOR` privilege for OEM NetFn `0x30` raw fan commands (`0x30 0x30` / `0x30 0xce`); `monitor_only` servers automatically select read-only `USER` privilege.

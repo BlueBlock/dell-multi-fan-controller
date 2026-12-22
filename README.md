@@ -69,7 +69,7 @@ The single Rust binary embeds an offline, zero-CDN Web UI on port **`8080`** (en
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.13.1 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.14.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 # Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
@@ -214,6 +214,7 @@ To protect against a controller host rebooting or crashing without ever running 
 | **13th-gen PowerEdge** (iDRAC8, e.g. R630/R730/R730xd) | Supported | Requires **IPMI Over LAN** enabled. Tested with mixed OEM & third-party PCIe/NVMe hardware. |
 | **14th-gen PowerEdge** (iDRAC9, older firmware `<= 3.30.30.30`) | Supported | Dell removed raw manual fan control (`0x30 0x30`) in newer iDRAC9 firmware releases (`>= 3.34.34.34`). |
 | **14th-gen+ PowerEdge** (iDRAC9 newer firmware / iDRAC10) | Not supported *(monitor-only supported)* | Newer firmware rejects raw manual fan writes; use `"monitor_only": true` for read-only Web UI / Prometheus / MQTT telemetry, and see [Alternatives for Newer iDRAC9 and iDRAC10 Servers](COMPATIBILITY.md#alternatives-for-newer-idrac9-and-idrac10-servers) for `racadm`/Redfish and third-party hardware options. |
+| **Supermicro X9–X13 / ATEN BMCs** *(Experimental)* | Supported (`bmc_vendor: "supermicro"`) | Opt-in raw IPMI `0x30 0x45` / `0x30 0x70 0x66` zone control with automatic prior-mode capture/restore, settle delays, and `inlet_sensor`/`exhaust_sensor` mapping. Verified on X10SRA-F (AST2400). X14/H14 OpenBMC stacks are not yet supported; for on-host Supermicro `drivetemp`/`smartctl` HDD standby-guard setups, see [petersulyok/smfc](https://github.com/petersulyok/smfc). |
 
 - **CPU-zone visibility only:** This controller reads iDRAC CPU-zone temperature sensors (`entity 3.x` or `CPU` sensor names). If a chassis holds NVMe drives, HBAs, NICs, or GPUs whose temperatures iDRAC cannot read, validate a conservative static floor (`fan_curve[0]`) against OS-level telemetry (`smartctl`, `nvme smart-log`, `nvidia-smi`). See [COMPATIBILITY.md](COMPATIBILITY.md) for the community-tested PowerEdge matrix and third-party hardware thermal notes.
 
@@ -229,7 +230,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.13.1 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.14.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -308,7 +309,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.14.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -358,7 +359,7 @@ Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`,
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.14.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -392,7 +393,7 @@ networks:
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.13.1`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y.Z`** (e.g. `:1.14.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
 - **`:X.Y`** (e.g. `:1.13`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
@@ -578,6 +579,9 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `ipmi_privilege_level` | string / null | `null` | Optional IPMI session privilege (`"user"`, `"operator"`, or `"administrator"` → `ipmitool -L`); automatically set by **Auto-Create Dedicated Account** (`"administrator"` for active Dell OEM `0x30` fan control, `"user"` for read-only `monitor_only`) |
 | `ipmi_cipher_suite` / `ipmi_port` / `ipmi_batch_mode` | int / bool | `null` / `false` | Optional `-C <cipher>`, `-p <port>`, and single-session `ipmitool shell` batch polling (`ipmi_batch_mode: true`) |
 | `control_sensors` | array | `[]` | Optional custom SDR temperature sensor names/substrings to treat as CPU control sensors (e.g. `["CPU1 Temp"]` for iDRAC6 R710) |
+| `inlet_sensor` / `exhaust_sensor` | string / null | `null` | Optional custom SDR sensor names/substrings mapped to Inlet and Exhaust telemetry (e.g. `"System Temp"` / `"PCH Temp"` on Supermicro or non-standard Dell boards; falls back to auto-detecting `inlet`/`ambient`/`exhaust` when omitted) |
+| `bmc_vendor` | string | `"dell"` | Target BMC protocol: `"dell"` (default) or `"supermicro"` (experimental X9–X13 / ATEN support via `0x30 0x45` + `0x30 0x70 0x66`) |
+| `supermicro_zones` / `supermicro_auto_mode` | array / int | `[0, 1]` / `null` | Supermicro fan zones (`0..15`) to write when `bmc_vendor: "supermicro"`, and optional explicit auto mode byte to restore on emergency/exit (`0` Standard, `2` Optimal, `4` Heavy IO, etc.; when omitted, captures & restores the pre-override mode from `0x30 0x45 0x00`) |
 | `extra_sdr_sensors` | array | `[]` | Additional iDRAC SDR thermal sensors (`name`, `match_pattern`, `fan_curve`, `emergency_threshold_c`) arbitrated via `max(duty)` |
 | `external_sensors` | array | `[]` | External GPU / NVMe / HDD sensors via MQTT (`topic`) or HTTP (`url`, `format`: `"plain"`\|`"json"`\|`"prometheus"`, `metric`/`json_path`) with `stale_after_seconds` & `stale_fan_pct` failsafe |
 | `schedules` | array | `[]` | Time-of-day quiet-hours windows (`name`, `days`, `start`/`end` `"HH:MM"` incl. overnight wrap, `fan_offset_pct`, `min_fan_pct`, `max_fan_pct`; always bypassed on emergency) |
@@ -603,6 +607,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 |---|---|
 | Enable Dell automatic (dynamic) fan mode | `0x30 0x30 0x01 0x01` |
 | Enable manual (static) fan mode | `0x30 0x30 0x01 0x00` |
+| Supermicro *(experimental)*: read/set fan mode & zone duty | `0x30 0x45 0x00` / `0x30 0x45 0x01 <mode>` / `0x30 0x70 0x66 0x01 <zone> <pct>` |
 | Set all chassis fans to `N%` static duty | `0x30 0x30 0x02 0xff 0x<hex>` |
 | Disable Dell 3rd-party PCIe fan response (optional OEM pre-command) | `0x30 0xce 0x00 0x16 0x05 0x00 0x00 0x00` |
 
