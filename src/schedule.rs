@@ -150,7 +150,8 @@ impl OverrideMode {
             "normal" | "auto" | "curve" | "default" => Ok(OverrideMode::Normal),
             "quiet" | "silent" => Ok(OverrideMode::Quiet),
             "turbo" | "boost" | "performance" => Ok(OverrideMode::Turbo),
-            "dell auto" | "dell-auto" | "dell_auto" | "dell-dynamic" => Ok(OverrideMode::DellAuto),
+            "dell auto" | "dell-auto" | "dell_auto" | "dell-dynamic" | "bmc auto" | "bmc-auto"
+            | "bmc_auto" => Ok(OverrideMode::DellAuto),
             _ => {
                 if let Some(pct_str) = norm
                     .strip_prefix("fixed:")

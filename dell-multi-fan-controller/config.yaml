@@ -1,5 +1,5 @@
 name: Dell Multi-Fan Controller
-version: "1.13.1"
+version: "1.14.0"
 slug: dell_multi_fan_controller
 description: >-
   Multi-server Dell PowerEdge iDRAC IPMI fan controller with embedded Web UI,

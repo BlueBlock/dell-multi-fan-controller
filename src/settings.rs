@@ -16,7 +16,7 @@ use crate::auth::{
     random_bytes, set_mode_best_effort,
 };
 use crate::config::{
-    parse_config_str_with_env, FanBand, IpmiInterface, IpmiPrivilegeLevel, SecretString,
+    parse_config_str_with_env, BmcVendor, FanBand, IpmiInterface, IpmiPrivilegeLevel, SecretString,
     ServerConfig,
 };
 use crate::telemetry::FanBandDto;
@@ -241,6 +241,8 @@ pub struct TestServerRequest {
     pub original_name: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub bmc_vendor: Option<String>,
     #[serde(default)]
     pub ipmi_interface: Option<String>,
     #[serde(default)]
@@ -836,12 +838,49 @@ impl SettingsStore {
             return Err("iDRAC password is required to test a new remote server".to_string());
         };
 
+        let existing_raw = req
+            .original_name
+            .as_deref()
+            .and_then(|orig| self.find_raw_server_by_name(orig).ok());
+
+        let bmc_vendor = match req
+            .bmc_vendor
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(v) => BmcVendor::parse(v)?,
+            None => match existing_raw
+                .as_ref()
+                .and_then(|raw| raw.get("bmc_vendor"))
+                .and_then(|v| v.as_str())
+            {
+                Some(v) => BmcVendor::parse(v)?,
+                None => BmcVendor::Dell,
+            },
+        };
+
+        let supermicro_zones: Vec<u8> = existing_raw
+            .as_ref()
+            .and_then(|raw| raw.get("supermicro_zones"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_u64())
+                    .filter(|&z| z <= 15)
+                    .map(|z| z as u8)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(ServerConfig {
             name: req
                 .name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "probe".to_string()),
+            bmc_vendor,
+            supermicro_zones,
             ipmi_interface: iface,
             idrac_host: host,
             idrac_username: username,

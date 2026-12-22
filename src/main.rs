@@ -9,7 +9,7 @@ use dell_multi_fan_controller::controller::{
 };
 use dell_multi_fan_controller::external::{spawn_http_sensor_poller, ExternalTempStore};
 use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
-use dell_multi_fan_controller::ipmi::{apply_dell_dynamic, IpmitoolRunner};
+use dell_multi_fan_controller::ipmi::{apply_bmc_dynamic, IpmitoolRunner};
 use dell_multi_fan_controller::mqtt::{spawn_mqtt_client_full, MqttPublisher};
 use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::schedule::OverrideStore;
@@ -1307,6 +1307,7 @@ fn try_hot_reload_config(
                         if prev.idrac_host != srv.idrac_host
                             || prev.ipmi_interface != srv.ipmi_interface
                             || prev.ipmi_port != srv.ipmi_port
+                            || prev.bmc_vendor != srv.bmc_vendor
                         {
                             topology_changed = true;
                         }
@@ -1324,13 +1325,13 @@ fn try_hot_reload_config(
                 let runner = IpmitoolRunner::default();
                 for srv in handed_back_to_monitor {
                     let timeout = srv.effective_timeout(default_timeout_seconds);
-                    match apply_dell_dynamic(&runner, &srv, timeout) {
+                    match apply_bmc_dynamic(&runner, &srv, None, timeout) {
                         Ok(()) => log_line(&format!(
-                            "[{}] switched to monitor_only via hot-reload; restored Dell dynamic fan control",
+                            "[{}] switched to monitor_only via hot-reload; restored automatic BMC fan control",
                             srv.name
                         )),
                         Err(err) => log_line(&format!(
-                            "Warning: [{}] switched to monitor_only but failed to restore Dell dynamic ({err})",
+                            "Warning: [{}] switched to monitor_only but failed to restore automatic BMC fan control ({err})",
                             srv.name
                         )),
                     }

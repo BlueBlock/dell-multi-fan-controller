@@ -2,7 +2,7 @@
 # Paste into: TrueNAS SCALE UI -> Apps -> Discover Apps -> Custom App -> Install via YAML
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.13.1
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.14.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     # Runs as TrueNAS SCALE's built-in non-root `apps` user (UID/GID 568:568).

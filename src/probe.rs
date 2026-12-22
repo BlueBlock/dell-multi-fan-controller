@@ -1,5 +1,8 @@
-use crate::config::ServerConfig;
-use crate::ipmi::{parse_fan_rpms, parse_temperatures, IpmiRunner};
+use crate::config::{BmcVendor, ServerConfig};
+use crate::ipmi::{
+    parse_fan_rpms, parse_supermicro_fan_mode, parse_temperatures, read_supermicro_zone_duty,
+    supermicro_mode_name, IpmiRunner,
+};
 
 const MC_INFO_ALLOWLIST: &[&str] = &[
     "device id",
@@ -25,6 +28,7 @@ const FRU_ALLOWLIST: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReport {
     pub controller_version: String,
+    pub bmc_vendor: String,
     pub mc_info: Vec<(String, String)>,
     pub aux_firmware_rev: Option<String>,
     pub fru_info: Vec<(String, String)>,
@@ -66,7 +70,7 @@ impl ProbeReport {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("product name"));
 
-        out.push_str("#### System & iDRAC Identity\n\n");
+        out.push_str("#### System & BMC Identity\n\n");
         if self.fru_info.is_empty() && self.mc_info.is_empty() && self.aux_firmware_rev.is_none() {
             out.push_str("_No FRU or BMC identity data returned._\n\n");
         } else {
@@ -122,14 +126,25 @@ impl ProbeReport {
                 out.push_str("- **Fan sensors parsed:** 0\n");
             }
         }
-        out.push_str(&format!(
-            "- **Dell 3rd-party PCIe fan response (read-only query):** `{}`\n",
-            escape_md_cell(&self.pcie_response_status)
-        ));
-        out.push_str(&format!(
-            "- **Manual IPMI fan control (`0x30 0x30`):** `{}`\n\n",
-            escape_md_cell(&self.manual_fan_support)
-        ));
+        if self.bmc_vendor == "supermicro" {
+            out.push_str(&format!(
+                "- **Supermicro fan mode (`0x30 0x45 0x00`):** `{}`\n",
+                escape_md_cell(&self.pcie_response_status)
+            ));
+            out.push_str(&format!(
+                "- **BMC stack / manual fan control:** `{}`\n\n",
+                escape_md_cell(&self.manual_fan_support)
+            ));
+        } else {
+            out.push_str(&format!(
+                "- **Dell 3rd-party PCIe fan response (read-only query):** `{}`\n",
+                escape_md_cell(&self.pcie_response_status)
+            ));
+            out.push_str(&format!(
+                "- **Manual IPMI fan control (`0x30 0x30`):** `{}`\n\n",
+                escape_md_cell(&self.manual_fan_support)
+            ));
+        }
 
         out.push_str("#### Temperature SDR (`ipmitool sdr type temperature`)\n\n```text\n");
         if self.temp_sdr_lines.is_empty() {
@@ -204,6 +219,21 @@ impl ProbeReport {
             "balanced-1u"
         };
 
+        if self.bmc_vendor == "supermicro" {
+            let obj = serde_json::json!({
+                "name": server_name,
+                "enabled": true,
+                "bmc_vendor": "supermicro",
+                "monitor_only": true,
+                "supermicro_zones": [0, 1],
+                "idrac_host": host_placeholder,
+                "idrac_username": username,
+                "idrac_password_env": "IDRAC_PW_HOST_01",
+                "emergency_threshold_c": 76
+            });
+            return serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string());
+        }
+
         let needs_pcie_pre = self.pcie_response_status.starts_with("enabled");
 
         let obj = if monitor_only {
@@ -252,7 +282,23 @@ fn escape_md_cell(value: &str) -> String {
 
 /// Sanitize raw command errors so target hostnames, IPs, usernames, or stderr banners never leak.
 pub fn sanitize_command_error(err: &str) -> String {
-    if err.contains("manual fan control (0x30 0x30) rejected") {
+    if let Some(rest) = err
+        .split("manual Supermicro fan control rejected for zone ")
+        .nth(1)
+    {
+        let zone_tok: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == 'x' || *c == 'X')
+            .collect();
+        if !zone_tok.is_empty() {
+            return format!(
+                "manual Supermicro fan control rejected for zone {zone_tok} - try setting supermicro_zones: [0] or monitor_only: true"
+            );
+        }
+    }
+    if err.contains("manual Supermicro fan control") {
+        "manual Supermicro fan control (0x30 0x45 / 0x30 0x70) rejected by BMC - check board generation or set monitor_only: true".to_string()
+    } else if err.contains("manual fan control (0x30 0x30) rejected") {
         "manual fan control (0x30 0x30) rejected by iDRAC firmware - set monitor_only: true for read-only telemetry (see COMPATIBILITY.md)".to_string()
     } else if err.contains("timed out") {
         "timed out".to_string()
@@ -725,33 +771,94 @@ pub fn run_probe<R: IpmiRunner>(
             }
         };
 
-    let pcie_response_status = match runner.run(
-        server,
-        &[
-            "raw", "0x30", "0xce", "0x01", "0x16", "0x05", "0x00", "0x00", "0x00",
-        ],
-        timeout_seconds,
-    ) {
-        Ok(out) => {
-            succeeded += 1;
-            parse_pcie_response_status(&out)
-        }
-        Err(err) => format!(
-            "unsupported or unavailable ({})",
-            sanitize_command_error(&err)
-        ),
-    };
+    let (pcie_response_status, manual_fan_support) = if server.bmc_vendor == BmcVendor::Supermicro {
+        let mut mode_status =
+            match runner.run(server, &["raw", "0x30", "0x45", "0x00"], timeout_seconds) {
+                Ok(out) => {
+                    succeeded += 1;
+                    match parse_supermicro_fan_mode(&out) {
+                        Some(mode) => format!("0x{mode:02x} ({})", supermicro_mode_name(mode)),
+                        None => format!(
+                            "unrecognized response ({})",
+                            scrub_text(out.trim(), &sensitive)
+                        ),
+                    }
+                }
+                Err(err) => format!(
+                    "unsupported or unavailable ({})",
+                    sanitize_command_error(&err)
+                ),
+            };
 
-    let manual_fan_support = assess_manual_fan_support(&mc_info, &fru_info);
-    if manual_fan_support.starts_with("likely blocked") {
+        let mut zone_parts = Vec::new();
+        for &zone in server.effective_supermicro_zones() {
+            match read_supermicro_zone_duty(runner, server, zone, timeout_seconds) {
+                Ok(pct) => {
+                    succeeded += 1;
+                    zone_parts.push(format!("zone {zone}={pct}%"));
+                }
+                Err(err) => {
+                    zone_parts.push(format!("zone {zone}=err({})", sanitize_command_error(&err)));
+                }
+            }
+        }
+        if !zone_parts.is_empty() {
+            mode_status = format!("{mode_status}; {}", zone_parts.join(", "));
+        }
+
+        let openbmc_probe = match runner.run(
+            server,
+            &["raw", "0x2e", "0x04", "0xcf", "0xc2", "0x00", "0x00", "0x01"],
+            timeout_seconds,
+        ) {
+            Ok(out) => {
+                succeeded += 1;
+                format!(
+                    "experimental X9-X13 driver may NOT apply (OpenBMC probe succeeded: {})",
+                    scrub_text(out.trim(), &sensitive)
+                )
+            }
+            Err(_) => {
+                "OpenBMC probe rejected (expected on X9-X13 / ATEN boards; experimental 0x30 0x45 / 0x30 0x70 driver target)"
+                    .to_string()
+            }
+        };
         notes.push(
-            "iDRAC firmware appears to block raw 0x30 0x30 manual fan writes. Add `\"monitor_only\": true` in `servers.json` for read-only Web UI, Prometheus, MQTT, and thermal-alert support (0 IPMI writes), and tune Dell's built-in thermal profile via `racadm`/Redfish (see `COMPATIBILITY.md`)."
+            "Supermicro support is experimental. Start with `\"monitor_only\": true`, verify fan/temperature SDR readings and `0x30 0x45 0x00` mode output, then test active control with `\"max_runtime_minutes\": 10`."
                 .to_string(),
         );
-    }
+        (mode_status, openbmc_probe)
+    } else {
+        let pcie_status = match runner.run(
+            server,
+            &[
+                "raw", "0x30", "0xce", "0x01", "0x16", "0x05", "0x00", "0x00", "0x00",
+            ],
+            timeout_seconds,
+        ) {
+            Ok(out) => {
+                succeeded += 1;
+                parse_pcie_response_status(&out)
+            }
+            Err(err) => format!(
+                "unsupported or unavailable ({})",
+                sanitize_command_error(&err)
+            ),
+        };
+
+        let support = assess_manual_fan_support(&mc_info, &fru_info);
+        if support.starts_with("likely blocked") {
+            notes.push(
+                "iDRAC firmware appears to block raw 0x30 0x30 manual fan writes. Add `\"monitor_only\": true` in `servers.json` for read-only Web UI, Prometheus, MQTT, and thermal-alert support (0 IPMI writes), and tune Dell's built-in thermal profile via `racadm`/Redfish (see `COMPATIBILITY.md`)."
+                    .to_string(),
+            );
+        }
+        (pcie_status, support)
+    };
 
     ProbeReport {
         controller_version: env!("CARGO_PKG_VERSION").to_string(),
+        bmc_vendor: server.bmc_vendor.as_str().to_string(),
         mc_info,
         aux_firmware_rev,
         fru_info,

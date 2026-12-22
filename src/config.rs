@@ -36,6 +36,34 @@ pub struct FanBand {
     pub fan_pct: u8,
 }
 
+/// Target BMC vendor protocol for raw fan control.
+/// Existing `v1.x` configs omit `bmc_vendor` and default to `Dell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BmcVendor {
+    #[default]
+    Dell,
+    Supermicro,
+}
+
+impl BmcVendor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            BmcVendor::Dell => "dell",
+            BmcVendor::Supermicro => "supermicro",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "dell" | "idrac" => Ok(BmcVendor::Dell),
+            "supermicro" | "sm" => Ok(BmcVendor::Supermicro),
+            other => Err(format!(
+                "bmc_vendor must be 'dell' or 'supermicro', got '{other}'"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IpmiInterface {
     #[default]
@@ -338,6 +366,9 @@ pub struct ServerConfig {
     pub name: String,
     pub enabled: bool,
     pub monitor_only: bool,
+    pub bmc_vendor: BmcVendor,
+    pub supermicro_zones: Vec<u8>,
+    pub supermicro_auto_mode: Option<u8>,
     pub ipmi_interface: IpmiInterface,
     pub idrac_host: String,
     pub idrac_username: String,
@@ -370,6 +401,8 @@ pub struct ServerConfig {
     pub exhaust_fan_offset_pct: u8,
     pub exhaust_delta_boost_c: Option<i32>,
     pub exhaust_emergency_threshold_c: Option<i32>,
+    pub inlet_sensor: Option<String>,
+    pub exhaust_sensor: Option<String>,
     pub control_sensors: Vec<String>,
     pub extra_sdr_sensors: Vec<ExtraSdrSensorConfig>,
     pub external_sensors: Vec<ExternalSensorConfig>,
@@ -392,6 +425,9 @@ impl Default for ServerConfig {
             name: String::new(),
             enabled: true,
             monitor_only: false,
+            bmc_vendor: BmcVendor::Dell,
+            supermicro_zones: Vec::new(),
+            supermicro_auto_mode: None,
             ipmi_interface: IpmiInterface::Lanplus,
             idrac_host: String::new(),
             idrac_username: String::new(),
@@ -424,6 +460,8 @@ impl Default for ServerConfig {
             exhaust_fan_offset_pct: 5,
             exhaust_delta_boost_c: None,
             exhaust_emergency_threshold_c: None,
+            inlet_sensor: None,
+            exhaust_sensor: None,
             control_sensors: Vec::new(),
             extra_sdr_sensors: Vec::new(),
             external_sensors: Vec::new(),
@@ -443,6 +481,15 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Supermicro fan zones to write (`[0, 1]` by default when unconfigured).
+    pub fn effective_supermicro_zones(&self) -> &[u8] {
+        if self.supermicro_zones.is_empty() {
+            &[0, 1]
+        } else {
+            &self.supermicro_zones
+        }
+    }
+
     pub fn effective_timeout(&self, default_timeout_seconds: u64) -> u64 {
         match self.command_timeout_seconds {
             Some(t) if t > 0 => t,
@@ -752,6 +799,12 @@ struct RawServerDefaults {
     #[serde(default)]
     ipmi_interface: Option<String>,
     #[serde(default)]
+    bmc_vendor: Option<String>,
+    #[serde(default)]
+    supermicro_zones: Option<Vec<i64>>,
+    #[serde(default)]
+    supermicro_auto_mode: Option<i64>,
+    #[serde(default)]
     ipmi_cipher_suite: Option<i64>,
     #[serde(default)]
     ipmi_port: Option<i64>,
@@ -807,6 +860,10 @@ struct RawServerDefaults {
     exhaust_delta_boost_c: Option<i32>,
     #[serde(default)]
     exhaust_emergency_threshold_c: Option<i32>,
+    #[serde(default)]
+    inlet_sensor: Option<String>,
+    #[serde(default)]
+    exhaust_sensor: Option<String>,
     #[serde(default)]
     curve_interpolation: Option<String>,
     #[serde(default)]
@@ -893,6 +950,12 @@ struct RawServer {
     #[serde(default)]
     idrac_password: Option<String>,
     #[serde(default)]
+    bmc_vendor: Option<String>,
+    #[serde(default)]
+    supermicro_zones: Option<Vec<i64>>,
+    #[serde(default)]
+    supermicro_auto_mode: Option<i64>,
+    #[serde(default)]
     ipmi_cipher_suite: Option<i64>,
     #[serde(default)]
     ipmi_port: Option<i64>,
@@ -948,6 +1011,10 @@ struct RawServer {
     exhaust_delta_boost_c: Option<i32>,
     #[serde(default)]
     exhaust_emergency_threshold_c: Option<i32>,
+    #[serde(default)]
+    inlet_sensor: Option<String>,
+    #[serde(default)]
+    exhaust_sensor: Option<String>,
     #[serde(default)]
     control_sensors: Vec<String>,
     #[serde(default)]
@@ -1897,6 +1964,55 @@ where
             ));
         }
 
+        let bmc_vendor = match item
+            .bmc_vendor
+            .as_deref()
+            .or(defs.bmc_vendor.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_vendor) => BmcVendor::parse(raw_vendor).map_err(|e| format!("{name}: {e}"))?,
+            None => BmcVendor::Dell,
+        };
+
+        let mut supermicro_zones = Vec::new();
+        if let Some(raw_zones) = item
+            .supermicro_zones
+            .as_ref()
+            .or(defs.supermicro_zones.as_ref())
+        {
+            if raw_zones.is_empty() {
+                return Err(format!("{name}: supermicro_zones must not be empty"));
+            }
+            let mut seen = HashSet::new();
+            for &z in raw_zones {
+                if !(0..=15).contains(&z) {
+                    return Err(format!(
+                        "{name}: supermicro_zones entries must be 0..15, got {z}"
+                    ));
+                }
+                let zu = z as u8;
+                if seen.insert(zu) {
+                    supermicro_zones.push(zu);
+                }
+            }
+        }
+
+        let supermicro_auto_mode = match item.supermicro_auto_mode.or(defs.supermicro_auto_mode) {
+            Some(1) => {
+                return Err(format!(
+                    "{name}: supermicro_auto_mode cannot be 1 (Full manual mode); use 0 (Standard), 2 (Optimal), 4 (Heavy IO), etc."
+                ));
+            }
+            Some(m) if (0..=15).contains(&m) => Some(m as u8),
+            Some(m) => {
+                return Err(format!(
+                    "{name}: supermicro_auto_mode must be 0..15 (excluding 1), got {m}"
+                ));
+            }
+            None => None,
+        };
+
         let ipmi_cipher_suite = match item.ipmi_cipher_suite.or(defs.ipmi_cipher_suite) {
             Some(v) if (0..=17).contains(&v) => Some(v as u8),
             Some(v) => return Err(format!("{name}: ipmi_cipher_suite must be 0..17, got {v}")),
@@ -2245,6 +2361,21 @@ where
             SecretString::new(String::new())
         };
 
+        let inlet_sensor = item
+            .inlet_sensor
+            .as_deref()
+            .or(defs.inlet_sensor.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let exhaust_sensor = item
+            .exhaust_sensor
+            .as_deref()
+            .or(defs.exhaust_sensor.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let control_sensors: Vec<String> = item
             .control_sensors
             .into_iter()
@@ -2506,6 +2637,9 @@ where
             name,
             enabled: item.enabled,
             monitor_only: item.monitor_only,
+            bmc_vendor,
+            supermicro_zones,
+            supermicro_auto_mode,
             ipmi_interface,
             idrac_host: item.idrac_host,
             idrac_username: item.idrac_username,
@@ -2538,6 +2672,8 @@ where
             exhaust_fan_offset_pct: exhaust_fan_offset_raw as u8,
             exhaust_delta_boost_c,
             exhaust_emergency_threshold_c,
+            inlet_sensor,
+            exhaust_sensor,
             control_sensors,
             extra_sdr_sensors,
             external_sensors,

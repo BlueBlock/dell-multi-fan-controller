@@ -99,6 +99,9 @@
       "type": "object",
       "properties": {
         "preset": { "type": ["string", "null"], "enum": ["quiet-2u", "balanced-1u", "nvme-storage", "tower-quiet", null] },
+        "bmc_vendor": { "type": "string", "enum": ["dell", "supermicro"], "default": "dell" },
+        "supermicro_zones": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0, "maximum": 15 } },
+        "supermicro_auto_mode": { "type": ["integer", "null"], "minimum": 0, "maximum": 15 },
         "ipmi_interface": { "type": "string", "enum": ["lanplus", "open"] },
         "ipmi_privilege_level": { "type": ["string", "null"], "enum": ["user", "operator", "administrator", null] },
         "ipmi_cipher_suite": { "type": ["integer", "null"], "minimum": 0, "maximum": 17 },
@@ -125,6 +128,8 @@
         "exhaust_fan_offset_pct": { "type": "integer", "minimum": 1, "maximum": 50 },
         "exhaust_delta_boost_c": { "type": ["integer", "null"], "minimum": 1 },
         "exhaust_emergency_threshold_c": { "type": ["integer", "null"] },
+        "inlet_sensor": { "type": ["string", "null"] },
+        "exhaust_sensor": { "type": ["string", "null"] },
         "curve_interpolation": { "type": "string", "enum": ["step", "linear"], "default": "step" },
         "min_fan_delta_pct": { "type": "integer", "minimum": 1, "maximum": 25, "default": 2 },
         "control_strategy": { "type": "string", "enum": ["curve", "pid"], "default": "curve" },

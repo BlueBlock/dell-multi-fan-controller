@@ -1,10 +1,12 @@
 use crate::config::{
-    ControlStrategy, CurveInterpolation, DebugLogMode, FanBand, PidConfig, ServerConfig,
+    BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, FanBand, PidConfig, ServerConfig,
 };
 use crate::external::{evaluate_external_sensors, ExternalSensorStatus, ExternalTempStore};
 use crate::ipmi::{
-    apply_dell_dynamic, apply_user_static, parse_chassis_power_status, parse_fan_sensors,
-    parse_power_watts, parse_temperature_sensors_with_filter, ChassisPowerState, IpmiRunner,
+    apply_bmc_dynamic, apply_bmc_static, effective_supermicro_auto_mode,
+    parse_chassis_power_status, parse_fan_sensors, parse_power_watts,
+    parse_temperature_sensors_with_filter, read_supermicro_fan_mode, supermicro_mode_name,
+    ChassisPowerState, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
 use crate::schedule::{
@@ -68,6 +70,8 @@ pub struct ServerState {
     pub inlet_boost_active: bool,
     /// Latched exhaust temp/delta boost state (prevents 1°C boundary pulsing).
     pub exhaust_boost_active: bool,
+    /// Pre-override Supermicro fan mode byte captured from `raw 0x30 0x45 0x00` before manual control.
+    pub saved_supermicro_mode: Option<u8>,
 }
 
 /// Update exponentially smoothed CPU temperature velocity (`°C/min`, `alpha = 0.4`).
@@ -602,6 +606,7 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         pid_integral: 0.0,
         inlet_boost_active: false,
         exhaust_boost_active: false,
+        saved_supermicro_mode: None,
     }
 }
 
@@ -669,18 +674,46 @@ fn json_opt_u32(val: Option<u32>) -> Value {
     }
 }
 
-fn extract_ambient_temps(all_temps: &[(String, i32)]) -> (Option<i32>, Option<i32>) {
-    let mut inlet = None;
-    let mut exhaust = None;
-    for (name, temp) in all_temps {
-        let lower = name.to_ascii_lowercase();
-        if inlet.is_none() && (lower.contains("inlet") || lower.contains("ambient")) {
-            inlet = Some(*temp);
-        }
-        if exhaust.is_none() && lower.contains("exhaust") {
-            exhaust = Some(*temp);
-        }
+fn match_named_sensor(all_temps: &[(String, i32)], pattern: &str) -> Option<i32> {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return None;
     }
+    // Prefer exact case-insensitive sensor name match, falling back to substring match.
+    if let Some((_, temp)) = all_temps
+        .iter()
+        .find(|(name, _)| name.trim().to_ascii_lowercase() == pat)
+    {
+        return Some(*temp);
+    }
+    all_temps
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase().contains(&pat))
+        .map(|(_, temp)| *temp)
+}
+
+fn extract_ambient_temps(
+    all_temps: &[(String, i32)],
+    inlet_sensor: Option<&str>,
+    exhaust_sensor: Option<&str>,
+) -> (Option<i32>, Option<i32>) {
+    let inlet = match inlet_sensor {
+        Some(pat) => match_named_sensor(all_temps, pat),
+        None => all_temps
+            .iter()
+            .find(|(name, _)| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("inlet") || lower.contains("ambient")
+            })
+            .map(|(_, t)| *t),
+    };
+    let exhaust = match exhaust_sensor {
+        Some(pat) => match_named_sensor(all_temps, pat),
+        None => all_temps
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase().contains("exhaust"))
+            .map(|(_, t)| *t),
+    };
     (inlet, exhaust)
 }
 
@@ -820,7 +853,11 @@ pub fn control_server_full<R: IpmiRunner>(
         parse_temperature_sensors_with_filter(&sdr, &server.control_sensors);
     let cpu_temps: Vec<i32> = cpu_sensors.iter().map(|(_, t)| *t).collect();
     let cpu_temps_c: BTreeMap<String, i32> = cpu_sensors.into_iter().collect();
-    let (inlet_temp, exhaust_temp) = extract_ambient_temps(&all_temps);
+    let (inlet_temp, exhaust_temp) = extract_ambient_temps(
+        &all_temps,
+        server.inlet_sensor.as_deref(),
+        server.exhaust_sensor.as_deref(),
+    );
 
     let parsed_fans = parse_fan_sensors(&fan_sdr);
     let max_fan_rpm = parsed_fans.iter().map(|f| f.rpm).max();
@@ -1024,6 +1061,7 @@ pub fn control_server_full<R: IpmiRunner>(
             pid_integral: 0.0,
             inlet_boost_active: false,
             exhaust_boost_active: false,
+            saved_supermicro_mode: state.saved_supermicro_mode,
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -1050,6 +1088,36 @@ pub fn control_server_full<R: IpmiRunner>(
         return Ok((next, snap));
     }
 
+    let mut saved_supermicro_mode = state.saved_supermicro_mode;
+    if !server.monitor_only
+        && server.bmc_vendor == BmcVendor::Supermicro
+        && server.supermicro_auto_mode.is_none()
+        && saved_supermicro_mode.is_none()
+    {
+        match read_supermicro_fan_mode(runner, server, timeout_seconds) {
+            Ok(mode) if mode != 0x01 => {
+                saved_supermicro_mode = Some(mode);
+                log_line(&format!(
+                    "[{}] captured supermicro auto fan mode=0x{mode:02x} ({})",
+                    server.name,
+                    supermicro_mode_name(mode)
+                ));
+            }
+            Ok(mode) => {
+                log_line(&format!(
+                    "[{}] supermicro BMC already in mode=0x{mode:02x} (Full); emergency/shutdown will fall back to 0x00 (Standard) unless supermicro_auto_mode is configured",
+                    server.name
+                ));
+            }
+            Err(err) => {
+                log_line(&format!(
+                    "[{}] warning: unable to capture supermicro fan mode ({err}); emergency/shutdown will fall back to 0x00 (Standard)",
+                    server.name
+                ));
+            }
+        }
+    }
+
     let emergency_release_temp = server.emergency_threshold_c - server.emergency_release_delta_c;
     let any_emergency = max_cpu >= server.emergency_threshold_c
         || exhaust_emergency
@@ -1066,7 +1134,7 @@ pub fn control_server_full<R: IpmiRunner>(
                     .saturating_add(server.failed_fan_boost_pct)
                     .min(100);
             }
-            apply_user_static(runner, server, emergency_fan, timeout_seconds)?;
+            apply_bmc_static(runner, server, emergency_fan, timeout_seconds)?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-static-hold threshold={}C",
                 server.name, max_cpu, emergency_fan, server.emergency_threshold_c
@@ -1107,6 +1175,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 pid_integral: state.pid_integral,
                 inlet_boost_active: state.inlet_boost_active,
                 exhaust_boost_active: state.exhaust_boost_active,
+                saved_supermicro_mode,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -1145,9 +1214,15 @@ pub fn control_server_full<R: IpmiRunner>(
             "emergency-enter"
         };
         if state.mode != ControlMode::DellDynamic {
-            apply_dell_dynamic(runner, server, timeout_seconds)?;
+            apply_bmc_dynamic(runner, server, saved_supermicro_mode, timeout_seconds)?;
+            let auto_desc = if server.bmc_vendor == BmcVendor::Supermicro {
+                let m = effective_supermicro_auto_mode(server, saved_supermicro_mode);
+                format!("supermicro-auto (0x{m:02x} {})", supermicro_mode_name(m))
+            } else {
+                "dell-dynamic".to_string()
+            };
             log_line(&format!(
-                "[{}] temp={}C mode=dell-dynamic reason={enter_reason} threshold={}C",
+                "[{}] temp={}C mode={auto_desc} reason={enter_reason} threshold={}C",
                 server.name, max_cpu, server.emergency_threshold_c
             ));
 
@@ -1185,6 +1260,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 pid_integral: 0.0,
                 inlet_boost_active: false,
                 exhaust_boost_active: false,
+                saved_supermicro_mode,
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
@@ -1276,6 +1352,7 @@ pub fn control_server_full<R: IpmiRunner>(
         next_state.last_cpu_temp_c = Some(max_cpu);
         next_state.last_sample_epoch = now_epoch;
         next_state.temp_slope_c_per_min = slope_c_per_min;
+        next_state.saved_supermicro_mode = saved_supermicro_mode;
         return Ok((next_state, snap));
     }
 
@@ -1284,7 +1361,7 @@ pub fn control_server_full<R: IpmiRunner>(
     if let Some(ref ov) = active_override {
         if ov.mode == OverrideMode::DellAuto && failed_fans.is_empty() {
             if state.mode != ControlMode::DellDynamic {
-                apply_dell_dynamic(runner, server, timeout_seconds)?;
+                apply_bmc_dynamic(runner, server, saved_supermicro_mode, timeout_seconds)?;
             }
             log_line(&format!(
                 "[{}] temp={}C mode=dell-dynamic reason=override-dell-auto ttl={}s",
@@ -1298,6 +1375,7 @@ pub fn control_server_full<R: IpmiRunner>(
             next_state.last_cpu_temp_c = Some(max_cpu);
             next_state.last_sample_epoch = now_epoch;
             next_state.temp_slope_c_per_min = slope_c_per_min;
+            next_state.saved_supermicro_mode = saved_supermicro_mode;
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
                 reason: "override-dell-auto".to_string(),
@@ -1351,7 +1429,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_temp,
                 state.exhaust_boost_active,
             );
-            apply_user_static(runner, server, desired_fan, timeout_seconds)?;
+            apply_bmc_static(runner, server, desired_fan, timeout_seconds)?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-exit release<={}C",
                 server.name, max_cpu, desired_fan, emergency_release_temp
@@ -1393,6 +1471,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 pid_integral: 0.0,
                 inlet_boost_active,
                 exhaust_boost_active,
+                saved_supermicro_mode,
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -1667,7 +1746,7 @@ pub fn control_server_full<R: IpmiRunner>(
         }
         let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
 
-        apply_user_static(runner, server, desired_fan, timeout_seconds)?;
+        apply_bmc_static(runner, server, desired_fan, timeout_seconds)?;
         log_line(&format!(
             "[{}] temp={}C mode=static fan={}% reason={} band={}",
             server.name, max_cpu, desired_fan, combined_reason, desired_idx
@@ -1717,6 +1796,7 @@ pub fn control_server_full<R: IpmiRunner>(
             pid_integral: next_pid_integral,
             inlet_boost_active,
             exhaust_boost_active,
+            saved_supermicro_mode,
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
@@ -1760,14 +1840,14 @@ pub fn control_server_full<R: IpmiRunner>(
 
     if let (Some(guard), Some(rpm)) = (server.max_fan_rpm_guard, max_fan_rpm) {
         if rpm > guard {
-            apply_user_static(runner, server, state.fan_pct, timeout_seconds)?;
+            apply_bmc_static(runner, server, state.fan_pct, timeout_seconds)?;
             loops_since_reassert = 0;
             reason = format!("{reason}-rpm-guard-reassert");
         }
     }
 
     if loops_since_reassert >= server.reassert_static_every_loops.max(1) {
-        apply_user_static(runner, server, state.fan_pct, timeout_seconds)?;
+        apply_bmc_static(runner, server, state.fan_pct, timeout_seconds)?;
         loops_since_reassert = 0;
         reason = format!("{reason}-reassert");
     }
@@ -1821,6 +1901,7 @@ pub fn control_server_full<R: IpmiRunner>(
         pid_integral: next_pid_integral,
         inlet_boost_active,
         exhaust_boost_active,
+        saved_supermicro_mode,
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -1881,16 +1962,23 @@ fn apply_shutdown_for_one<R: IpmiRunner>(
                 _ => (floor, "shutdown-safety-static"),
             },
         };
-        apply_user_static(runner, server, safety_fan, host_timeout).map(|()| {
+        apply_bmc_static(runner, server, safety_fan, host_timeout).map(|()| {
             log_line(&format!(
                 "[{}] mode=static fan={}% reason={reason}",
                 server.name, safety_fan
             ));
         })
     } else {
-        apply_dell_dynamic(runner, server, host_timeout).map(|()| {
+        let saved_mode = live_state.and_then(|st| st.saved_supermicro_mode);
+        apply_bmc_dynamic(runner, server, saved_mode, host_timeout).map(|()| {
+            let auto_desc = if server.bmc_vendor == BmcVendor::Supermicro {
+                let m = effective_supermicro_auto_mode(server, saved_mode);
+                format!("supermicro-auto (0x{m:02x} {})", supermicro_mode_name(m))
+            } else {
+                "dell-dynamic".to_string()
+            };
             log_line(&format!(
-                "[{}] mode=dell-dynamic reason=shutdown-safety",
+                "[{}] mode={auto_desc} reason=shutdown-safety",
                 server.name
             ));
         })

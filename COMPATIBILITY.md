@@ -29,6 +29,21 @@ Verified reports submitted via [Hardware Compatibility Reports](https://github.c
 | **PowerEdge R230** | iDRAC8 `2.86` (IPMI `2.0`, Aux `0x00 0x06 0x56 0x56`) | Works (`force_static_mode`) | 1U entry rack (1 CPU sensor, 4 fan sensors) | Verified over high-latency WAN link using per-host `command_timeout_seconds`. | Maintainer verified |
 | *(More models welcome!)* | — | — | — | Run `--probe-host` below to add your model! | [Submit](https://github.com/BlueBlock/dell-multi-fan-controller/issues/new?template=hardware_report.yml) |
 
+---
+
+## Experimental Supermicro Compatibility (`X9`–`X13` / ATEN BMCs)
+
+Starting in **`v1.14.0`**, `dell-multi-fan-controller` includes an opt-in, clean-room **`"bmc_vendor": "supermicro"`** driver for remote fleet control of classic Supermicro BMCs (`0x30 0x45` mode + `0x30 0x70 0x66` per-zone duty, with automatic pre-override mode capture/restore and `inlet_sensor`/`exhaust_sensor` mapping).
+
+| Motherboard | BMC / Firmware | Status | Zones & Sensors | Notes | Report |
+|---|---|---|---|---|---|
+| **Supermicro X10SRA-F** | AST2400, FW `3.88` (IPMI `2.0`) | Works *(Experimental)* | Zones `0`, `1`; `CPU Temp`, `FAN1`–`FAN4` (`FAN5` `ns` ignored) | Verified read-only `--probe` and active remote `lanplus` fan control from Kubernetes; recommended `"inlet_sensor": "System Temp"`, `"exhaust_sensor": "PCH Temp"`. | [#20](https://github.com/BlueBlock/dell-multi-fan-controller/issues/20) |
+
+- **Known scope & caveats:**
+  - **X14 / H14 OpenBMC stacks** use a different IPMI command set and watchdog; `--probe` checks for OpenBMC read-only and flags it if detected.
+  - **Low-RPM threshold loops:** If lowering quiet/Noctua fans trips BMC lower-critical RPM thresholds, the BMC will override raw commands to 100%; adjust thresholds manually with `ipmitool sensor thresh` rather than letting this controller rewrite BMC thresholds automatically.
+  - **On-host Supermicro alternative:** For single-host deployments needing local `drivetemp`/`smartctl` HDD standby-guard or deep X14/H14 OpenBMC daemon control, see **[petersulyok/smfc](https://github.com/petersulyok/smfc)** (also acknowledged as a helpful protocol reference for Supermicro IPMI fan modes and BMC quirks).
+
 ### Status Legend
 
 - **Works:** Standard static curves + automatic Dell dynamic emergency fallback (`force_static_mode: false`) work cleanly.
@@ -121,7 +136,7 @@ Run the built-in **read-only, scrubbed** probe (never changes fan speeds or iDRA
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.13.1 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.14.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
