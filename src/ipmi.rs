@@ -666,28 +666,19 @@ pub fn apply_user_static<R: IpmiRunner>(
     fan_pct: u8,
     timeout_seconds: u64,
 ) -> Result<(), String> {
+    apply_user_static_with_zones(runner, server, fan_pct, &[], timeout_seconds)
+}
+
+pub fn apply_user_static_with_zones<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    zone_overrides: &[(u8, u8)],
+    timeout_seconds: u64,
+) -> Result<(), String> {
     let fan_hex = format!("0x{fan_pct:02x}");
 
-    // Some systems with third-party PCIe/NVMe cards need an OEM pre-command
-    // before manual fan writes, otherwise iDRAC can force aggressive auto cooling.
-    for raw_seq in &server.pre_static_raw_commands {
-        let mut args: Vec<&str> = Vec::with_capacity(1 + raw_seq.len());
-        args.push("raw");
-        for byte in raw_seq {
-            args.push(byte.as_str());
-        }
-        if let Err(err) = runner.run(server, &args, timeout_seconds) {
-            let msg = format!(
-                "[{}] pre-static-raw-failed seq={} err={err}",
-                server.name,
-                raw_seq.join(" ")
-            );
-            if server.pre_static_raw_required {
-                return Err(msg);
-            }
-            log_line(&msg);
-        }
-    }
+    run_pre_static_raw_commands(runner, server, timeout_seconds)?;
 
     runner
         .run(
@@ -704,9 +695,13 @@ pub fn apply_user_static<R: IpmiRunner>(
         )
         .map_err(annotate_manual_fan_write_error)?;
 
-    // Optional per-fan-zone overrides (e.g. keep PCIe/GPU fans higher while CPU fans stay quiet).
+    // Optional per-fan-zone overrides (either independent curves in `zone_overrides` or relative offsets).
     for zone in &server.fan_zones {
-        let zone_pct = compute_zone_fan_pct(zone, fan_pct);
+        let zone_pct = zone_overrides
+            .iter()
+            .find(|(id, _)| *id == zone.fan_id)
+            .map(|(_, pct)| *pct)
+            .unwrap_or_else(|| compute_zone_fan_pct(zone, fan_pct));
         if zone_pct == fan_pct {
             continue;
         }
@@ -888,6 +883,16 @@ pub fn apply_supermicro_static<R: IpmiRunner>(
     fan_pct: u8,
     timeout_seconds: u64,
 ) -> Result<(), String> {
+    apply_supermicro_static_with_zones(runner, server, fan_pct, &[], timeout_seconds)
+}
+
+pub fn apply_supermicro_static_with_zones<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    zone_overrides: &[(u8, u8)],
+    timeout_seconds: u64,
+) -> Result<(), String> {
     let clamped_pct = fan_pct.clamp(1, 100);
 
     run_pre_static_raw_commands(runner, server, timeout_seconds)?;
@@ -905,11 +910,17 @@ pub fn apply_supermicro_static<R: IpmiRunner>(
         if idx > 0 {
             runner.settle_delay(Duration::from_millis(200));
         }
-        let effective_pct = server
-            .fan_zones
+        let effective_pct = zone_overrides
             .iter()
-            .find(|z| z.fan_id == zone)
-            .map_or(clamped_pct, |z| compute_zone_fan_pct(z, clamped_pct));
+            .find(|(id, _)| *id == zone)
+            .map(|(_, pct)| (*pct).clamp(1, 100))
+            .unwrap_or_else(|| {
+                server
+                    .fan_zones
+                    .iter()
+                    .find(|z| z.fan_id == zone)
+                    .map_or(clamped_pct, |z| compute_zone_fan_pct(z, clamped_pct))
+            });
         let zone_hex = format!("0x{zone:02x}");
         let pct_hex = format!("0x{effective_pct:02x}");
         runner
@@ -946,9 +957,28 @@ pub fn apply_bmc_static<R: IpmiRunner>(
     fan_pct: u8,
     timeout_seconds: u64,
 ) -> Result<(), String> {
+    apply_bmc_static_with_zones(runner, server, fan_pct, &[], timeout_seconds)
+}
+
+/// Vendor-dispatched manual fan duty write with resolved per-zone duty overrides.
+pub fn apply_bmc_static_with_zones<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    fan_pct: u8,
+    zone_overrides: &[(u8, u8)],
+    timeout_seconds: u64,
+) -> Result<(), String> {
     match server.bmc_vendor {
-        BmcVendor::Dell => apply_user_static(runner, server, fan_pct, timeout_seconds),
-        BmcVendor::Supermicro => apply_supermicro_static(runner, server, fan_pct, timeout_seconds),
+        BmcVendor::Dell => {
+            apply_user_static_with_zones(runner, server, fan_pct, zone_overrides, timeout_seconds)
+        }
+        BmcVendor::Supermicro => apply_supermicro_static_with_zones(
+            runner,
+            server,
+            fan_pct,
+            zone_overrides,
+            timeout_seconds,
+        ),
     }
 }
 

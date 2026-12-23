@@ -33,6 +33,8 @@ pub struct FanReading {
     pub rpm: u32,
     pub status: String,
     pub degraded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 impl FanReading {
@@ -42,8 +44,22 @@ impl FanReading {
             rpm,
             status: "ok".to_string(),
             degraded: rpm == 0,
+            zone: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ZoneStatusDto {
+    pub fan_id: u8,
+    pub name: String,
+    pub independent: bool,
+    pub fan_pct: u8,
+    pub temp_c: Option<i32>,
+    pub stale: bool,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fans: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,6 +136,7 @@ pub struct HostTickSnapshot {
     pub exhaust_boost_active: bool,
     pub extra_sdr_temps_c: BTreeMap<String, i32>,
     pub external_sensors: Vec<ExternalSensorStatus>,
+    pub zones: Vec<ZoneStatusDto>,
     pub active_schedule: Option<String>,
     pub active_override: Option<String>,
     pub override_remaining_seconds: Option<u64>,
@@ -164,6 +181,9 @@ pub struct LiveHostSnapshot {
     pub exhaust_boost_active: bool,
     pub extra_sdr_temps_c: BTreeMap<String, i32>,
     pub external_sensors: Vec<ExternalSensorStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub zones: Vec<ZoneStatusDto>,
+    pub top_level_curve_unused: bool,
     pub active_schedule: Option<String>,
     pub active_override: Option<String>,
     pub override_remaining_seconds: Option<u64>,
@@ -270,6 +290,8 @@ impl LiveHostSnapshot {
             exhaust_boost_active: false,
             extra_sdr_temps_c: BTreeMap::new(),
             external_sensors: Vec::new(),
+            zones: Vec::new(),
+            top_level_curve_unused: server.top_level_curve_unused,
             active_schedule: None,
             active_override: None,
             override_remaining_seconds: None,
@@ -391,6 +413,31 @@ impl LiveHostSnapshot {
                     "External sensor stale ({}) — applying safe fallback fan floor",
                     stale_ext.join(", ")
                 ),
+            });
+        }
+
+        let stale_zones: Vec<&str> = self
+            .zones
+            .iter()
+            .filter(|z| z.independent && z.stale)
+            .map(|z| z.name.as_str())
+            .collect();
+        if !stale_zones.is_empty() {
+            warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "zone-sensor-stale".to_string(),
+                message: format!(
+                    "Zone sensor stale or missing ({}) — applying zone fallback fan duty",
+                    stale_zones.join(", ")
+                ),
+            });
+        }
+
+        if !self.monitor_only && self.top_level_curve_unused {
+            warnings.push(HostWarning {
+                level: "info".to_string(),
+                code: "top-level-curve-unused".to_string(),
+                message: "All configured zones use independent fan_zones curves — top-level fan_curve is unused".to_string(),
             });
         }
 
@@ -792,6 +839,7 @@ impl TelemetryState {
             host.exhaust_boost_active = tick.exhaust_boost_active;
             host.extra_sdr_temps_c = tick.extra_sdr_temps_c;
             host.external_sensors = tick.external_sensors;
+            host.zones = tick.zones;
             host.active_schedule = tick.active_schedule;
             host.active_override = tick.active_override;
             host.override_remaining_seconds = tick.override_remaining_seconds;
@@ -1008,6 +1056,7 @@ impl TelemetryState {
                 host.emergency_release_delta_c = srv.emergency_release_delta_c;
                 host.monitor_only = srv.monitor_only;
                 host.bmc_vendor = srv.bmc_vendor.as_str().to_string();
+                host.top_level_curve_unused = srv.top_level_curve_unused;
                 host.thermal_hints_enabled = srv.thermal_hints_enabled;
                 host.thermal_hint_skew_threshold_c = srv.thermal_hint_skew_threshold_c;
                 host.recompute_thermal_health_hints();
@@ -1048,6 +1097,7 @@ impl TelemetryState {
                         fan_pct: b.fan_pct,
                     })
                     .collect();
+                host.recompute_warnings();
             }
         }
         self.push_event(TimelineEvent {
@@ -1492,6 +1542,42 @@ impl TelemetryState {
                 prom_escape(&host.name),
                 i32::from(host.active_override.is_some())
             ));
+        }
+
+        let has_any_zones = self.servers.iter().any(|h| !h.zones.is_empty());
+        if has_any_zones {
+            out.push_str(
+                "# HELP dmfc_server_zone_fan_duty_percent Target fan duty percentage per configured fan zone.\n",
+            );
+            out.push_str("# TYPE dmfc_server_zone_fan_duty_percent gauge\n");
+            for host in &self.servers {
+                let srv_label = prom_escape(&host.name);
+                for z in &host.zones {
+                    out.push_str(&format!(
+                        "dmfc_server_zone_fan_duty_percent{{server=\"{srv_label}\",zone=\"{}\",fan_id=\"{}\"}} {}\n",
+                        prom_escape(&z.name),
+                        z.fan_id,
+                        z.fan_pct
+                    ));
+                }
+            }
+
+            out.push_str(
+                "# HELP dmfc_server_zone_temp_celsius Driving temperature in Celsius for independent fan zones.\n",
+            );
+            out.push_str("# TYPE dmfc_server_zone_temp_celsius gauge\n");
+            for host in &self.servers {
+                let srv_label = prom_escape(&host.name);
+                for z in &host.zones {
+                    if let Some(t) = z.temp_c {
+                        out.push_str(&format!(
+                            "dmfc_server_zone_temp_celsius{{server=\"{srv_label}\",zone=\"{}\",fan_id=\"{}\"}} {t}\n",
+                            prom_escape(&z.name),
+                            z.fan_id
+                        ));
+                    }
+                }
+            }
         }
 
         out.push_str(

@@ -1,22 +1,27 @@
 use crate::config::{
-    BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, FanBand, PidConfig, ServerConfig,
+    BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, FanBand, FanZoneConfig,
+    PidConfig, ServerConfig,
 };
-use crate::external::{evaluate_external_sensors, ExternalSensorStatus, ExternalTempStore};
+use crate::external::{
+    evaluate_external_sensors_with_zone_isolation, ExternalSensorStatus, ExternalTempStore,
+};
 use crate::ipmi::{
-    apply_bmc_dynamic, apply_bmc_static, effective_supermicro_auto_mode,
-    parse_chassis_power_status, parse_fan_sensors, parse_power_watts,
-    parse_temperature_sensors_with_filter, read_supermicro_fan_mode, supermicro_mode_name,
-    ChassisPowerState, IpmiRunner,
+    apply_bmc_dynamic, apply_bmc_static, apply_bmc_static_with_zones, compute_zone_fan_pct,
+    effective_supermicro_auto_mode, parse_chassis_power_status, parse_fan_sensors,
+    parse_power_watts, parse_temperature_sensors_with_filter, read_supermicro_fan_mode,
+    supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
 use crate::schedule::{
     active_schedule_at, apply_override_to_fan_pct, current_local_day_minute, OverrideMode,
     OverrideStore,
 };
-use crate::telemetry::{is_step_down_reason, is_step_up_reason, FanReading, HostTickSnapshot};
+use crate::telemetry::{
+    is_step_down_reason, is_step_up_reason, FanReading, HostTickSnapshot, ZoneStatusDto,
+};
 use jiff::ZonedDateTime;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +47,15 @@ impl ControlMode {
             ControlMode::MonitorOnly => "monitor-only",
         }
     }
+}
+
+/// Runtime hysteresis/dwell state for one independent fan zone.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ZoneState {
+    pub band_index: usize,
+    pub fan_pct: u8,
+    pub last_change_epoch: f64,
+    pub initialized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -72,6 +86,8 @@ pub struct ServerState {
     pub exhaust_boost_active: bool,
     /// Pre-override Supermicro fan mode byte captured from `raw 0x30 0x45 0x00` before manual control.
     pub saved_supermicro_mode: Option<u8>,
+    /// Per-zone runtime state for independent `fan_zones` curves keyed by `fan_id`.
+    pub zone_states: BTreeMap<u8, ZoneState>,
 }
 
 /// Update exponentially smoothed CPU temperature velocity (`°C/min`, `alpha = 0.4`).
@@ -607,6 +623,7 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         inlet_boost_active: false,
         exhaust_boost_active: false,
         saved_supermicro_mode: None,
+        zone_states: BTreeMap::new(),
     }
 }
 
@@ -616,6 +633,9 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
 pub fn mark_state_for_reinit(state: &mut ServerState) {
     state.initialized = false;
     state.loops_since_reassert = 0;
+    for zs in state.zone_states.values_mut() {
+        zs.initialized = false;
+    }
 }
 
 pub fn band_for_temp(temp_c: i32, bands: &[FanBand]) -> usize {
@@ -770,6 +790,268 @@ fn evaluate_extra_sdr_sensors(
     (readings, max_fan, any_emerg)
 }
 
+fn find_fan_zone_for_fan<'a>(
+    server: &'a ServerConfig,
+    fan_name: &str,
+) -> Option<&'a FanZoneConfig> {
+    server
+        .fan_zones
+        .iter()
+        .find(|z| z.matches_fan_name(fan_name))
+}
+
+fn step_zone_band(
+    temp_c: i32,
+    curve: &[FanBand],
+    prev: &ZoneState,
+    hyst_c: i32,
+    dwell_secs: u64,
+    now_epoch: f64,
+) -> (usize, &'static str) {
+    let target = band_for_temp(temp_c, curve);
+    if !prev.initialized {
+        return (target, "startup-init");
+    }
+    let cur = prev.band_index.min(curve.len() - 1);
+    if target > cur {
+        return (target, "zone-band-up");
+    }
+    if target == cur {
+        return (cur, "zone-hold");
+    }
+    let current_floor = curve[cur].temp_gte_c;
+    if temp_c > current_floor - hyst_c {
+        return (cur, "zone-hysteresis-hold");
+    }
+    if (now_epoch - prev.last_change_epoch) < dwell_secs as f64 {
+        return (cur, "zone-dwell-hold");
+    }
+    (target, "zone-band-down")
+}
+
+struct ZoneEvalResult {
+    next_states: BTreeMap<u8, ZoneState>,
+    overrides: Vec<(u8, u8)>,
+    dtos: Vec<ZoneStatusDto>,
+    any_changed: bool,
+    any_emergency: bool,
+    any_above_emergency_release: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_independent_zones(
+    server: &ServerConfig,
+    prev_states: &BTreeMap<u8, ZoneState>,
+    all_temps: &[(String, i32)],
+    extra_sdr_temps_c: &BTreeMap<String, i32>,
+    ext_statuses: &[ExternalSensorStatus],
+    now_epoch: f64,
+) -> ZoneEvalResult {
+    let mut next_states = BTreeMap::new();
+    let mut overrides = Vec::new();
+    let mut dtos = Vec::new();
+    let mut any_changed = false;
+    let mut any_emergency = false;
+    let mut any_above_emergency_release = false;
+
+    for zone in &server.fan_zones {
+        if !zone.is_independent() {
+            continue;
+        }
+        let prev = prev_states.get(&zone.fan_id).cloned().unwrap_or_default();
+        let mut max_temp: Option<i32> = None;
+        let mut any_bound_stale = false;
+        let mut stale_ext_floor: Option<u8> = None;
+
+        for raw_pat in &zone.sensors {
+            let pat = raw_pat.trim().to_ascii_lowercase();
+            if pat.is_empty() {
+                continue;
+            }
+            // 1. Check external sensors by exact case-insensitive name.
+            if let Some(ext) = ext_statuses
+                .iter()
+                .find(|s| s.name.trim().to_ascii_lowercase() == pat)
+            {
+                if ext.stale {
+                    any_bound_stale = true;
+                    stale_ext_floor = Some(
+                        stale_ext_floor
+                            .map_or(ext.required_fan_pct, |p| p.max(ext.required_fan_pct)),
+                    );
+                } else if let Some(t) = ext.temp_c {
+                    max_temp = Some(max_temp.map_or(t, |cur| cur.max(t)));
+                }
+                continue;
+            }
+            // 2. Check extra_sdr_sensors by exact case-insensitive name.
+            if let Some((_, &t)) = extra_sdr_temps_c
+                .iter()
+                .find(|(k, _)| k.trim().to_ascii_lowercase() == pat)
+            {
+                max_temp = Some(max_temp.map_or(t, |cur| cur.max(t)));
+                continue;
+            }
+            // 3. Check standard SDR temperature sensors (exact then substring).
+            if let Some(t) = match_named_sensor(all_temps, &pat) {
+                max_temp = Some(max_temp.map_or(t, |cur| cur.max(t)));
+            }
+        }
+
+        let interp = zone
+            .curve_interpolation
+            .unwrap_or(server.curve_interpolation);
+        let hyst = zone.hysteresis_down_c.unwrap_or(server.hysteresis_down_c);
+        let dwell = zone
+            .min_step_hold_seconds
+            .unwrap_or(server.min_step_hold_seconds);
+        let min_b = zone.min_pct.unwrap_or(1);
+        let max_b = zone.max_pct.unwrap_or(100).max(min_b);
+
+        let (band_idx, mut desired_pct, mut reason, stale_flag) = match max_temp {
+            Some(temp) => {
+                if let Some(th) = zone.emergency_threshold_c {
+                    if temp >= th {
+                        any_emergency = true;
+                    }
+                    if temp > th - server.emergency_release_delta_c {
+                        any_above_emergency_release = true;
+                    }
+                }
+                match interp {
+                    CurveInterpolation::Linear => {
+                        let target = interpolate_curve_fan_pct(temp, &zone.fan_curve);
+                        let idx = band_for_temp(temp, &zone.fan_curve);
+                        if !prev.initialized {
+                            (idx, target, "startup-init".to_string(), any_bound_stale)
+                        } else if target > prev.fan_pct {
+                            (idx, target, "zone-linear-up".to_string(), any_bound_stale)
+                        } else if target == prev.fan_pct {
+                            (idx, prev.fan_pct, "zone-hold".to_string(), any_bound_stale)
+                        } else if (now_epoch - prev.last_change_epoch) < dwell as f64 {
+                            (
+                                prev.band_index.min(zone.fan_curve.len() - 1),
+                                prev.fan_pct,
+                                "zone-dwell-hold".to_string(),
+                                any_bound_stale,
+                            )
+                        } else if prev.fan_pct.saturating_sub(target) < server.min_fan_delta_pct
+                            && target != zone.fan_curve[0].fan_pct
+                        {
+                            (
+                                prev.band_index.min(zone.fan_curve.len() - 1),
+                                prev.fan_pct,
+                                "zone-delta-hold".to_string(),
+                                any_bound_stale,
+                            )
+                        } else {
+                            (idx, target, "zone-linear-down".to_string(), any_bound_stale)
+                        }
+                    }
+                    CurveInterpolation::Step => {
+                        let (idx, r) =
+                            step_zone_band(temp, &zone.fan_curve, &prev, hyst, dwell, now_epoch);
+                        (
+                            idx,
+                            zone.fan_curve[idx].fan_pct,
+                            r.to_string(),
+                            any_bound_stale,
+                        )
+                    }
+                }
+            }
+            None => {
+                // Strictly isolated from top-level CPU curve: use stale_fan_pct fallback or safe hold.
+                let fallback = stale_ext_floor
+                    .or(zone.stale_fan_pct)
+                    .or_else(|| prev.initialized.then_some(prev.fan_pct))
+                    .unwrap_or(zone.fan_curve[0].fan_pct);
+                (
+                    prev.band_index.min(zone.fan_curve.len() - 1),
+                    fallback,
+                    "zone-stale-fallback".to_string(),
+                    true,
+                )
+            }
+        };
+
+        if let Some(ext_floor) = stale_ext_floor {
+            if ext_floor > desired_pct {
+                desired_pct = ext_floor;
+                if reason != "zone-stale-fallback" {
+                    reason = format!("{reason}+stale-floor");
+                }
+            }
+        }
+        desired_pct = desired_pct.clamp(min_b, max_b);
+
+        let changed = !prev.initialized || desired_pct != prev.fan_pct;
+        if changed {
+            any_changed = true;
+        }
+        let next_change_epoch = if changed {
+            now_epoch
+        } else {
+            prev.last_change_epoch
+        };
+
+        next_states.insert(
+            zone.fan_id,
+            ZoneState {
+                band_index: band_idx,
+                fan_pct: desired_pct,
+                last_change_epoch: next_change_epoch,
+                initialized: true,
+            },
+        );
+        overrides.push((zone.fan_id, desired_pct));
+        dtos.push(ZoneStatusDto {
+            fan_id: zone.fan_id,
+            name: zone.display_name(),
+            independent: true,
+            fan_pct: desired_pct,
+            temp_c: max_temp,
+            stale: stale_flag,
+            reason,
+            fans: zone.fans.clone(),
+        });
+    }
+
+    ZoneEvalResult {
+        next_states,
+        overrides,
+        dtos,
+        any_changed,
+        any_emergency,
+        any_above_emergency_release,
+    }
+}
+
+fn build_all_zone_dtos(
+    server: &ServerConfig,
+    base_fan_pct: u8,
+    indep_dtos: &[ZoneStatusDto],
+) -> Vec<ZoneStatusDto> {
+    let mut out = Vec::with_capacity(server.fan_zones.len());
+    for zone in &server.fan_zones {
+        if let Some(existing) = indep_dtos.iter().find(|d| d.fan_id == zone.fan_id) {
+            out.push(existing.clone());
+        } else {
+            out.push(ZoneStatusDto {
+                fan_id: zone.fan_id,
+                name: zone.display_name(),
+                independent: false,
+                fan_pct: compute_zone_fan_pct(zone, base_fan_pct),
+                temp_c: None,
+                stale: false,
+                reason: "offset".to_string(),
+                fans: zone.fans.clone(),
+            });
+        }
+    }
+    out
+}
+
 pub fn control_server<R: IpmiRunner>(
     runner: &R,
     server: &ServerConfig,
@@ -863,11 +1145,18 @@ pub fn control_server_full<R: IpmiRunner>(
     let max_fan_rpm = parsed_fans.iter().map(|f| f.rpm).max();
     let fan_readings: Vec<FanReading> = parsed_fans
         .iter()
-        .map(|f| FanReading {
-            name: f.name.clone(),
-            rpm: f.rpm,
-            status: f.status.clone(),
-            degraded: f.degraded || server.min_fan_rpm_guard.is_some_and(|min_g| f.rpm < min_g),
+        .map(|f| {
+            let zone = find_fan_zone_for_fan(server, &f.name);
+            let min_guard = zone
+                .and_then(|z| z.min_fan_rpm_guard)
+                .or(server.min_fan_rpm_guard);
+            FanReading {
+                name: f.name.clone(),
+                rpm: f.rpm,
+                status: f.status.clone(),
+                degraded: f.degraded || min_guard.is_some_and(|min_g| f.rpm < min_g),
+                zone: zone.map(|z| z.display_name()),
+            }
         })
         .collect();
 
@@ -973,13 +1262,34 @@ pub fn control_server_full<R: IpmiRunner>(
     };
 
     // Detect failed / stalled / below-min-RPM fans only when host is powered on.
+    // Respects per-zone `min_fan_rpm_guard` overrides when a fan is assigned to a zone.
     let failed_fans: Vec<String> = parsed_fans
         .iter()
         .filter(|f| {
+            let min_guard = find_fan_zone_for_fan(server, &f.name)
+                .and_then(|z| z.min_fan_rpm_guard)
+                .or(server.min_fan_rpm_guard);
             (server.detect_failed_fans && f.degraded)
-                || server.min_fan_rpm_guard.is_some_and(|min_g| f.rpm < min_g)
+                || min_guard.is_some_and(|min_g| f.rpm < min_g)
         })
         .map(|f| format!("{} ({} RPM, {})", f.name, f.rpm, f.status))
+        .collect();
+
+    // Check per-zone or server-wide max RPM runaway guard.
+    let rpm_guard_exceeded = parsed_fans.iter().any(|f| {
+        let max_guard = find_fan_zone_for_fan(server, &f.name)
+            .and_then(|z| z.max_fan_rpm_guard)
+            .or(server.max_fan_rpm_guard);
+        max_guard.is_some_and(|g| f.rpm > g)
+    });
+
+    // Collect external sensor names bound to independent zones so zone-only sensors do not bleed
+    // `stale_fan_pct` into the top-level CPU curve.
+    let zone_bound_names: HashSet<String> = server
+        .fan_zones
+        .iter()
+        .filter(|z| z.is_independent())
+        .flat_map(|z| z.sensors.iter().map(|s| s.trim().to_ascii_lowercase()))
         .collect();
 
     // Evaluate secondary iDRAC SDR sensors and external (GPU/NVMe/HDD) sensors.
@@ -992,10 +1302,24 @@ pub fn control_server_full<R: IpmiRunner>(
         bool,
     ) = match external_store {
         Some(store) if !server.external_sensors.is_empty() => {
-            evaluate_external_sensors(&server.name, &server.external_sensors, store, now_epoch)
+            evaluate_external_sensors_with_zone_isolation(
+                &server.name,
+                &server.external_sensors,
+                &zone_bound_names,
+                store,
+                now_epoch,
+            )
         }
         _ => (Vec::new(), 0, false, false),
     };
+    let zone_eval = evaluate_independent_zones(
+        server,
+        &state.zone_states,
+        &all_temps,
+        &extra_sdr_temps_c,
+        &ext_statuses,
+        now_epoch,
+    );
     let exhaust_emergency = server
         .exhaust_emergency_threshold_c
         .zip(exhaust_temp)
@@ -1005,7 +1329,8 @@ pub fn control_server_full<R: IpmiRunner>(
         let is_emergency = max_cpu >= server.emergency_threshold_c
             || exhaust_emergency
             || extra_sdr_emergency
-            || ext_emergency;
+            || ext_emergency
+            || zone_eval.any_emergency;
         let reason = if is_emergency {
             "monitor-emergency"
         } else if !failed_fans.is_empty() {
@@ -1062,6 +1387,7 @@ pub fn control_server_full<R: IpmiRunner>(
             inlet_boost_active: false,
             exhaust_boost_active: false,
             saved_supermicro_mode: state.saved_supermicro_mode,
+            zone_states: state.zone_states.clone(),
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -1083,6 +1409,7 @@ pub fn control_server_full<R: IpmiRunner>(
             temp_slope_c_per_min: slope_c_per_min,
             extra_sdr_temps_c,
             external_sensors: ext_statuses,
+            zones: build_all_zone_dtos(server, 0, &zone_eval.dtos),
             ..HostTickSnapshot::default()
         };
         return Ok((next, snap));
@@ -1122,7 +1449,8 @@ pub fn control_server_full<R: IpmiRunner>(
     let any_emergency = max_cpu >= server.emergency_threshold_c
         || exhaust_emergency
         || extra_sdr_emergency
-        || ext_emergency;
+        || ext_emergency
+        || zone_eval.any_emergency;
 
     // Hard safety: thermal emergency OR failed fan when not force_static_mode.
     if any_emergency || (!failed_fans.is_empty() && !server.force_static_mode) {
@@ -1176,6 +1504,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active: state.inlet_boost_active,
                 exhaust_boost_active: state.exhaust_boost_active,
                 saved_supermicro_mode,
+                zone_states: state.zone_states.clone(),
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -1261,6 +1590,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active: false,
                 exhaust_boost_active: false,
                 saved_supermicro_mode,
+                zone_states: state.zone_states.clone(),
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
@@ -1414,7 +1744,7 @@ pub fn control_server_full<R: IpmiRunner>(
     }
 
     if state.mode == ControlMode::DellDynamic {
-        if max_cpu <= emergency_release_temp {
+        if max_cpu <= emergency_release_temp && !zone_eval.any_above_emergency_release {
             let desired_idx = band_for_temp(max_cpu, &server.fan_curve);
             let (after_inlet, inlet_boost_active) = apply_inlet_boost_with_hysteresis(
                 server,
@@ -1429,10 +1759,26 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_temp,
                 state.exhaust_boost_active,
             );
-            apply_bmc_static(runner, server, desired_fan, timeout_seconds)?;
+            let exit_headline_fan = if server.all_zones_independent() {
+                zone_eval
+                    .overrides
+                    .iter()
+                    .map(|(_, pct)| *pct)
+                    .max()
+                    .unwrap_or(desired_fan)
+            } else {
+                desired_fan
+            };
+            apply_bmc_static_with_zones(
+                runner,
+                server,
+                desired_fan,
+                &zone_eval.overrides,
+                timeout_seconds,
+            )?;
             log_line(&format!(
                 "[{}] temp={}C mode=static fan={}% reason=emergency-exit release<={}C",
-                server.name, max_cpu, desired_fan, emergency_release_temp
+                server.name, max_cpu, exit_headline_fan, emergency_release_temp
             ));
 
             let mut payload = Map::new();
@@ -1445,7 +1791,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 Value::from(server.emergency_threshold_c),
             );
             payload.insert("release_c".into(), Value::from(emergency_release_temp));
-            payload.insert("fan_pct".into(), Value::from(desired_fan));
+            payload.insert("fan_pct".into(), Value::from(exit_headline_fan));
             payload.insert("band_index".into(), Value::from(desired_idx));
             payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
             if let Some(w) = power_watts {
@@ -1458,7 +1804,7 @@ pub fn control_server_full<R: IpmiRunner>(
             let next = ServerState {
                 mode: ControlMode::Static,
                 band_index: desired_idx,
-                fan_pct: desired_fan,
+                fan_pct: exit_headline_fan,
                 last_change_epoch: now_epoch,
                 loops_since_reassert: 0,
                 initialized: true,
@@ -1472,7 +1818,9 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active,
                 exhaust_boost_active,
                 saved_supermicro_mode,
+                zone_states: zone_eval.next_states.clone(),
             };
+            let zone_dtos = build_all_zone_dtos(server, desired_fan, &zone_eval.dtos);
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
                 reason: "emergency-exit".to_string(),
@@ -1483,7 +1831,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 cpu_temps_c,
                 inlet_temp_c: inlet_temp,
                 exhaust_temp_c: exhaust_temp,
-                fan_pct: desired_fan,
+                fan_pct: exit_headline_fan,
                 band_index: desired_idx,
                 band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
                 fans: fan_readings,
@@ -1501,6 +1849,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 exhaust_boost_active,
                 extra_sdr_temps_c,
                 external_sensors: ext_statuses,
+                zones: zone_dtos,
                 ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
@@ -1684,6 +2033,7 @@ pub fn control_server_full<R: IpmiRunner>(
     }
 
     // Apply temporary profile/manual override (unless a failed fan is active).
+    let mut zone_eval = zone_eval;
     let mut active_override_label: Option<String> = None;
     let mut override_rem_secs: Option<u64> = None;
     if let Some(ref ov) = active_override {
@@ -1697,6 +2047,23 @@ pub fn control_server_full<R: IpmiRunner>(
                 desired_fan = ov_pct;
                 reason_parts.push(format!("override:{}", ov.mode.as_label()));
             }
+            for (fan_id, z_pct) in &mut zone_eval.overrides {
+                if let Some(zone_cfg) = server.fan_zones.iter().find(|z| z.fan_id == *fan_id) {
+                    let z_floor = zone_cfg.fan_curve.first().map_or(10, |b| b.fan_pct);
+                    let z_top = zone_cfg.fan_curve.last().map_or(50, |b| b.fan_pct);
+                    let min_b = zone_cfg.min_pct.unwrap_or(1);
+                    let max_b = zone_cfg.max_pct.unwrap_or(100).max(min_b);
+                    let (mut z_ov, _) = apply_override_to_fan_pct(ov.mode, *z_pct, z_floor, z_top);
+                    z_ov = z_ov.clamp(min_b, max_b);
+                    if z_ov != *z_pct {
+                        *z_pct = z_ov;
+                        if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                            dto.fan_pct = z_ov;
+                            dto.reason = format!("{}+override:{}", dto.reason, ov.mode.as_label());
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1708,13 +2075,67 @@ pub fn control_server_full<R: IpmiRunner>(
             .max(top)
             .min(100);
         reason_parts.push("failed-fan-boost".to_string());
+        for (fan_id, z_pct) in &mut zone_eval.overrides {
+            let z_top = server
+                .fan_zones
+                .iter()
+                .find(|z| z.fan_id == *fan_id)
+                .and_then(|z| z.fan_curve.last())
+                .map_or(50, |b| b.fan_pct);
+            let boosted = z_pct
+                .saturating_add(server.failed_fan_boost_pct)
+                .max(z_top)
+                .min(100);
+            if boosted != *z_pct {
+                *z_pct = boosted;
+                if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                    dto.fan_pct = boosted;
+                    dto.reason = format!("{}+failed-fan-boost", dto.reason);
+                }
+            }
+        }
+    }
+
+    // Re-derive zone change detection after overrides / failed-fan boost so steady overrides
+    // do not re-write IPMI every tick, while entering or leaving an override writes immediately.
+    if !zone_eval.overrides.is_empty() {
+        zone_eval.any_changed = false;
+        for &(fan_id, z_pct) in &zone_eval.overrides {
+            let prev = state.zone_states.get(&fan_id);
+            let changed = prev.is_none_or(|p| !p.initialized || p.fan_pct != z_pct);
+            if changed {
+                zone_eval.any_changed = true;
+            }
+            if let Some(st) = zone_eval.next_states.get_mut(&fan_id) {
+                st.fan_pct = z_pct;
+                st.last_change_epoch = if changed {
+                    now_epoch
+                } else {
+                    prev.map_or(now_epoch, |p| p.last_change_epoch)
+                };
+            }
+        }
     }
 
     let combined_reason = reason_parts.join("+");
 
-    if !eval_state.initialized || desired_fan != eval_state.fan_pct {
+    let zone_dtos = build_all_zone_dtos(server, desired_fan, &zone_eval.dtos);
+    let headline_fan_pct = if server.all_zones_independent() {
+        zone_eval
+            .overrides
+            .iter()
+            .map(|(_, pct)| *pct)
+            .max()
+            .unwrap_or(desired_fan)
+    } else {
+        desired_fan
+    };
+    let primary_changed = !server.all_zones_independent() && desired_fan != eval_state.fan_pct;
+
+    if !eval_state.initialized || primary_changed || zone_eval.any_changed {
         let mut next_dir = eval_state.last_step_direction;
         if eval_state.initialized
+            && !server.all_zones_independent()
             && server.control_strategy == ControlStrategy::Curve
             && server.curve_interpolation == CurveInterpolation::Step
             && desired_idx != eval_state.band_index
@@ -1746,18 +2167,29 @@ pub fn control_server_full<R: IpmiRunner>(
         }
         let (eff_hyst, eff_dwell) = effective_damping(server, damping_level);
 
-        apply_bmc_static(runner, server, desired_fan, timeout_seconds)?;
+        apply_bmc_static_with_zones(
+            runner,
+            server,
+            desired_fan,
+            &zone_eval.overrides,
+            timeout_seconds,
+        )?;
+        let write_reason = if !primary_changed && eval_state.initialized && zone_eval.any_changed {
+            format!("{combined_reason}+zone-step")
+        } else {
+            combined_reason
+        };
         log_line(&format!(
             "[{}] temp={}C mode=static fan={}% reason={} band={}",
-            server.name, max_cpu, desired_fan, combined_reason, desired_idx
+            server.name, max_cpu, headline_fan_pct, write_reason, desired_idx
         ));
 
         let mut payload = Map::new();
         payload.insert("server".into(), Value::from(server.name.clone()));
         payload.insert("mode".into(), Value::from("static"));
         payload.insert("temp_c".into(), Value::from(max_cpu));
-        payload.insert("reason".into(), Value::from(combined_reason.clone()));
-        payload.insert("fan_pct".into(), Value::from(desired_fan));
+        payload.insert("reason".into(), Value::from(write_reason.clone()));
+        payload.insert("fan_pct".into(), Value::from(headline_fan_pct));
         payload.insert("band_index".into(), Value::from(desired_idx));
         payload.insert(
             "band_floor_c".into(),
@@ -1783,8 +2215,12 @@ pub fn control_server_full<R: IpmiRunner>(
         let next = ServerState {
             mode: ControlMode::Static,
             band_index: desired_idx,
-            fan_pct: desired_fan,
-            last_change_epoch: now_epoch,
+            fan_pct: headline_fan_pct,
+            last_change_epoch: if primary_changed || !eval_state.initialized {
+                now_epoch
+            } else {
+                state.last_change_epoch
+            },
             loops_since_reassert: 0,
             initialized: true,
             last_step_direction: next_dir,
@@ -1797,10 +2233,11 @@ pub fn control_server_full<R: IpmiRunner>(
             inlet_boost_active,
             exhaust_boost_active,
             saved_supermicro_mode,
+            zone_states: zone_eval.next_states,
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
-            reason: combined_reason,
+            reason: write_reason,
             idrac_reachable: Some(true),
             chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
@@ -1808,14 +2245,14 @@ pub fn control_server_full<R: IpmiRunner>(
             cpu_temps_c,
             inlet_temp_c: inlet_temp,
             exhaust_temp_c: exhaust_temp,
-            fan_pct: desired_fan,
+            fan_pct: headline_fan_pct,
             band_index: desired_idx,
             band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
             fans: fan_readings,
             failed_fans,
             max_fan_rpm,
             power_watts,
-            last_change_epoch: now_epoch,
+            last_change_epoch: next.last_change_epoch,
             loops_since_reassert: 0,
             adaptive_damping_level: damping_level,
             effective_hysteresis_c: eff_hyst,
@@ -1827,6 +2264,7 @@ pub fn control_server_full<R: IpmiRunner>(
             exhaust_boost_active,
             extra_sdr_temps_c,
             external_sensors: ext_statuses,
+            zones: zone_dtos,
             active_schedule: active_schedule_name,
             active_override: active_override_label,
             override_remaining_seconds: override_rem_secs,
@@ -1838,16 +2276,26 @@ pub fn control_server_full<R: IpmiRunner>(
     let mut loops_since_reassert = state.loops_since_reassert + 1;
     let mut reason = combined_reason;
 
-    if let (Some(guard), Some(rpm)) = (server.max_fan_rpm_guard, max_fan_rpm) {
-        if rpm > guard {
-            apply_bmc_static(runner, server, state.fan_pct, timeout_seconds)?;
-            loops_since_reassert = 0;
-            reason = format!("{reason}-rpm-guard-reassert");
-        }
+    if rpm_guard_exceeded {
+        apply_bmc_static_with_zones(
+            runner,
+            server,
+            state.fan_pct,
+            &zone_eval.overrides,
+            timeout_seconds,
+        )?;
+        loops_since_reassert = 0;
+        reason = format!("{reason}-rpm-guard-reassert");
     }
 
     if loops_since_reassert >= server.reassert_static_every_loops.max(1) {
-        apply_bmc_static(runner, server, state.fan_pct, timeout_seconds)?;
+        apply_bmc_static_with_zones(
+            runner,
+            server,
+            state.fan_pct,
+            &zone_eval.overrides,
+            timeout_seconds,
+        )?;
         loops_since_reassert = 0;
         reason = format!("{reason}-reassert");
     }
@@ -1902,6 +2350,7 @@ pub fn control_server_full<R: IpmiRunner>(
         inlet_boost_active,
         exhaust_boost_active,
         saved_supermicro_mode,
+        zone_states: zone_eval.next_states,
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -1932,6 +2381,7 @@ pub fn control_server_full<R: IpmiRunner>(
         exhaust_boost_active,
         extra_sdr_temps_c,
         external_sensors: ext_statuses,
+        zones: zone_dtos,
         active_schedule: active_schedule_name,
         active_override: active_override_label,
         override_remaining_seconds: override_rem_secs,
@@ -1962,12 +2412,27 @@ fn apply_shutdown_for_one<R: IpmiRunner>(
                 _ => (floor, "shutdown-safety-static"),
             },
         };
-        apply_bmc_static(runner, server, safety_fan, host_timeout).map(|()| {
-            log_line(&format!(
-                "[{}] mode=static fan={}% reason={reason}",
-                server.name, safety_fan
-            ));
-        })
+        let preserve_zones: Vec<(u8, u8)> = if server.shutdown_fan_pct.is_none() {
+            live_state
+                .map(|st| {
+                    st.zone_states
+                        .iter()
+                        .filter(|(_, zs)| zs.initialized)
+                        .map(|(&id, zs)| (id, zs.fan_pct))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        apply_bmc_static_with_zones(runner, server, safety_fan, &preserve_zones, host_timeout).map(
+            |()| {
+                log_line(&format!(
+                    "[{}] mode=static fan={}% reason={reason}",
+                    server.name, safety_fan
+                ));
+            },
+        )
     } else {
         let saved_mode = live_state.and_then(|st| st.saved_supermicro_mode);
         apply_bmc_dynamic(runner, server, saved_mode, host_timeout).map(|()| {

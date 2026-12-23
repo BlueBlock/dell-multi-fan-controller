@@ -352,13 +352,56 @@ pub struct ExternalSensorConfig {
     pub emergency_threshold_c: Option<i32>,
 }
 
-/// Optional per-fan-index static duty offset (`0x30 0x30 0x02 <fan_id> <pct>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Optional per-fan-index or per-Supermicro-zone configuration.
+///
+/// - **Relative offset mode** (`fan_curve` empty): applies `offset_pct` / `min_pct` / `max_pct`
+///   relative to the server's primary fan duty.
+/// - **Independent curve mode** (`fan_curve` and `sensors` non-empty): evaluates its own
+///   temperature sensors, stepped/linear curve, hysteresis/dwell, and stale fallback strictly
+///   isolated from the top-level CPU curve.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FanZoneConfig {
     pub fan_id: u8,
+    pub name: Option<String>,
     pub offset_pct: i8,
     pub min_pct: Option<u8>,
     pub max_pct: Option<u8>,
+    pub sensors: Vec<String>,
+    pub fan_curve: Vec<FanBand>,
+    pub curve_interpolation: Option<CurveInterpolation>,
+    pub hysteresis_down_c: Option<i32>,
+    pub min_step_hold_seconds: Option<u64>,
+    pub stale_fan_pct: Option<u8>,
+    pub emergency_threshold_c: Option<i32>,
+    pub fans: Vec<String>,
+    pub min_fan_rpm_guard: Option<u32>,
+    pub max_fan_rpm_guard: Option<u32>,
+}
+
+impl FanZoneConfig {
+    pub fn is_independent(&self) -> bool {
+        !self.fan_curve.is_empty()
+    }
+
+    pub fn display_name(&self) -> String {
+        match self
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(n) => n.to_string(),
+            None => format!("Zone {}", self.fan_id),
+        }
+    }
+
+    pub fn matches_fan_name(&self, fan_name: &str) -> bool {
+        let target = fan_name.trim().to_ascii_lowercase();
+        self.fans.iter().any(|p| {
+            let pat = p.trim().to_ascii_lowercase();
+            !pat.is_empty() && (target == pat || target.contains(&pat))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -413,6 +456,7 @@ pub struct ServerConfig {
     pub pid: Option<PidConfig>,
     pub schedules: Vec<ScheduleRule>,
     pub fan_zones: Vec<FanZoneConfig>,
+    pub top_level_curve_unused: bool,
     pub poll_power_watts: bool,
     pub thermal_hints_enabled: bool,
     pub thermal_hint_skew_threshold_c: Option<i32>,
@@ -472,6 +516,7 @@ impl Default for ServerConfig {
             pid: None,
             schedules: Vec::new(),
             fan_zones: Vec::new(),
+            top_level_curve_unused: false,
             poll_power_watts: false,
             thermal_hints_enabled: true,
             thermal_hint_skew_threshold_c: None,
@@ -488,6 +533,20 @@ impl ServerConfig {
         } else {
             &self.supermicro_zones
         }
+    }
+
+    /// True if every configured Supermicro zone has an independent `fan_zones` curve.
+    pub fn all_zones_independent(&self) -> bool {
+        if self.bmc_vendor != BmcVendor::Supermicro {
+            return false;
+        }
+        let zones = self.effective_supermicro_zones();
+        !zones.is_empty()
+            && zones.iter().all(|z| {
+                self.fan_zones
+                    .iter()
+                    .any(|fz| fz.fan_id == *z && fz.is_independent())
+            })
     }
 
     pub fn effective_timeout(&self, default_timeout_seconds: u64) -> u64 {
@@ -784,11 +843,33 @@ struct RawScheduleRule {
 struct RawFanZone {
     fan_id: serde_json::Value,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     offset_pct: i64,
     #[serde(default)]
     min_pct: Option<i64>,
     #[serde(default)]
     max_pct: Option<i64>,
+    #[serde(default)]
+    sensors: Vec<String>,
+    #[serde(default)]
+    fan_curve: Vec<RawFanBand>,
+    #[serde(default)]
+    curve_interpolation: Option<String>,
+    #[serde(default)]
+    hysteresis_down_c: Option<i32>,
+    #[serde(default)]
+    min_step_hold_seconds: Option<i64>,
+    #[serde(default)]
+    stale_fan_pct: Option<i64>,
+    #[serde(default)]
+    emergency_threshold_c: Option<i32>,
+    #[serde(default)]
+    fans: Vec<String>,
+    #[serde(default)]
+    min_fan_rpm_guard: Option<i64>,
+    #[serde(default)]
+    max_fan_rpm_guard: Option<i64>,
 }
 
 /// Optional shared server defaults inherited by any server entry that omits the corresponding field.
@@ -2205,6 +2286,179 @@ where
             raw_bands = p.fan_curve.clone();
         }
 
+        let mut fan_zones = Vec::with_capacity(item.fan_zones.len());
+        let mut seen_fan_ids = HashSet::new();
+        for raw_zone in &item.fan_zones {
+            let fan_id = parse_fan_id_value(&raw_zone.fan_id, &name)?;
+            if !seen_fan_ids.insert(fan_id) {
+                return Err(format!(
+                    "{name}: duplicate fan_zones entry for fan_id 0x{fan_id:02x}"
+                ));
+            }
+            if !(-50..=50).contains(&raw_zone.offset_pct) {
+                return Err(format!(
+                    "{name}: fan_zones[0x{fan_id:02x}] offset_pct must be -50..50"
+                ));
+            }
+            let min_pct = match raw_zone.min_pct {
+                Some(v) if (1..=100).contains(&v) => Some(v as u8),
+                Some(v) => {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] min_pct must be 1..100, got {v}"
+                    ))
+                }
+                None => None,
+            };
+            let max_pct = match raw_zone.max_pct {
+                Some(v) if (1..=100).contains(&v) => Some(v as u8),
+                Some(v) => {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] max_pct must be 1..100, got {v}"
+                    ))
+                }
+                None => None,
+            };
+            if let (Some(mn), Some(mx)) = (min_pct, max_pct) {
+                if mn > mx {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] min_pct ({mn}) must be <= max_pct ({mx})"
+                    ));
+                }
+            }
+
+            let zone_name = raw_zone
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let zone_sensors: Vec<String> = raw_zone
+                .sensors
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let zone_curve = if raw_zone.fan_curve.is_empty() {
+                Vec::new()
+            } else {
+                parse_raw_bands(
+                    &raw_zone.fan_curve,
+                    &format!("{name}.fan_zones[0x{fan_id:02x}]"),
+                )?
+            };
+            if !zone_curve.is_empty() && zone_sensors.is_empty() {
+                return Err(format!(
+                    "{name}: fan_zones[0x{fan_id:02x}] with fan_curve requires non-empty 'sensors'"
+                ));
+            }
+            if zone_curve.is_empty() && !zone_sensors.is_empty() {
+                return Err(format!(
+                    "{name}: fan_zones[0x{fan_id:02x}] with 'sensors' requires a non-empty 'fan_curve'"
+                ));
+            }
+            let zone_interp = match raw_zone
+                .curve_interpolation
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(s) => Some(
+                    CurveInterpolation::parse(s)
+                        .map_err(|e| format!("{name}.fan_zones[0x{fan_id:02x}]: {e}"))?,
+                ),
+                None => None,
+            };
+            if let Some(h) = raw_zone.hysteresis_down_c {
+                if h < 0 {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] hysteresis_down_c must be >= 0"
+                    ));
+                }
+            }
+            let zone_dwell = match raw_zone.min_step_hold_seconds {
+                Some(v) if v >= 0 => Some(v as u64),
+                Some(v) => {
+                    let msg = format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] min_step_hold_seconds must be >= 0, got {v}"
+                    );
+                    return Err(msg);
+                }
+                None => None,
+            };
+            let zone_stale_fan_pct = match raw_zone.stale_fan_pct {
+                Some(v) if (1..=100).contains(&v) => Some(v as u8),
+                Some(v) => {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] stale_fan_pct must be 1..100, got {v}"
+                    ))
+                }
+                None => None,
+            };
+            let zone_fans: Vec<String> = raw_zone
+                .fans
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let zone_min_rpm = match raw_zone.min_fan_rpm_guard {
+                Some(v) if v >= 0 => Some(v as u32),
+                Some(v) => {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] min_fan_rpm_guard must be >= 0, got {v}"
+                    ))
+                }
+                None => None,
+            };
+            let zone_max_rpm = match raw_zone.max_fan_rpm_guard {
+                Some(v) if v >= 0 => Some(v as u32),
+                Some(v) => {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] max_fan_rpm_guard must be >= 0, got {v}"
+                    ))
+                }
+                None => None,
+            };
+            if let (Some(mn), Some(mx)) = (zone_min_rpm, zone_max_rpm) {
+                if mn > mx {
+                    return Err(format!(
+                        "{name}: fan_zones[0x{fan_id:02x}] min_fan_rpm_guard ({mn}) must be <= max_fan_rpm_guard ({mx})"
+                    ));
+                }
+            }
+
+            fan_zones.push(FanZoneConfig {
+                fan_id,
+                name: zone_name,
+                offset_pct: raw_zone.offset_pct as i8,
+                min_pct,
+                max_pct,
+                sensors: zone_sensors,
+                fan_curve: zone_curve,
+                curve_interpolation: zone_interp,
+                hysteresis_down_c: raw_zone.hysteresis_down_c,
+                min_step_hold_seconds: zone_dwell,
+                stale_fan_pct: zone_stale_fan_pct,
+                emergency_threshold_c: raw_zone.emergency_threshold_c,
+                fans: zone_fans,
+                min_fan_rpm_guard: zone_min_rpm,
+                max_fan_rpm_guard: zone_max_rpm,
+            });
+        }
+
+        let effective_sm_zones: &[u8] = if supermicro_zones.is_empty() {
+            &[0, 1]
+        } else {
+            &supermicro_zones
+        };
+        let all_sm_zones_independent = bmc_vendor == BmcVendor::Supermicro
+            && effective_sm_zones.iter().all(|z| {
+                fan_zones
+                    .iter()
+                    .any(|fz| fz.fan_id == *z && fz.is_independent())
+            });
+        let explicit_top_level_curve = !raw_bands.is_empty();
+        let top_level_curve_unused = all_sm_zones_independent && explicit_top_level_curve;
+
         // In PID mode, fan_curve is optional — synthesize a safe 2-band fallback for UI/emergency/shutdown floor.
         if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid && !item.monitor_only {
             if let Some(ref p) = pid {
@@ -2216,6 +2470,12 @@ where
                     temp_gte_c: emergency_threshold_c,
                     fan_pct: p.max_fan_pct,
                 });
+            }
+        }
+        // When all Supermicro zones have independent curves, top-level fan_curve may be omitted.
+        if raw_bands.is_empty() && all_sm_zones_independent && !item.monitor_only {
+            if let Some(first_zone) = fan_zones.iter().find(|fz| fz.is_independent()) {
+                raw_bands = first_zone.fan_curve.clone();
             }
         }
         // In monitor_only mode, fan_curve is optional (0 IPMI writes will ever be sent).
@@ -2567,53 +2827,6 @@ where
             });
         }
 
-        let mut fan_zones = Vec::with_capacity(item.fan_zones.len());
-        let mut seen_fan_ids = HashSet::new();
-        for raw_zone in item.fan_zones {
-            let fan_id = parse_fan_id_value(&raw_zone.fan_id, &name)?;
-            if !seen_fan_ids.insert(fan_id) {
-                return Err(format!(
-                    "{name}: duplicate fan_zones entry for fan_id 0x{fan_id:02x}"
-                ));
-            }
-            if !(-50..=50).contains(&raw_zone.offset_pct) {
-                return Err(format!(
-                    "{name}: fan_zones[0x{fan_id:02x}] offset_pct must be -50..50"
-                ));
-            }
-            let min_pct = match raw_zone.min_pct {
-                Some(v) if (1..=100).contains(&v) => Some(v as u8),
-                Some(v) => {
-                    return Err(format!(
-                        "{name}: fan_zones[0x{fan_id:02x}] min_pct must be 1..100, got {v}"
-                    ))
-                }
-                None => None,
-            };
-            let max_pct = match raw_zone.max_pct {
-                Some(v) if (1..=100).contains(&v) => Some(v as u8),
-                Some(v) => {
-                    return Err(format!(
-                        "{name}: fan_zones[0x{fan_id:02x}] max_pct must be 1..100, got {v}"
-                    ))
-                }
-                None => None,
-            };
-            if let (Some(mn), Some(mx)) = (min_pct, max_pct) {
-                if mn > mx {
-                    return Err(format!(
-                        "{name}: fan_zones[0x{fan_id:02x}] min_pct ({mn}) must be <= max_pct ({mx})"
-                    ));
-                }
-            }
-            fan_zones.push(FanZoneConfig {
-                fan_id,
-                offset_pct: raw_zone.offset_pct as i8,
-                min_pct,
-                max_pct,
-            });
-        }
-
         let poll_power_watts = item
             .poll_power_watts
             .or(defs.poll_power_watts)
@@ -2684,6 +2897,7 @@ where
             pid,
             schedules,
             fan_zones,
+            top_level_curve_unused,
             poll_power_watts,
             thermal_hints_enabled,
             thermal_hint_skew_threshold_c,

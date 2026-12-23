@@ -4389,12 +4389,14 @@ fn test_per_fan_zone_offsets_and_local_open_ipmi_cipher_port_and_batch_mode() {
             offset_pct: 10,
             min_pct: Some(20),
             max_pct: None,
+            ..FanZoneConfig::default()
         },
         FanZoneConfig {
             fan_id: 0x05,
             offset_pct: 10,
             min_pct: Some(20),
             max_pct: None,
+            ..FanZoneConfig::default()
         },
     ];
     let mock = MockIpmi::from_outputs(&[
@@ -6377,6 +6379,7 @@ fn supermicro_fan_zones_apply_per_zone_offsets() {
         offset_pct: -10,
         min_pct: Some(20),
         max_pct: Some(80),
+        ..FanZoneConfig::default()
     }];
 
     // Already in Full (0x01) -> skips redundant Full mode write and 2500ms settle delay.
@@ -6622,4 +6625,621 @@ VcpuVRM Temp     | 10h | ok  |  8.1 | 43 degrees C
     assert_eq!(snap.cpu_temp_c, Some(52));
     assert_eq!(snap.inlet_temp_c, Some(33));
     assert_eq!(snap.exhaust_temp_c, Some(50));
+}
+
+#[test]
+fn independent_fan_zones_config_validation_and_top_level_unused_warning() {
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let mut env = HashMap::new();
+    env.insert("TEST_SM_PW".to_string(), "secret".to_string());
+    let lookup = |k: &str| env.get(k).cloned();
+
+    // Case 1: Both Supermicro zones independent with NO top-level fan_curve -> valid & unused=false.
+    let omit_top = json!({
+        "servers": [{
+            "name": "sm-all-indep",
+            "bmc_vendor": "supermicro",
+            "supermicro_zones": [0, 1],
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "ADMIN",
+            "idrac_password_env": "TEST_SM_PW",
+            "fan_zones": [
+                {
+                    "name": "CPU Cooler",
+                    "fan_id": 0,
+                    "sensors": ["CPU Temp"],
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}, {"temp_gte_c": 60, "fan_pct": 65}],
+                    "fans": ["FAN1"],
+                    "min_fan_rpm_guard": 1200,
+                    "max_fan_rpm_guard": 5500
+                },
+                {
+                    "name": "Drive Bays",
+                    "fan_id": 1,
+                    "sensors": ["System Temp", "PCH Temp"],
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 25}, {"temp_gte_c": 45, "fan_pct": 55}],
+                    "stale_fan_pct": 50,
+                    "fans": ["FAN2", "FAN3", "FAN4"],
+                    "min_fan_rpm_guard": 500,
+                    "max_fan_rpm_guard": 3800
+                }
+            ]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&omit_top).unwrap()).unwrap();
+    let (ctrl, servers) = load_config_with_env(&cfg_path, lookup).unwrap();
+    assert!(servers[0].all_zones_independent());
+    assert!(!servers[0].top_level_curve_unused);
+    assert!(!servers[0].fan_curve.is_empty());
+
+    // Case 2: All zones independent AND top-level fan_curve present -> emits info warning in telemetry.
+    let with_top = json!({
+        "servers": [{
+            "name": "sm-unused-top",
+            "bmc_vendor": "supermicro",
+            "supermicro_zones": [0, 1],
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "ADMIN",
+            "idrac_password_env": "TEST_SM_PW",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 40}],
+            "fan_zones": [
+                {
+                    "fan_id": 0,
+                    "sensors": ["CPU Temp"],
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}]
+                },
+                {
+                    "fan_id": 1,
+                    "sensors": ["System Temp"],
+                    "fan_curve": [{"temp_gte_c": 0, "fan_pct": 25}]
+                }
+            ]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&with_top).unwrap()).unwrap();
+    let (_c2, s2) = load_config_with_env(&cfg_path, lookup).unwrap();
+    assert!(s2[0].top_level_curve_unused);
+    let mut tele = TelemetryState::new(&ctrl, &s2, 1000.0, false);
+    tele.servers[0].recompute_warnings();
+    assert!(tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "top-level-curve-unused" && w.level == "info"));
+
+    // Case 3: fan_curve without sensors must fail validation.
+    let missing_sensors = json!({
+        "servers": [{
+            "name": "sm-bad-zone",
+            "bmc_vendor": "supermicro",
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "ADMIN",
+            "idrac_password_env": "TEST_SM_PW",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 30}],
+            "fan_zones": [{"fan_id": 1, "fan_curve": [{"temp_gte_c": 0, "fan_pct": 25}]}]
+        }]
+    });
+    fs::write(
+        &cfg_path,
+        serde_json::to_string_pretty(&missing_sensors).unwrap(),
+    )
+    .unwrap();
+    assert!(load_config_with_env(&cfg_path, lookup)
+        .unwrap_err()
+        .contains("requires non-empty 'sensors'"));
+}
+
+#[test]
+fn independent_zone_strict_isolation_hysteresis_stale_fallback_rpm_guards_and_metrics() {
+    let mut srv = supermicro_test_server();
+    srv.name = "truenas-2u".to_string();
+    srv.supermicro_zones = vec![0, 1];
+    // Top-level curve drives Zone 0 (CPU): 0C -> 30%, 60C -> 60%
+    srv.fan_curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 30,
+        },
+        FanBand {
+            temp_gte_c: 60,
+            fan_pct: 60,
+        },
+    ];
+    // Zone-only external sensor (no top-level fan_curve): stale_fan_pct=65 must ONLY affect Zone 1!
+    srv.external_sensors = vec![ExternalSensorConfig {
+        name: "hdd-max".to_string(),
+        source: ExternalSensorSource::Mqtt {
+            topic: "truenas/hdd/max_c".to_string(),
+            json_path: None,
+        },
+        stale_after_seconds: 120,
+        stale_fan_pct: 65,
+        fan_curve: Vec::new(),
+        emergency_threshold_c: Some(60),
+    }];
+    // Zone 0 offset=0 just labels FAN1 + sets small-CPU-cooler RPM guard (min 1200).
+    // Zone 1 runs independently off System Temp + hdd-max with 80mm case fan RPM guard (min 500).
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0,
+            name: Some("CPU".to_string()),
+            fans: vec!["FAN1".to_string()],
+            min_fan_rpm_guard: Some(1200),
+            max_fan_rpm_guard: Some(5500),
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 1,
+            name: Some("Drive Bays".to_string()),
+            sensors: vec!["hdd-max".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 25,
+                },
+                FanBand {
+                    temp_gte_c: 38,
+                    fan_pct: 45,
+                },
+                FanBand {
+                    temp_gte_c: 44,
+                    fan_pct: 70,
+                },
+            ],
+            hysteresis_down_c: Some(2),
+            min_step_hold_seconds: Some(120),
+            stale_fan_pct: Some(55),
+            emergency_threshold_c: Some(58),
+            fans: vec!["FAN2".to_string(), "FAN3".to_string(), "FAN4".to_string()],
+            min_fan_rpm_guard: Some(500),
+            max_fan_rpm_guard: Some(3800),
+            ..FanZoneConfig::default()
+        },
+    ];
+
+    let ext_store = ExternalTempStore::new();
+    // Fresh HDD reading at 45C -> Zone 1 demands 70% (0x46), while CPU 48C -> Zone 0 at 30% (0x1e).
+    ext_store.record("truenas-2u", "hdd-max", 45, 1000.0);
+
+    let sdr_temp = "\
+CPU Temp         | 01h | ok  |  3.1 | 48 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 32 degrees C
+";
+    // FAN2 at 800 RPM is healthy for Zone 1 (min 500), even though below Zone 0's 1200 min guard!
+    let sdr_fan = "\
+FAN1             | 41h | ok  | 29.1 | 1800 RPM
+FAN2             | 42h | ok  | 29.2 | 800 RPM
+FAN3             | 43h | ok  | 29.3 | 1200 RPM
+FAN4             | 44h | ok  | 29.4 | 1150 RPM
+";
+
+    let mut logger = DebugLogger::new(None);
+    let st0 = initial_state(&srv);
+    let mock1 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan, " 00\n", " 00\n", "", "", ""]);
+    let (st1, snap1) = control_server_full(
+        &mock1,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1000.0,
+        Some(&ext_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(snap1.failed_fans.is_empty());
+    assert_eq!(snap1.fans[0].zone.as_deref(), Some("CPU"));
+    assert_eq!(snap1.fans[1].zone.as_deref(), Some("Drive Bays"));
+    assert_eq!(snap1.fan_pct, 30);
+    assert_eq!(
+        mock1.recorded_args(),
+        vec![
+            vec!["sdr", "type", "temperature"],
+            vec!["sdr", "type", "fan"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x1e"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x46"],
+        ]
+    );
+
+    // Check Prometheus zone gauges!
+    let ctrl = ControllerConfig::default();
+    let mut tele = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    tele.record_tick("truenas-2u", snap1, 1000.0);
+    let prom = tele.prometheus_metrics(1000.0);
+    assert!(prom.contains("dmfc_server_zone_fan_duty_percent{server=\"truenas-2u\",zone=\"Drive Bays\",fan_id=\"1\"} 70"));
+    assert!(prom.contains(
+        "dmfc_server_zone_temp_celsius{server=\"truenas-2u\",zone=\"Drive Bays\",fan_id=\"1\"} 45"
+    ));
+
+    // Tick 2 (t=1060, dwell 120s not elapsed yet): HDD drops to 40C (below 44-2=42), holds 70% (no write!).
+    ext_store.record("truenas-2u", "hdd-max", 40, 1060.0);
+    let mock2 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan]);
+    let (st2, snap2) = control_server_full(
+        &mock2,
+        &srv,
+        &st1,
+        20,
+        &mut logger,
+        1060.0,
+        Some(&ext_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(mock2.recorded_args().len(), 2); // No IPMI writes during hold!
+    assert_eq!(snap2.zones[1].fan_pct, 70);
+
+    // Tick 3 (t=1130, dwell elapsed): Zone 1 steps down to 45% (0x2d) even though Zone 0 stays at 30%!
+    ext_store.record("truenas-2u", "hdd-max", 40, 1130.0);
+    let mock3 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan, " 01\n", "", ""]);
+    let (st3, snap3) = control_server_full(
+        &mock3,
+        &srv,
+        &st2,
+        20,
+        &mut logger,
+        1130.0,
+        Some(&ext_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap3.zones[1].fan_pct, 45);
+    assert_eq!(
+        mock3.recorded_args(),
+        vec![
+            vec!["sdr", "type", "temperature"],
+            vec!["sdr", "type", "fan"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x1e"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x2d"],
+        ]
+    );
+
+    // Tick 4 (t=1300, hdd-max is now STALE > 120s):
+    // Zone 1 MUST fall back to hdd-max's stale_fan_pct (65% = 0x41) and NOT bleed into Zone 0 (stays 30% = 0x1e)!
+    let mock4 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan, " 01\n", "", ""]);
+    let (st4, snap4) = control_server_full(
+        &mock4,
+        &srv,
+        &st3,
+        20,
+        &mut logger,
+        1300.0,
+        Some(&ext_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap4.fan_pct, 30);
+    assert_eq!(snap4.zones[1].fan_pct, 65);
+    assert!(snap4.zones[1].stale);
+    assert_eq!(
+        mock4.recorded_args()[3],
+        vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x1e"]
+    );
+    assert_eq!(
+        mock4.recorded_args()[4],
+        vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x41"]
+    );
+
+    // Tick 5: Zone 1 hits emergency_threshold_c (58C) -> overrides ALL zones back to captured Standard (0x00).
+    ext_store.record("truenas-2u", "hdd-max", 58, 1330.0);
+    let mock5 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan, ""]);
+    let (st5, _snap5) = control_server_full(
+        &mock5,
+        &srv,
+        &st4,
+        20,
+        &mut logger,
+        1330.0,
+        Some(&ext_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st5.mode, ControlMode::DellDynamic);
+    assert_eq!(
+        mock5.recorded_args()[2],
+        vec!["raw", "0x30", "0x45", "0x01", "0x00"]
+    );
+}
+
+#[test]
+fn dell_independent_zone_and_per_zone_min_rpm_guard_trigger() {
+    let mut srv = make_server();
+    srv.force_static_mode = true;
+    srv.fan_curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 20,
+        },
+        FanBand {
+            temp_gte_c: 65,
+            fan_pct: 50,
+        },
+    ];
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0x00,
+            name: Some("CPU".to_string()),
+            fans: vec!["Fan1".to_string()],
+            min_fan_rpm_guard: Some(1500),
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 0x04,
+            name: Some("PCIe".to_string()),
+            sensors: vec!["Exhaust Temp".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 30,
+                },
+                FanBand {
+                    temp_gte_c: 30,
+                    fan_pct: 55,
+                },
+            ],
+            fans: vec!["Fan2".to_string()],
+            min_fan_rpm_guard: Some(800),
+            ..FanZoneConfig::default()
+        },
+    ];
+
+    let sdr_fan_ok = "\
+Fan1             | 30h | ok  |  7.1 | 1800 RPM
+Fan2             | 31h | ok  |  7.1 | 1000 RPM
+";
+    let mock = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, sdr_fan_ok, "", "", ""]);
+    let st0 = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let (_st1, snap1) =
+        control_server_full(&mock, &srv, &st0, 20, &mut logger, 1000.0, None, None, None).unwrap();
+    assert!(snap1.failed_fans.is_empty());
+    // Exhaust Temp is 31C -> PCIe fan_id 0x04 gets 55% (0x37) while base 0xff gets 20% (0x14).
+    assert_eq!(
+        mock.recorded_args()[2..],
+        vec![
+            vec!["raw", "0x30", "0x30", "0x01", "0x00"],
+            vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x14"],
+            vec!["raw", "0x30", "0x30", "0x02", "0x04", "0x37"],
+        ]
+    );
+
+    // Now Fan1 drops to 1100 RPM (< Zone 0 min_fan_rpm_guard 1500) -> flagged as failed,
+    // while Fan2 at 1000 RPM (>= Zone 0x04 min 800) stays healthy.
+    let sdr_fan_slow = "\
+Fan1             | 30h | ok  |  7.1 | 1100 RPM
+Fan2             | 31h | ok  |  7.1 | 1000 RPM
+";
+    let mock2 = MockIpmi::from_outputs(&[SAMPLE_TEMP_SDR, sdr_fan_slow, "", "", ""]);
+    let (_st2, snap2) = control_server_full(
+        &mock2,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap2.failed_fans.len(), 1);
+    assert!(snap2.failed_fans[0].contains("Fan1"));
+}
+
+#[test]
+fn independent_zones_linear_curve_emergency_release_hysteresis_override_and_failed_fan_boost() {
+    let mut srv = supermicro_test_server();
+    srv.name = "sm-all-indep".to_string();
+    srv.supermicro_zones = vec![0, 1];
+    srv.emergency_threshold_c = 75;
+    srv.emergency_release_delta_c = 4;
+    srv.failed_fan_boost_pct = 20;
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0,
+            name: Some("CPU".to_string()),
+            sensors: vec!["CPU Temp".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 40,
+                    fan_pct: 20,
+                },
+                FanBand {
+                    temp_gte_c: 60,
+                    fan_pct: 60,
+                },
+            ],
+            curve_interpolation: Some(CurveInterpolation::Linear),
+            fans: vec!["FAN1".to_string()],
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 1,
+            name: Some("Drives".to_string()),
+            sensors: vec!["System Temp".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 30,
+                },
+                FanBand {
+                    temp_gte_c: 45,
+                    fan_pct: 50,
+                },
+            ],
+            emergency_threshold_c: Some(58),
+            fans: vec!["FAN2".to_string()],
+            ..FanZoneConfig::default()
+        },
+    ];
+    assert!(srv.all_zones_independent());
+
+    let sdr_fan_ok = "\
+FAN1             | 41h | ok  | 29.1 | 1800 RPM
+FAN2             | 42h | ok  | 29.2 | 1200 RPM
+";
+    // Tick 1: CPU 50C -> linear 40% (0x28); System 35C -> step 30% (0x1e).
+    let sdr_t1 = "\
+CPU Temp         | 01h | ok  |  3.1 | 50 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 35 degrees C
+";
+    let mut logger = DebugLogger::new(None);
+    let st0 = initial_state(&srv);
+    let mock1 = MockIpmi::from_outputs(&[sdr_t1, sdr_fan_ok, " 00\n", " 00\n", "", "", ""]);
+    let (st1, snap1) = control_server_full(
+        &mock1,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap1.zones[0].fan_pct, 40);
+    assert_eq!(snap1.zones[1].fan_pct, 30);
+
+    // Tick 2: Fixed 65% override writes once across both independent zones.
+    let overrides = OverrideStore::new();
+    overrides.set(
+        "sm-all-indep",
+        OverrideMode::FixedPct(65),
+        300,
+        1030.0,
+        "test",
+    );
+    let mock2 = MockIpmi::from_outputs(&[sdr_t1, sdr_fan_ok, " 01\n", "", ""]);
+    let (st2, snap2) = control_server_full(
+        &mock2,
+        &srv,
+        &st1,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        Some(&overrides),
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap2.zones[0].fan_pct, 65);
+    assert_eq!(snap2.zones[1].fan_pct, 65);
+    assert_eq!(mock2.recorded_args().len(), 5);
+
+    // Tick 3: Same steady override held -> zero redundant IPMI writes!
+    let mock3 = MockIpmi::from_outputs(&[sdr_t1, sdr_fan_ok]);
+    let (st3, snap3) = control_server_full(
+        &mock3,
+        &srv,
+        &st2,
+        20,
+        &mut logger,
+        1060.0,
+        None,
+        Some(&overrides),
+        None,
+    )
+    .unwrap();
+    assert_eq!(mock3.recorded_args().len(), 2);
+    assert_eq!(snap3.zones[0].fan_pct, 65);
+
+    // Tick 4: Zone 1 hits emergency_threshold_c=58C (CPU still cool at 50C) -> enters auto mode.
+    overrides.clear("sm-all-indep");
+    let sdr_emerg = "\
+CPU Temp         | 01h | ok  |  3.1 | 50 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 58 degrees C
+";
+    let mock4 = MockIpmi::from_outputs(&[sdr_emerg, sdr_fan_ok, ""]);
+    let (st4, snap4) = control_server_full(
+        &mock4,
+        &srv,
+        &st3,
+        20,
+        &mut logger,
+        1090.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st4.mode, ControlMode::DellDynamic);
+    assert_eq!(snap4.reason, "emergency-enter");
+
+    // Tick 5: Zone 1 cools only 2C to 56C (> 58 - 4 = 54C) -> stays in await-recovery!
+    let sdr_warm = "\
+CPU Temp         | 01h | ok  |  3.1 | 50 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 56 degrees C
+";
+    let mock5 = MockIpmi::from_outputs(&[sdr_warm, sdr_fan_ok]);
+    let (st5, snap5) = control_server_full(
+        &mock5,
+        &srv,
+        &st4,
+        20,
+        &mut logger,
+        1120.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st5.mode, ControlMode::DellDynamic);
+    assert_eq!(snap5.reason, "await-recovery");
+
+    // Tick 6: Zone 1 cools to 54C (<= 58 - 4) -> exits emergency cleanly back to static!
+    let sdr_cool = "\
+CPU Temp         | 01h | ok  |  3.1 | 50 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 54 degrees C
+";
+    let mock6 = MockIpmi::from_outputs(&[sdr_cool, sdr_fan_ok, " 00\n", "", "", ""]);
+    let (st6, snap6) = control_server_full(
+        &mock6,
+        &srv,
+        &st5,
+        20,
+        &mut logger,
+        1150.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st6.mode, ControlMode::Static);
+    assert_eq!(snap6.reason, "emergency-exit");
+    assert_eq!(snap6.fan_pct, 50);
+
+    // Tick 7: Under force_static_mode, a failed fan boosts ALL independent zones immediately.
+    // Note: Tick 6 exited at 54C (Zone 1 band 1 = 50%), and only 30s elapsed (< 180s dwell),
+    // so Zone 1 holds 50% + 20% failed-fan boost = 70%.
+    srv.force_static_mode = true;
+    let sdr_fan_fail = "\
+FAN1             | 41h | ok  | 29.1 | 1800 RPM
+FAN2             | 42h | cr  | 29.2 | 0 RPM
+";
+    let mock7 = MockIpmi::from_outputs(&[sdr_t1, sdr_fan_fail, " 01\n", "", ""]);
+    let (_st7, snap7) = control_server_full(
+        &mock7,
+        &srv,
+        &st6,
+        20,
+        &mut logger,
+        1180.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(snap7.reason.contains("failed-fan-boost"));
+    // Zone 0: max(40+20, top 60) = 60%; Zone 1: max(50+20, top 50) = 70%.
+    assert_eq!(snap7.zones[0].fan_pct, 60);
+    assert_eq!(snap7.zones[1].fan_pct, 70);
 }

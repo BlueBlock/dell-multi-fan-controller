@@ -159,7 +159,30 @@
             "control_sensors": { "type": "array", "items": { "type": "string" } },
             "extra_sdr_sensors": { "type": "array", "items": { "type": "object" } },
             "external_sensors": { "type": "array", "items": { "type": "object" } },
-            "fan_zones": { "type": "array", "items": { "type": "object" } }
+            "fan_zones": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["fan_id"],
+                "properties": {
+                  "fan_id": { "type": ["integer", "string"] },
+                  "name": { "type": ["string", "null"] },
+                  "offset_pct": { "type": "integer", "minimum": -50, "maximum": 50, "default": 0 },
+                  "min_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                  "max_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                  "sensors": { "type": "array", "items": { "type": "string" } },
+                  "fan_curve": { "type": "array", "items": { "$ref": "#/$defs/fanBand" } },
+                  "curve_interpolation": { "type": ["string", "null"], "enum": ["step", "linear", null] },
+                  "hysteresis_down_c": { "type": ["integer", "null"], "minimum": 0 },
+                  "min_step_hold_seconds": { "type": ["integer", "null"], "minimum": 0 },
+                  "stale_fan_pct": { "type": ["integer", "null"], "minimum": 1, "maximum": 100 },
+                  "emergency_threshold_c": { "type": ["integer", "null"] },
+                  "fans": { "type": "array", "items": { "type": "string" } },
+                  "min_fan_rpm_guard": { "type": ["integer", "null"], "minimum": 0 },
+                  "max_fan_rpm_guard": { "type": ["integer", "null"], "minimum": 0 }
+                }
+              }
+            }
           }
         }
       ]
