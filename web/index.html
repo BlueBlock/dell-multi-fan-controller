@@ -2285,7 +2285,8 @@ summary:focus-visible,
         </g>
       </svg>
       <div class="fan-rpm"></div>
-      <div class="fan-name"></div>`;
+      <div class="fan-name"></div>
+      <div class="fan-zone" style="font-size:0.65rem;color:var(--text-muted);display:none"></div>`;
     patchFanTile(div, fan, guard);
     return div;
   }
@@ -2300,11 +2301,12 @@ summary:focus-visible,
     const dur = fanSpinDuration(fan.rpm);
 
     el.classList.toggle("fan-degraded", Boolean(fan.degraded));
+    const zoneSuffix = fan.zone ? ` [${fan.zone}]` : "";
     el.title = fan.degraded
-      ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (FAILED / ${fan.status || "degraded"})`
+      ? `${fan.name}${zoneSuffix}: ${fan.rpm.toLocaleString()} RPM (FAILED / ${fan.status || "degraded"})`
       : (guard
-          ? `${fan.name}: ${fan.rpm.toLocaleString()} RPM (${Math.round((fan.rpm / guard) * 100)}% of ${guard.toLocaleString()} RPM guard)`
-          : `${fan.name}: ${fan.rpm.toLocaleString()} RPM`);
+          ? `${fan.name}${zoneSuffix}: ${fan.rpm.toLocaleString()} RPM (${Math.round((fan.rpm / guard) * 100)}% of ${guard.toLocaleString()} RPM guard)`
+          : `${fan.name}${zoneSuffix}: ${fan.rpm.toLocaleString()} RPM`);
 
     const arc = el.querySelector(".fan-arc");
     if (arc) {
@@ -2329,6 +2331,16 @@ summary:focus-visible,
     if (rpmEl) rpmEl.textContent = fan.degraded ? `${fan.rpm.toLocaleString()} !` : fan.rpm.toLocaleString();
     const nameEl = el.querySelector(".fan-name");
     if (nameEl) nameEl.textContent = fan.name;
+    const zoneEl = el.querySelector(".fan-zone");
+    if (zoneEl) {
+      if (fan.zone) {
+        zoneEl.textContent = fan.zone;
+        zoneEl.style.display = "block";
+      } else {
+        zoneEl.textContent = "";
+        zoneEl.style.display = "none";
+      }
+    }
   }
 
   function renderCurveSvg(server, customBands = null, customInterp = null, containerWidth = 0) {
@@ -2896,6 +2908,11 @@ summary:focus-visible,
     const extEl = article.querySelector('[data-slot="ext-sensors"]');
     if (extEl) {
       const chips = [];
+      (server.zones || []).forEach(z => {
+        const tempPart = z.temp_c != null ? ` (${fmtTemp(z.temp_c)})` : (z.stale ? " (STALE)" : "");
+        const cls = z.stale ? "badge-warn" : (z.independent ? "badge-purple" : "badge-muted");
+        chips.push(`<span class="badge ${cls}" title="Zone ${z.fan_id} · ${esc(z.reason)}">Z${z.fan_id} ${esc(z.name)}: ${z.fan_pct}%${tempPart}</span>`);
+      });
       Object.entries(server.extra_sdr_temps_c || {}).forEach(([k, v]) => {
         chips.push(`<span class="badge badge-muted">SDR ${esc(k)}: ${fmtTemp(v)}</span>`);
       });

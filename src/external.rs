@@ -17,7 +17,7 @@ use crate::controller::log_line;
 use crate::ha::parse_url;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -178,12 +178,32 @@ pub fn evaluate_external_sensors(
     store: &ExternalTempStore,
     now_epoch: f64,
 ) -> (Vec<ExternalSensorStatus>, u8, bool, bool) {
+    evaluate_external_sensors_with_zone_isolation(
+        server_name,
+        sensors,
+        &HashSet::new(),
+        store,
+        now_epoch,
+    )
+}
+
+/// Evaluate external sensors while keeping `zone_only` sensors (empty top-level `fan_curve` and
+/// bound to an independent `fan_zone`) from bleeding `stale_fan_pct` into the top-level curve.
+pub fn evaluate_external_sensors_with_zone_isolation(
+    server_name: &str,
+    sensors: &[ExternalSensorConfig],
+    zone_bound_names_lower: &HashSet<String>,
+    store: &ExternalTempStore,
+    now_epoch: f64,
+) -> (Vec<ExternalSensorStatus>, u8, bool, bool) {
     let mut statuses = Vec::with_capacity(sensors.len());
     let mut max_fan: u8 = 0;
     let mut any_emerg = false;
     let mut any_stale = false;
 
     for cfg in sensors {
+        let is_zone_only = cfg.fan_curve.is_empty()
+            && zone_bound_names_lower.contains(&cfg.name.trim().to_ascii_lowercase());
         match store.get(server_name, &cfg.name) {
             Some(reading)
                 if (now_epoch - reading.updated_epoch) <= cfg.stale_after_seconds as f64 =>
@@ -192,7 +212,9 @@ pub fn evaluate_external_sensors(
                 let emerg = cfg
                     .emergency_threshold_c
                     .is_some_and(|thresh| reading.temp_c >= thresh);
-                max_fan = max_fan.max(req_fan);
+                if !is_zone_only {
+                    max_fan = max_fan.max(req_fan);
+                }
                 if emerg {
                     any_emerg = true;
                 }
@@ -206,8 +228,11 @@ pub fn evaluate_external_sensors(
             }
             _ => {
                 // Stale or never seen yet: apply safe fallback floor so hot hardware isn't starved.
+                // Zone-only sensors apply their `stale_fan_pct` strictly inside the bound zone(s).
                 any_stale = true;
-                max_fan = max_fan.max(cfg.stale_fan_pct);
+                if !is_zone_only {
+                    max_fan = max_fan.max(cfg.stale_fan_pct);
+                }
                 statuses.push(ExternalSensorStatus {
                     name: cfg.name.clone(),
                     temp_c: None,

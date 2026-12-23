@@ -695,7 +695,21 @@ impl MqttPublisher {
             _ => None,
         };
 
-        let payload = json!({
+        let mut zones_map = serde_json::Map::new();
+        for z in &snapshot.zones {
+            zones_map.insert(
+                slugify(&z.name),
+                json!({
+                    "fan_id": z.fan_id,
+                    "independent": z.independent,
+                    "fan_pct": z.fan_pct,
+                    "temp_c": z.temp_c,
+                    "stale": z.stale,
+                }),
+            );
+        }
+
+        let mut payload = json!({
             "cpu_temp_c": snapshot.cpu_temp_c,
             "cpu_temps_c": snapshot.cpu_temps_c,
             "cpu_socket_skew_c": compute_socket_skew_c(&snapshot.cpu_temps_c),
@@ -718,6 +732,11 @@ impl MqttPublisher {
             "chassis_power_on": chassis_power_on,
             "fans": fans_map,
         });
+        if !zones_map.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("zones".to_string(), Value::Object(zones_map));
+            }
+        }
 
         // Never block an IPMI thermal control worker if the MQTT broker is down or slow.
         let _ = self.tx.try_send(MqttUpdate::Tick {

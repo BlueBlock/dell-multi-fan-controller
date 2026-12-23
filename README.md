@@ -560,7 +560,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `idrac_password_env` | string | *optional* | Env var name holding the iDRAC password (**recommended**, highest precedence) |
 | `idrac_password_file` | string | *optional* | Path to a file containing the iDRAC password (e.g. Docker secret) |
 | `idrac_password` | string | *optional* | Plaintext password fallback (backward-compatible; one of the three password keys is required when enabled) |
-| `fan_curve` | array | *required*\* | Non-empty list of `{ "temp_gte_c": int, "fan_pct": int (1..100) }` (auto-sorted ascending); \*optional when `monitor_only: true` or `control_strategy: "pid"` |
+| `fan_curve` | array | *required*\* | Non-empty list of `{ "temp_gte_c": int, "fan_pct": int (1..100) }` (auto-sorted ascending); \*optional when `monitor_only: true`, `control_strategy: "pid"`, or every Supermicro zone in `supermicro_zones` has its own independent `fan_zones` curve |
 | `hysteresis_down_c` | integer | `2` | Degrees C below current band floor required before stepping down |
 | `min_step_hold_seconds` | integer | `180` | Minimum dwell seconds in the current band before stepping down |
 | `max_step_down_bands` | integer / null | `null` | Optional maximum bands to step down per dwell period (`>= 1`, e.g. `1` for gradual cooldown; `null` = unlimited). Step-up is always immediate |
@@ -585,7 +585,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `extra_sdr_sensors` | array | `[]` | Additional BMC/iDRAC SDR thermal sensors (`name`, `match`, `fan_curve`, `emergency_threshold_c`) arbitrated via `max(duty)` |
 | `external_sensors` | array | `[]` | External GPU / NVMe / HDD sensors via MQTT (`topic`) or HTTP (`url`, `format`: `"plain"`\|`"json"`\|`"prometheus"`, `metric`/`json_path`) with `stale_after_seconds` & `stale_fan_pct` failsafe |
 | `schedules` | array | `[]` | Time-of-day quiet-hours windows (`name`, `days`, `start`/`end` `"HH:MM"` incl. overnight wrap, `fan_offset_pct`, `min_fan_pct`, `max_fan_pct`; always bypassed on emergency) |
-| `fan_zones` | array | `[]` | Optional per-fan-index static duty offsets (`fan_id` hex/int, `offset_pct`, `min_pct`, `max_pct`) sent after `0xff` base duty |
+| `fan_zones` | array | `[]` | Per-fan/zone rules (`fan_id` hex/int): either relative offset mode (`offset_pct`, `min_pct`, `max_pct`) or independent per-zone curve mode (`name`, `sensors`, `fan_curve`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`), plus optional fan mapping & per-zone RPM guards (`fans`, `min_fan_rpm_guard`, `max_fan_rpm_guard`) |
 | `detect_failed_fans` / `failed_fan_boost_pct` / `min_fan_rpm_guard` | bool / int | `true` / `20` / `null` | Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans; boosts remaining fans (`+failed_fan_boost_pct`) or triggers Dell dynamic fallback |
 | `poll_power_watts` | boolean | `false` | Optional instantaneous chassis wattage polling (`dcmi power reading` / SDR `Pwr Consumption`) surfaced in Web UI, Prometheus, MQTT & summary |
 | `thermal_hints_enabled` / `thermal_hint_skew_threshold_c` | bool / int | `true` / `10` | Controls informational thermal maintenance hints (socket skew / high CPU-to-inlet delta); set `false` or raise `thermal_hint_skew_threshold_c` (`4..40`°C) for 1U chassis with permanent front-to-back CPU airflow gradients. Unacknowledged hints can also be acknowledged/snoozed for 30d in the Web UI (auto-resurfacing if the metric worsens by `>= 3°C`) |
