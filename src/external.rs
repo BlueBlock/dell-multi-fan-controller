@@ -117,13 +117,28 @@ pub fn parse_external_temp(
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .ok_or_else(|| "prometheus format requires metric name".to_string())?;
+            let (want_name, label_filters): (&str, Vec<&str>) =
+                if let Some((name_part, rest)) = want.split_once('{') {
+                    let inner = rest.strip_suffix('}').unwrap_or(rest);
+                    let filters = inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    (name_part.trim(), filters)
+                } else {
+                    (want, Vec::new())
+                };
+            if want_name.is_empty() {
+                return Err("prometheus format requires metric name".to_string());
+            }
             let mut max_val: Option<f64> = None;
             for raw_line in body.lines() {
                 let line = raw_line.trim();
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                let matched = if let Some(after) = line.strip_prefix(want) {
+                let matched = if let Some(after) = line.strip_prefix(want_name) {
                     after.is_empty()
                         || after.starts_with('{')
                         || after.starts_with(' ')
@@ -134,11 +149,29 @@ pub fn parse_external_temp(
                 if !matched {
                     continue;
                 }
+                if !label_filters.is_empty() {
+                    let Some(open_brace) = line.find('{') else {
+                        continue;
+                    };
+                    let Some(close_brace) = line.rfind('}') else {
+                        continue;
+                    };
+                    if close_brace <= open_brace {
+                        continue;
+                    }
+                    let labels_inner = &line[open_brace + 1..close_brace];
+                    let all_labels_match = label_filters
+                        .iter()
+                        .all(|flt| labels_inner.split(',').any(|entry| entry.trim() == *flt));
+                    if !all_labels_match {
+                        continue;
+                    }
+                }
                 // Parse value token after optional `{labels}`
                 let value_part = if let Some(brace_end) = line.rfind('}') {
                     line[brace_end + 1..].trim()
                 } else {
-                    line[want.len()..].trim()
+                    line[want_name.len()..].trim()
                 };
                 if let Some(num_tok) = value_part.split_whitespace().next() {
                     if let Ok(v) = num_tok.parse::<f64>() {
@@ -247,6 +280,79 @@ pub fn evaluate_external_sensors_with_zone_isolation(
     (statuses, max_fan, any_emerg, any_stale)
 }
 
+const MAX_EXTERNAL_HTTP_BYTES: usize = 8 * 1024 * 1024;
+
+fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < body.len() {
+        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("malformed chunked HTTP response from external sensor".to_string());
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + rel_crlf])
+            .map_err(|_| "invalid chunk size header in HTTP response".to_string())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("invalid HTTP chunk size '{hex_part}'"))?;
+        pos += rel_crlf + 2;
+
+        if chunk_size == 0 {
+            break;
+        }
+        let Some(end) = pos.checked_add(chunk_size) else {
+            return Err("HTTP chunk size overflow from external sensor".to_string());
+        };
+        if end > body.len() {
+            return Err("truncated chunked HTTP response from external sensor".to_string());
+        }
+        out.extend_from_slice(&body[pos..end]);
+        pos = end;
+
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Parse a raw HTTP/1.x response buffer, validating 2xx status and decoding
+/// `Transfer-Encoding: chunked` payloads cleanly.
+pub fn decode_http_response(raw: &[u8]) -> Result<String, String> {
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("invalid HTTP response from external sensor".to_string());
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + 4..];
+
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(format!("external sensor HTTP {status}"));
+    }
+
+    let is_chunked = head.lines().skip(1).any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+
+    if is_chunked {
+        let decoded = decode_chunked_body(body)?;
+        Ok(String::from_utf8_lossy(&decoded).into_owned())
+    } else {
+        Ok(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
 /// Perform a lightweight HTTP/HTTPS `GET` for an external sensor endpoint.
 pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String> {
     let (scheme, host, port, path) = parse_url(url, "external_sensor.url", true, "/")?;
@@ -307,7 +413,7 @@ pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String>
         format!("{host}:{port}")
     };
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: dmfc-sensor/{}\r\nConnection: close\r\n\r\n",
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: dmfc-sensor/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION")
     );
     stream
@@ -315,28 +421,18 @@ pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String>
         .map_err(|e| format!("HTTP write failed: {e}"))?;
 
     let mut raw = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    while raw.len() < 1_048_576 {
+    let mut chunk = [0u8; 8192];
+    while raw.len() < MAX_EXTERNAL_HTTP_BYTES {
         match stream.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                let remain = MAX_EXTERNAL_HTTP_BYTES - raw.len();
+                raw.extend_from_slice(&chunk[..n.min(remain)]);
+            }
             Err(_) => break,
         }
     }
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Err("invalid HTTP response from external sensor".to_string());
-    };
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&status) {
-        return Err(format!("external sensor HTTP {status}"));
-    }
-    Ok(body.to_string())
+    decode_http_response(&raw)
 }
 
 fn now_epoch() -> f64 {

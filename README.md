@@ -84,9 +84,9 @@ When the built-in HTTP server is enabled (default `:8080`), it exposes strictly 
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, max & per-socket CPU temps `dmfc_server_cpu_sensor_temp_celsius`, `dmfc_server_cpu_socket_skew_celsius`, inlet/exhaust temps, fan duty %, per-fan RPM, band, mode, `dmfc_server_monitor_only`, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
+| `GET /metrics` | Prometheus text exposition (`dmfc_up`, `dmfc_uptime_seconds`, max & per-socket CPU temps `dmfc_server_cpu_sensor_temp_celsius`, `dmfc_server_cpu_socket_skew_celsius`, inlet/exhaust temps, fan duty %, per-zone duty/temp `dmfc_server_zone_fan_duty_percent` & `dmfc_server_zone_temp_celsius`, per-fan RPM, band, mode, `dmfc_server_monitor_only`, emergency, adaptive damping level, 1h reversals, IPMI error/reassert/transition counters) |
 | `GET /healthz` | Loop-liveness JSON probe (`200 OK` when active/starting; `503 Service Unavailable` if stale past `max(loop_interval * 4, max_host_timeout * 2, 120)`s) |
-| `GET /api/status` | Sanitized live JSON fleet & per-server snapshot (no iDRAC IPs, usernames, or passwords) |
+| `GET /api/status` | Sanitized live JSON fleet & per-server snapshot — includes fleet-wide rollups (`fleet.peak_cpu_temp_c`, `fleet.peak_fan_rpm`, `fleet.emergency_servers`, `fleet.failed_fans`, `fleet.error_servers`, etc.) plus full per-server/per-zone/per-fan telemetry (no iDRAC IPs, usernames, or passwords) |
 
 ### Prometheus Scrape Config
 
@@ -608,7 +608,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `bmc_vendor` | string | `"dell"` | Target BMC protocol: `"dell"` (default) or `"supermicro"` (experimental X9–X13 / ATEN support via `0x30 0x45` + `0x30 0x70 0x66`) |
 | `supermicro_zones` / `supermicro_auto_mode` | array / int | `[0, 1]` / `null` | Supermicro fan zones (`0..15`) to write when `bmc_vendor: "supermicro"`, and optional explicit auto mode byte to restore on emergency/exit (`0` Standard, `2` Optimal, `4` Heavy IO, etc.; when omitted, captures & restores the pre-override mode from `0x30 0x45 0x00`) |
 | `extra_sdr_sensors` | array | `[]` | Additional BMC/iDRAC SDR thermal sensors (`name`, `match`, `fan_curve`, `emergency_threshold_c`) arbitrated via `max(duty)` |
-| `external_sensors` | array | `[]` | External GPU / NVMe / HDD sensors via MQTT (`topic`) or HTTP (`url`, `format`: `"plain"`\|`"json"`\|`"prometheus"`, `metric`/`json_path`) with `stale_after_seconds` & `stale_fan_pct` failsafe |
+| `external_sensors` | array | `[]` | External GPU / NVMe / HDD sensors via MQTT (`topic`) or HTTP (`url`, `format`: `"plain"`\|`"json"`\|`"prometheus"`, `metric` with optional `{label="value"}` selector / `json_path`) with `stale_after_seconds` & `stale_fan_pct` failsafe |
 | `schedules` | array | `[]` | Time-of-day quiet-hours windows (`name`, `days`, `start`/`end` `"HH:MM"` incl. overnight wrap, `fan_offset_pct`, `min_fan_pct`, `max_fan_pct`; always bypassed on emergency) |
 | `fan_zones` | array | `[]` | Per-fan/zone rules (`fan_id` hex/int): either relative offset mode (`offset_pct`, `min_pct`, `max_pct`) or independent per-zone curve mode (`name`, `sensors`, `fan_curve`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`), plus optional fan mapping & per-zone RPM guards (`fans`, `min_fan_rpm_guard`, `max_fan_rpm_guard`) |
 | `detect_failed_fans` / `failed_fan_boost_pct` / `min_fan_rpm_guard` | bool / int | `true` / `20` / `null` | Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans; boosts remaining fans (`+failed_fan_boost_pct`) or triggers Dell dynamic fallback |
