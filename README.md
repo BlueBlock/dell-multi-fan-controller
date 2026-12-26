@@ -683,6 +683,7 @@ docker run --rm dell-multi-fan-controller:local --version
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for codebase layout, non-negotiable safety/privacy invariants, test expectations, and PR guidelines.
 - **Hardware compatibility:** See [COMPATIBILITY.md](COMPATIBILITY.md) for community-tested PowerEdge models, firmware notes, and third-party PCIe/NVMe/HBA thermal guidance.
 - **Security:** Please report vulnerabilities privately via GitHub Security Advisories — see [SECURITY.md](SECURITY.md).
+- **Ownership & supply-chain stewardship:** Maintained solely by `@BlueBlock` with no silent handoffs or ownership transfers, CI-only SLSA-attested releases, and signed commits/tags — see [Ownership & Supply-Chain Stewardship](SECURITY.md#ownership--supply-chain-stewardship).
 - **Changelog:** Release history is tracked in [CHANGELOG.md](CHANGELOG.md).
 
 ## License

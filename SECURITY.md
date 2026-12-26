@@ -48,3 +48,12 @@ Security reports are especially welcome for:
   - All GitHub Actions are commit-SHA pinned and audited by `zizmor` and OpenSSF Scorecard; Dependabot PRs enforce a 7-day cooldown and require manual human review (no unattended auto-merge).
   - Docker base images (`rust:1-alpine`, `alpine:3.25`) are pinned by immutable `@sha256:` digest, scanned for `HIGH`/`CRITICAL` vulnerabilities and embedded secrets with Trivy in CI before publishing, and published with SBOM + SLSA build provenance attestations (`gh attestation verify oci://ghcr.io/blueblock/dell-multi-fan-controller:<tag> --owner BlueBlock`).
   - Dev-only Web UI E2E tests run with `npm ci --ignore-scripts` and never touch the compiled Rust binary or container image.
+
+## Ownership & Supply-Chain Stewardship
+
+This project is maintained solely by `@BlueBlock`. Because this controller manages BMC credentials and runs on private management networks, I follow these stewardship commitments to guard against silent supply-chain takeovers:
+
+- **Not for sale / no silent handoffs:** I will never quietly sell, monetize, or transfer ownership of this repository, its GHCR container namespace, its Unraid CA / Home Assistant Add-on manifests, or its release pipeline.
+- **Public advance notice:** If I ever add another maintainer with commit/release privileges or transfer ownership, I will announce it publicly in a pinned GitHub issue and release notes *before* granting access.
+- **Archive over unvetted handover:** If I ever step away from maintaining this project without a vetted, publicly announced successor, I will archive the repository cleanly so anyone can inspect and fork it openly rather than handing control to an unknown third party.
+- **CI-only releases & signed commits/tags:** Official container images and static release binaries are built exclusively in GitHub Actions from public source with SLSA build provenance (`gh attestation verify oci://ghcr.io/blueblock/dell-multi-fan-controller:<tag> --owner BlueBlock`) — never uploaded manually. New commits and release tags are cryptographically SSH-signed (`Verified` on GitHub). For strict immutability, pin container deployments by `@sha256:` digest rather than `:latest`.
