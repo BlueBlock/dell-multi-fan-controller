@@ -2,7 +2,35 @@
 
 All notable changes to `dell-multi-fan-controller` will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.16.0] - 2026-12-26
+
+### Added
+- **Authenticated Advanced JSON Config Editor & Redacted Backup Export (`src/settings.rs`, `src/web.rs`, `web/index.html`):**
+  - Added an **Advanced JSON & Backup** tab to the Admin-authenticated Settings modal (`GET /api/settings/raw`, `POST /api/settings/raw/validate`, `PUT /api/settings/raw`) so `:rw` Docker, TrueNAS SCALE, Unraid, and Home Assistant Add-on users can edit full `servers.json` options (`fan_zones`, `external_sensors`, `schedules`, `pid`, `webhooks`, `mqtt`) live in the browser with dry-run validation and 1-click `servers.backup.json` download.
+  - Strictly preserves write-only secrets: inline credentials are redacted to `"__REDACTED__"` on read, restored only when target hosts/ports/usernames/URLs are unchanged (Host-Swap protection across servers, MQTT, webhooks, and external sensors), arbitrary newly introduced `*_file` paths outside `.secrets/` are blocked, and orphaned `.secrets/` files for removed servers are cleaned up automatically.
+- **Generic IPMI 2.0 Read-Only BMC Support (`bmc_vendor: "generic"`) & Read-Only Redfish Telemetry (`ipmi_interface: "redfish"`) (`src/config.rs`, `src/redfish.rs`, `src/ipmi/`, `src/probe.rs`, `src/mqtt.rs`, `web/index.html`):**
+  - Added `"bmc_vendor": "generic"` (`--probe-vendor generic`) for standard IPMI 2.0 servers (HPE iLO, Lenovo XClarity, ASRock Rack, Gigabyte, Cisco CIMC, etc.) — automatically enforces `"monitor_only": true` (0 OEM raw commands or fan writes) with `GENERIC IPMI` badges and `Generic IPMI 2.0` Home Assistant MQTT device metadata.
+  - Added `"ipmi_interface": "redfish"` (with optional `redfish_insecure_tls` and `redfish_chassis_id`) for read-only HTTPS Redfish `/Thermal` + `/Power` polling via stdin-only `curl --config -` (zero new Rust crates; auto-enforces `monitor_only: true`).
+- **24h Zone & External Sensor History Overlays + Home Assistant MQTT Zone Discovery + Grafana Zone Panels (`src/telemetry.rs`, `src/controller/`, `src/mqtt.rs`, `web/index.html`, `deploy/grafana-dashboard.json`):**
+  - Extended `HistoryPoint` and JSONL telemetry with optional `zone_fan_pct`, `zone_temp_c`, and `external_temps_c` series (persisted & re-seeded across restarts) and rendered dynamic overlay polylines, legends, and hover tooltips in the Web UI SVG history charts.
+  - Added Home Assistant MQTT Auto-Discovery `sensor` entities for per-zone Fan Duty (`%`) and independent Zone Temperature (`°C`), plus `"BMC Auto"` profile labels on Supermicro hosts and Per-Zone Fan Duty & Driving Temperature panels in `deploy/grafana-dashboard.json`.
+- **External HTTP Sensor Auth, `insecure_tls`, JSON Wildcards, Prom `!=` & Deduplicated Concurrent Polling (`src/config.rs`, `src/external.rs`):**
+  - Added optional `auth_header`, `token_env` / `token_file` / `token` (redacted `SecretString`, stdin-only `curl --config -` for HTTPS), and `insecure_tls: true` for self-signed LAN HTTPS endpoints.
+  - Added `[*]` JSON array wildcard `max()` aggregation (`disks[*].temperature`), numeric array index traversal, quoted-comma & `!=` Prometheus label selectors, endpoint fetch deduplication per sweep, and concurrent polling across distinct URLs.
+- **Per-Webhook Severity/Event Filtering, Prolonged Stale External Sensor Alerts & Timed Fleet Maintenance (`src/webhooks.rs`, `src/main.rs`, `src/web.rs`, `web/index.html`):**
+  - Added optional `min_level` (`"info"` | `"warn"` | `"crit"`) and `events` allowlist per webhook (automatically delivering recovery notices for alerts previously sent to a webhook), plus `external-sensor-stale` (`warn` + recovery) alerts after 5 minutes of staleness.
+  - Extended `POST /api/override` with fleet-wide `"server": "*"` support and added a topbar **Maintenance** modal trigger (with quick `15m`/`30m`/`1h`/`2h` TTL pills and 1-click **Resume Normal**) when `web_ui_control_token` is enabled.
+- **Power-vs-Fan Efficiency Correlation & TrueNAS `/dev/ipmi0` Docs (`src/summary.rs`, `deploy/truenas-scale/README.md`):**
+  - Added a `Power by fan duty` correlation row (`+W low->high` delta) in `--summarize-log` and Web UI Tuning & Diagnostics when `poll_power_watts: true`, and documented TrueNAS SCALE `lanplus` vs `/dev/ipmi0` and Redfish trade-offs.
+
+### Fixed & Changed
+- **Full Hot-Reload Parity (`src/main.rs`, `src/webhooks.rs`):**
+  - Moved HTTP external sensor polling into `ActiveWorkers` (0 polls in HA Standby; live restart when `external_sensors` change), kept the webhook dispatcher always ready so webhooks added after boot activate without restart, and wired `mqtt` config diffing into live reload.
+- **Architecture Modularization (`src/ipmi/`, `src/controller/`):**
+  - Split `src/ipmi.rs` into `src/ipmi/{mod.rs, sdr.rs, dell.rs, supermicro.rs}` and `src/controller.rs` into `src/controller/{mod.rs, math.rs, zones.rs}` with zero public API breakage.
+- **Tests:** Expanded test suite to **135** Rust unit/integration tests and **11** Playwright Web UI E2E tests.
 
 ## [1.15.0] - 2026-12-26
 

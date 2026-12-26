@@ -69,7 +69,7 @@ The single Rust binary embeds an offline, zero-CDN Web UI on port **`8080`** (en
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.15.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.16.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 # Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
@@ -231,7 +231,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.15.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.16.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -310,7 +310,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.15.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.16.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -385,7 +385,7 @@ Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`,
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.15.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.16.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -419,8 +419,8 @@ networks:
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.15.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.13`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.16.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.16`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -543,7 +543,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `defaults` | object / null | `null` | Optional fleet-wide server defaults inherited by every entry in `servers[]` (per-server fields win) |
 | `mqtt` | object / null | `null` | Optional Home Assistant MQTT Auto-Discovery & external sensor subscribe config (`allow_control: true` enables HA Fan Profile `select`) |
 | `ha` | object / null | `standalone` | Optional Hot-Standby HA config (overridable via `HA_ROLE` and `HA_PRIMARY_URL`) |
-| `webhooks` | array | `[]` | Optional HTTP/HTTPS alert webhooks (`name`, `enabled`, `url`, `format`: `"generic"` \| `"ntfy"` \| `"gotify"` \| `"discord"` \| `"pushover"` \| `"slack"` \| `"telegram"` \| `"apprise"`, `cooldown_seconds`, `token_env`/`token_file`/`token`, `user_key_env`, `chat_id`) |
+| `webhooks` | array | `[]` | Optional HTTP/HTTPS alert webhooks (`name`, `enabled`, `url`, `format`: `"generic"` \| `"ntfy"` \| `"gotify"` \| `"discord"` \| `"pushover"` \| `"slack"` \| `"telegram"` \| `"apprise"`, `cooldown_seconds`, `min_level`: `"info"` \| `"warn"` \| `"crit"`, `events`, `token_env`/`token_file`/`token`, `user_key_env`, `chat_id`) |
 | `servers` | array | *required* | List of server objects (unique `name` required; at least one enabled server required) |
 
 ### Optional `mqtt` Settings (Home Assistant Auto-Discovery)
@@ -601,7 +601,7 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `control_strategy` | string | `"curve"` | `"curve"` (multi-band table) or `"pid"` (smooth bounded Target-Temp PI+D control) |
 | `pid_profile` | string / null | `null` | Optional friendly PID tuning preset (`"gentle"`, `"balanced"`, `"responsive"`) for `control_strategy: "pid"` |
 | `pid` | object / null | `null` | Target-Temp PID parameters: `{ target_temp_c (< emergency_threshold_c), min_fan_pct, max_fan_pct, deadband_c, kp, ki, kd, max_step_up_pct, max_step_down_pct }` |
-| `ipmi_interface` | string | `"lanplus"` | `"lanplus"` (remote iDRAC) or `"open"` (local `/dev/ipmi0` bare-metal IPMI; auto-selected when `idrac_host: "local"`, zero creds needed) |
+| `ipmi_interface` | string | `"lanplus"` | `"lanplus"` (remote BMC/iDRAC), `"open"` (local `/dev/ipmi0` bare-metal IPMI; auto-selected when `idrac_host: "local"`, zero creds needed), or `"redfish"` (read-only HTTPS Redfish `/Thermal` + `/Power` telemetry for locked/IPMI-disabled BMCs; auto-enforces `monitor_only: true`, with optional `redfish_insecure_tls` & `redfish_chassis_id`) |
 | `ipmi_privilege_level` | string / null | `null` | Optional IPMI session privilege (`"user"`, `"operator"`, or `"administrator"` → `ipmitool -L`); automatically set by **Auto-Create Dedicated Account** (`"administrator"` for active Dell OEM `0x30` fan control, `"user"` for read-only `monitor_only`) |
 | `ipmi_cipher_suite` / `ipmi_port` / `ipmi_batch_mode` | int / bool | `null` / `false` | Optional `-C <cipher>`, `-p <port>`, and single-session `ipmitool shell` batch polling (`ipmi_batch_mode: true`) |
 | `control_sensors` | array | `[]` | Optional custom SDR temperature sensor names/substrings to treat as CPU control sensors (e.g. `["CPU1 Temp"]` for iDRAC6 R710) |

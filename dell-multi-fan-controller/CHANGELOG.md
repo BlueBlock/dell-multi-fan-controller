@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.16.0
+
+- Added an **Advanced JSON & Backup** tab inside the Admin-authenticated Settings modal (live dry-run validation, atomic save with live reload, 1-click redacted `servers.backup.json` download, write-only `__REDACTED__` secret handling, and Host-Swap protection).
+- Added **`bmc_vendor: "generic"`** (standard read-only IPMI 2.0 telemetry for HPE iLO, Lenovo XClarity, ASRock Rack, Gigabyte, Cisco CIMC, etc.) and **`ipmi_interface: "redfish"`** (read-only HTTPS Redfish `/Thermal` + `/Power` polling for locked/IPMI-disabled modern BMCs).
+- Added Home Assistant MQTT Auto-Discovery entities for per-zone Fan Duty (`%`) & Zone Temperature (`°C`), `"BMC Auto"` labels on Supermicro hosts, and 24h zone & external sensor overlays in the Web UI history charts.
+- Upgraded HTTP external sensors with optional auth headers (`token_env`/`token_file`), `insecure_tls`, JSON `[*]` array wildcards, Prometheus `!=` selectors, endpoint deduplication, and concurrent polling — plus full hot-reload parity for webhooks, external sensors, and MQTT.
+- Added per-webhook `min_level` / `events` routing, prolonged stale external sensor alerts, Fleet Maintenance timed BMC Auto overrides, and `Power by fan duty` correlation in Tuning & Diagnostics summaries.
+
 ## 1.15.0
 
 - Added **independent per-zone fan curves & per-zone RPM guards** (`fan_zones` with `sensors`, `fan_curve`, `name`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`, `fans`, `min_fan_rpm_guard`, and `max_fan_rpm_guard`), with strict zone isolation and per-zone telemetry in Web UI, `/api/status`, Prometheus, and Home Assistant MQTT.
