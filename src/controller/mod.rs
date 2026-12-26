@@ -1,8 +1,8 @@
 //! Core thermal control loop orchestration, JSONL debug logging, and shutdown safety.
 //!
-//! Submodules:
-//! - [`math`] — Curve stepping, linear interpolation, predictive velocity, PID, and anti-hunting.
-//! - [`zones`] — Sensor matching, extra SDR arbitration, and independent per-zone evaluation.
+//! Internal submodules (public items re-exported below):
+//! - `math` — Curve stepping, linear interpolation, predictive velocity, PID, and anti-hunting.
+//! - `zones` — Sensor matching, extra SDR arbitration, and independent per-zone evaluation.
 
 mod math;
 mod zones;

@@ -1,9 +1,9 @@
 //! IPMI transport, SDR sensor parsing, and vendor-specific BMC fan-control drivers.
 //!
-//! Submodules:
-//! - [`sdr`] — Standard IPMI 2.0 SDR temperature, fan RPM/health, chassis power, and wattage parsers.
-//! - [`dell`] — Dell PowerEdge iDRAC OEM (`0x30 0x30`) control and dedicated IPMI user provisioning.
-//! - [`supermicro`] — Experimental Supermicro X9–X13 / ATEN (`0x30 0x45`, `0x30 0x70 0x66`) driver.
+//! Internal submodules (public items re-exported below):
+//! - `sdr` — Standard IPMI 2.0 SDR temperature, fan RPM/health, chassis power, and wattage parsers.
+//! - `dell` — Dell PowerEdge iDRAC OEM (`0x30 0x30`) control and dedicated IPMI user provisioning.
+//! - `supermicro` — Experimental Supermicro X9–X13 / ATEN (`0x30 0x45`, `0x30 0x70 0x66`) driver.
 
 mod dell;
 mod sdr;
