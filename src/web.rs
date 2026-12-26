@@ -1019,7 +1019,63 @@ pub fn route_request_full<R: IpmiRunner>(
             .unwrap_or(ctx.override_ttl_minutes)
             .clamp(1, 1440);
 
+        let fleet_mode = parsed
+            .get("fleet")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || server_name == "*"
+            || server_name.eq_ignore_ascii_case("all");
+        let mode = match OverrideMode::parse_profile(profile_raw) {
+            Ok(m) => m,
+            Err(err) => {
+                return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+            }
+        };
+
         let servers = ctx.current_servers();
+        if fleet_mode {
+            let active_targets: Vec<&ServerConfig> = servers
+                .iter()
+                .filter(|s| s.enabled && !s.monitor_only)
+                .collect();
+            if active_targets.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "No active controllable servers available for fleet override"}),
+                );
+            }
+            let mut applied_names = Vec::with_capacity(active_targets.len());
+            for srv in active_targets {
+                ov_store.set(
+                    &srv.name,
+                    mode,
+                    ttl_minutes.saturating_mul(60),
+                    now,
+                    "web-ui-fleet",
+                );
+                applied_names.push(srv.name.clone());
+            }
+            let fleet_label = if mode == OverrideMode::DellAuto {
+                "BMC Auto".to_string()
+            } else {
+                mode.as_label()
+            };
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "server": "*",
+                    "fleet": true,
+                    "count": applied_names.len(),
+                    "servers": applied_names,
+                    "profile": fleet_label,
+                    "ttl_minutes": if mode == OverrideMode::Normal { 0 } else { ttl_minutes },
+                }),
+            );
+        }
+
         let Some(target_srv) = servers.iter().find(|s| s.name == server_name) else {
             return HttpResponse::json(
                 404,
@@ -1034,12 +1090,6 @@ pub fn route_request_full<R: IpmiRunner>(
                 &json!({"error": "Cannot apply fan override to a monitor_only server"}),
             );
         }
-        let mode = match OverrideMode::parse_profile(profile_raw) {
-            Ok(m) => m,
-            Err(err) => {
-                return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
-            }
-        };
 
         ov_store.set(
             &target_srv.name,
@@ -1054,7 +1104,7 @@ pub fn route_request_full<R: IpmiRunner>(
             &json!({
                 "ok": true,
                 "server": target_srv.name,
-                "profile": mode.as_label(),
+                "profile": mode.as_label_for_vendor(target_srv.bmc_vendor),
                 "ttl_minutes": if mode == OverrideMode::Normal { 0 } else { ttl_minutes },
             }),
         );

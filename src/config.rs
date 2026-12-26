@@ -72,6 +72,7 @@ pub enum IpmiInterface {
     #[default]
     Lanplus,
     Open,
+    Redfish,
 }
 
 impl IpmiInterface {
@@ -79,6 +80,7 @@ impl IpmiInterface {
         match self {
             IpmiInterface::Lanplus => "lanplus",
             IpmiInterface::Open => "open",
+            IpmiInterface::Redfish => "redfish",
         }
     }
 
@@ -86,8 +88,9 @@ impl IpmiInterface {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "lanplus" => Ok(IpmiInterface::Lanplus),
             "open" | "local" => Ok(IpmiInterface::Open),
+            "redfish" => Ok(IpmiInterface::Redfish),
             other => Err(format!(
-                "ipmi_interface must be 'lanplus' or 'open', got '{other}'"
+                "ipmi_interface must be 'lanplus', 'open', or 'redfish', got '{other}'"
             )),
         }
     }
@@ -297,6 +300,10 @@ pub struct WebhookConfig {
     pub token: Option<SecretString>,
     pub user_key: Option<SecretString>,
     pub chat_id: Option<String>,
+    /// Minimum alert severity to deliver: `"info"` (default), `"warn"`, or `"crit"`.
+    pub min_level: String,
+    /// Optional event-key allowlist (empty = all events).
+    pub events: Vec<String>,
 }
 
 /// Secondary iDRAC SDR temperature sensor rule (e.g. PCIe, DIMM, VRM, GPU, Ambient).
@@ -419,6 +426,10 @@ pub struct ServerConfig {
     pub supermicro_zones: Vec<u8>,
     pub supermicro_auto_mode: Option<u8>,
     pub ipmi_interface: IpmiInterface,
+    /// Optional Redfish HTTPS self-signed TLS skip (only applies when `ipmi_interface == Redfish`).
+    pub redfish_insecure_tls: bool,
+    /// Optional explicit Redfish Chassis ID or `@odata.id` path (auto-discovered when omitted).
+    pub redfish_chassis_id: Option<String>,
     pub idrac_host: String,
     pub idrac_username: String,
     pub idrac_password: SecretString,
@@ -479,6 +490,8 @@ impl Default for ServerConfig {
             supermicro_zones: Vec::new(),
             supermicro_auto_mode: None,
             ipmi_interface: IpmiInterface::Lanplus,
+            redfish_insecure_tls: false,
+            redfish_chassis_id: None,
             idrac_host: String::new(),
             idrac_username: String::new(),
             idrac_password: SecretString::default(),
@@ -766,6 +779,10 @@ struct RawWebhookConfig {
     user_key: Option<String>,
     #[serde(default)]
     chat_id: Option<String>,
+    #[serde(default)]
+    min_level: Option<String>,
+    #[serde(default)]
+    events: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -895,6 +912,10 @@ struct RawServerDefaults {
     preset: Option<String>,
     #[serde(default)]
     ipmi_interface: Option<String>,
+    #[serde(default)]
+    redfish_insecure_tls: Option<bool>,
+    #[serde(default)]
+    redfish_chassis_id: Option<String>,
     #[serde(default)]
     bmc_vendor: Option<String>,
     #[serde(default)]
@@ -1036,6 +1057,10 @@ struct RawServer {
     preset: Option<String>,
     #[serde(default)]
     ipmi_interface: Option<String>,
+    #[serde(default)]
+    redfish_insecure_tls: Option<bool>,
+    #[serde(default)]
+    redfish_chassis_id: Option<String>,
     #[serde(default)]
     idrac_host: String,
     #[serde(default)]
@@ -1812,6 +1837,28 @@ where
             ));
         }
 
+        let min_level = match raw
+            .min_level
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            None | Some("") | Some("info") => "info".to_string(),
+            Some("warn") | Some("warning") => "warn".to_string(),
+            Some("crit") | Some("critical") => "crit".to_string(),
+            Some(other) => {
+                return Err(format!(
+                    "webhooks[{name}]: min_level must be 'info', 'warn', or 'crit', got '{other}'"
+                ));
+            }
+        };
+        let events: Vec<String> = raw
+            .events
+            .into_iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
         out.push(WebhookConfig {
             name,
             enabled: raw.enabled,
@@ -1823,6 +1870,8 @@ where
             token,
             user_key,
             chat_id,
+            min_level,
+            events,
         });
     }
     Ok(out)
@@ -2072,15 +2121,31 @@ where
             None => BmcVendor::Dell,
         };
 
-        let monitor_only = match (bmc_vendor, item.monitor_only) {
-            (BmcVendor::Generic, Some(false)) => {
+        let monitor_only = match (bmc_vendor, ipmi_interface, item.monitor_only) {
+            (BmcVendor::Generic, _, Some(false)) => {
                 return Err(format!(
                     "{name}: bmc_vendor 'generic' is strictly read-only telemetry (omit monitor_only or set \"monitor_only\": true)"
                 ));
             }
-            (BmcVendor::Generic, _) => true,
-            (_, explicit) => explicit.unwrap_or(false),
+            (_, IpmiInterface::Redfish, Some(false)) => {
+                return Err(format!(
+                    "{name}: ipmi_interface 'redfish' is strictly read-only telemetry (omit monitor_only or set \"monitor_only\": true)"
+                ));
+            }
+            (BmcVendor::Generic, _, _) | (_, IpmiInterface::Redfish, _) => true,
+            (_, _, explicit) => explicit.unwrap_or(false),
         };
+        let redfish_insecure_tls = item
+            .redfish_insecure_tls
+            .or(defs.redfish_insecure_tls)
+            .unwrap_or(false);
+        let redfish_chassis_id = item
+            .redfish_chassis_id
+            .as_deref()
+            .or(defs.redfish_chassis_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         let mut supermicro_zones = Vec::new();
         if let Some(raw_zones) = item
@@ -2902,6 +2967,8 @@ where
             supermicro_zones,
             supermicro_auto_mode,
             ipmi_interface,
+            redfish_insecure_tls,
+            redfish_chassis_id,
             idrac_host: item.idrac_host,
             idrac_username: item.idrac_username,
             idrac_password,

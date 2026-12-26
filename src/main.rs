@@ -1584,6 +1584,9 @@ fn spawn_active_workers(
             let mut consecutive_errors: u32 = 0;
             let mut in_emergency = false;
             let mut in_failed_fan = false;
+            let mut stale_ext_since: HashMap<String, Instant> = HashMap::new();
+            let mut stale_ext_alerted: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut ticks_completed: u64 = 0;
             let mut first_cycle = true;
 
@@ -1731,6 +1734,56 @@ fn spawn_active_workers(
                                     ),
                                     bypass_cooldown: false,
                                 });
+                            }
+                        }
+
+                        // Webhook alerts for prolonged stale external thermal sensors (>= 5m stale)
+                        for ext in &snapshot.external_sensors {
+                            if ext.stale {
+                                let since = *stale_ext_since
+                                    .entry(ext.name.clone())
+                                    .or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_secs(300)
+                                    && stale_ext_alerted.insert(ext.name.clone())
+                                {
+                                    if let Some(ref wh) = webhooks {
+                                        wh.send(AlertEvent {
+                                            event_key: "external-sensor-stale".to_string(),
+                                            level: "warn".to_string(),
+                                            server: server_name.clone(),
+                                            title: format!(
+                                                "[{server_name}] External Sensor '{}' Stale",
+                                                ext.name
+                                            ),
+                                            message: format!(
+                                                "External sensor '{}' has been stale for >= 5m; applying fallback floor ({}%).",
+                                                ext.name, ext.required_fan_pct
+                                            ),
+                                            bypass_cooldown: false,
+                                        });
+                                    }
+                                }
+                            } else {
+                                stale_ext_since.remove(&ext.name);
+                                if stale_ext_alerted.remove(&ext.name) {
+                                    if let Some(ref wh) = webhooks {
+                                        wh.send(AlertEvent {
+                                            event_key: "external-sensor-stale".to_string(),
+                                            level: "info".to_string(),
+                                            server: server_name.clone(),
+                                            title: format!(
+                                                "[{server_name}] External Sensor '{}' Recovered",
+                                                ext.name
+                                            ),
+                                            message: format!(
+                                                "External sensor '{}' is reporting live readings again ({}C).",
+                                                ext.name,
+                                                ext.temp_c.unwrap_or(0)
+                                            ),
+                                            bypass_cooldown: true,
+                                        });
+                                    }
+                                }
                             }
                         }
 

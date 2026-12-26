@@ -30,6 +30,7 @@ struct HostStats {
     fan_pcts: Vec<u8>,
     fan_rpms: Vec<u32>,
     power_watts: Vec<u32>,
+    power_by_fan_pct: BTreeMap<u8, Vec<u32>>,
     thermal_samples: Vec<ThermalSample>,
     health_samples: Vec<ThermalHealthSample>,
     band_counts: BTreeMap<(usize, u8), usize>,
@@ -319,7 +320,11 @@ impl LogSummary {
                 stats.fan_rpms.push(rpm as u32);
             }
             if let Some(watts) = obj.get("power_watts").and_then(Value::as_u64) {
-                stats.power_watts.push(watts as u32);
+                let w = watts as u32;
+                stats.power_watts.push(w);
+                if let Some(pct) = fan_pct_opt {
+                    stats.power_by_fan_pct.entry(pct).or_default().push(w);
+                }
             }
 
             let band_idx_opt = obj
@@ -515,6 +520,49 @@ impl LogSummary {
                 out.push_str(&format!(
                     "| Power draw (min / avg / max) | `{min} / {avg:.0} / {max} W` |\n"
                 ));
+                if stats.power_by_fan_pct.len() >= 2 {
+                    let mut buckets: Vec<(u8, f64, usize)> = stats
+                        .power_by_fan_pct
+                        .iter()
+                        .filter(|(_, vals)| !vals.is_empty())
+                        .map(|(&pct, vals)| {
+                            let s: u64 = vals.iter().map(|&w| u64::from(w)).sum();
+                            (pct, s as f64 / vals.len() as f64, vals.len())
+                        })
+                        .collect();
+                    // Keep summary compact if linear/PID produced many distinct duty values:
+                    // group into 10% buckets when > 6 distinct duties were observed.
+                    if buckets.len() > 6 {
+                        let mut grouped: BTreeMap<u8, (u64, usize)> = BTreeMap::new();
+                        for (&pct, vals) in &stats.power_by_fan_pct {
+                            let b = (pct / 10) * 10;
+                            let entry = grouped.entry(b).or_insert((0, 0));
+                            entry.0 += vals.iter().map(|&w| u64::from(w)).sum::<u64>();
+                            entry.1 += vals.len();
+                        }
+                        buckets = grouped
+                            .into_iter()
+                            .map(|(b, (s, n))| (b, s as f64 / n as f64, n))
+                            .collect();
+                    }
+                    if buckets.len() >= 2 {
+                        let parts: Vec<String> = buckets
+                            .iter()
+                            .map(|(pct, w_avg, n)| format!("{pct}%: {w_avg:.0}W (n={n})"))
+                            .collect();
+                        let delta_w =
+                            (buckets.last().unwrap().1 - buckets.first().unwrap().1).round() as i64;
+                        let delta_str = if delta_w >= 0 {
+                            format!("+{delta_w}W low->high")
+                        } else {
+                            format!("{delta_w}W low->high")
+                        };
+                        out.push_str(&format!(
+                            "| Power by fan duty | `{}` (`{delta_str}`) |\n",
+                            parts.join(" · ")
+                        ));
+                    }
+                }
             }
 
             let transitions = stats.band_up_count + stats.band_down_count;

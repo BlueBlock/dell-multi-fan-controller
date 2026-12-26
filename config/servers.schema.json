@@ -63,7 +63,9 @@
           "token_env": { "type": ["string", "null"] },
           "token_file": { "type": ["string", "null"] },
           "user_key_env": { "type": ["string", "null"] },
-          "chat_id": { "type": ["string", "null"] }
+          "chat_id": { "type": ["string", "null"] },
+          "min_level": { "type": "string", "enum": ["info", "warn", "crit"], "default": "info" },
+          "events": { "type": "array", "items": { "type": "string" } }
         }
       }
     },
@@ -102,7 +104,9 @@
         "bmc_vendor": { "type": "string", "enum": ["dell", "supermicro", "generic"], "default": "dell" },
         "supermicro_zones": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0, "maximum": 15 } },
         "supermicro_auto_mode": { "type": ["integer", "null"], "minimum": 0, "maximum": 15 },
-        "ipmi_interface": { "type": "string", "enum": ["lanplus", "open"] },
+        "ipmi_interface": { "type": "string", "enum": ["lanplus", "open", "redfish"] },
+        "redfish_insecure_tls": { "type": "boolean", "default": false },
+        "redfish_chassis_id": { "type": ["string", "null"] },
         "ipmi_privilege_level": { "type": ["string", "null"], "enum": ["user", "operator", "administrator", null] },
         "ipmi_cipher_suite": { "type": ["integer", "null"], "minimum": 0, "maximum": 17 },
         "ipmi_port": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },

@@ -2826,6 +2826,8 @@ fn test_webhook_live_http_post_formats_cooldown_and_token_header() {
         token: Some(SecretString::new("gotify-secret-tok")),
         user_key: None,
         chat_id: None,
+        min_level: "info".to_string(),
+        events: Vec::new(),
     };
 
     // Direct synchronous POST check
@@ -4467,6 +4469,8 @@ fn test_https_webhooks_formats_and_zero_argv_token_hygiene() {
             chat_id: Some("123456789".to_string()),
             cooldown_seconds: 300,
             timeout_seconds: 5,
+            min_level: "info".to_string(),
+            events: Vec::new(),
         };
         let (ct, headers, body) = build_webhook_payload(&cfg, &event);
         assert_eq!(ct, "application/json");
@@ -8001,6 +8005,8 @@ fn webhook_live_dispatcher_activates_targets_added_after_startup() {
         token: None,
         user_key: None,
         chat_id: None,
+        min_level: "info".to_string(),
+        events: Vec::new(),
     }]);
 
     dispatcher.send(AlertEvent {
@@ -8165,4 +8171,356 @@ Fan 2            | 11h | ok  |  7.1 | 3100 RPM
     assert!(msgs.iter().any(|(_, p)| p.contains("Generic IPMI 2.0")));
     assert!(msgs.iter().any(|(_, p)| p.contains("\"BMC Reachable\"")));
     assert!(!msgs.iter().any(|(t, _)| t.contains("/select/")));
+}
+
+#[test]
+fn webhook_min_level_events_filtering_and_recovery_delivery() {
+    use dell_multi_fan_controller::config::{WebhookConfig, WebhookFormat};
+    use dell_multi_fan_controller::webhooks::{
+        spawn_webhook_dispatcher_live, webhook_matches_event, AlertEvent,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let crit_only = WebhookConfig {
+        name: "pager".to_string(),
+        enabled: true,
+        url: "http://192.0.2.50:8080/hook".to_string(),
+        format: WebhookFormat::Generic,
+        cooldown_seconds: 0,
+        timeout_seconds: 3,
+        auth_header: None,
+        token: None,
+        user_key: None,
+        chat_id: None,
+        min_level: "crit".to_string(),
+        events: vec!["thermal-emergency".to_string(), "failed-fan".to_string()],
+    };
+
+    let warn_ev = AlertEvent {
+        event_key: "rpm-guard".to_string(),
+        level: "warn".to_string(),
+        server: "r630".to_string(),
+        title: "RPM Guard".to_string(),
+        message: "msg".to_string(),
+        bypass_cooldown: false,
+    };
+    assert!(!webhook_matches_event(&crit_only, &warn_ev));
+
+    let crit_other_ev = AlertEvent {
+        event_key: "ipmi-outage".to_string(),
+        level: "crit".to_string(),
+        server: "r630".to_string(),
+        title: "Outage".to_string(),
+        message: "msg".to_string(),
+        bypass_cooldown: false,
+    };
+    assert!(!webhook_matches_event(&crit_only, &crit_other_ev));
+
+    let crit_match = AlertEvent {
+        event_key: "thermal-emergency".to_string(),
+        level: "crit".to_string(),
+        server: "r630".to_string(),
+        title: "Emerg".to_string(),
+        message: "hot".to_string(),
+        bypass_cooldown: false,
+    };
+    assert!(webhook_matches_event(&crit_only, &crit_match));
+
+    let test_ev = AlertEvent {
+        event_key: "webhook-test".to_string(),
+        level: "info".to_string(),
+        server: "dmfc".to_string(),
+        title: "Test".to_string(),
+        message: "test".to_string(),
+        bypass_cooldown: true,
+    };
+    assert!(webhook_matches_event(&crit_only, &test_ev));
+
+    // Verify config parsing of min_level & events and invalid min_level rejection.
+    let cfg_json = json!({
+        "webhooks": [{
+            "name": "pager",
+            "url": "http://192.0.2.50:8080/hook",
+            "min_level": "crit",
+            "events": ["thermal-emergency", "failed-fan"]
+        }],
+        "servers": [{
+            "name": "r630",
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "pw",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 15}]
+        }]
+    })
+    .to_string();
+    let (ctrl, _) = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &cfg_json,
+        "t.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(ctrl.webhooks[0].min_level, "crit");
+    assert_eq!(
+        ctrl.webhooks[0].events,
+        vec!["thermal-emergency", "failed-fan"]
+    );
+
+    // Live delivery test: crit alert delivered + info recovery delivered even though min_level=="crit"
+    // while unrelated warn event is filtered out.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bodies_srv = Arc::clone(&bodies);
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                bodies_srv
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        }
+    });
+
+    let mut live_hook = crit_only;
+    live_hook.url = format!("http://127.0.0.1:{port}/hook");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (disp, handle) = spawn_webhook_dispatcher_live(vec![live_hook], Arc::clone(&stop));
+
+    disp.send(warn_ev); // filtered out
+    disp.send(crit_match); // delivered (#1)
+    disp.send(AlertEvent {
+        event_key: "thermal-emergency".to_string(),
+        level: "info".to_string(),
+        server: "r630".to_string(),
+        title: "Cleared".to_string(),
+        message: "cooled".to_string(),
+        bypass_cooldown: true,
+    }); // recovery delivered (#2)
+
+    for _ in 0..40 {
+        if bodies.lock().unwrap().len() >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    srv.join().unwrap();
+
+    let got = bodies.lock().unwrap();
+    assert_eq!(got.len(), 2);
+    assert!(got[0].contains("Emerg"));
+    assert!(got[1].contains("Cleared"));
+}
+
+#[test]
+fn fleet_maintenance_override_applies_to_all_active_servers_and_skips_monitor_only() {
+    use dell_multi_fan_controller::schedule::{OverrideMode, OverrideStore};
+    use dell_multi_fan_controller::web::route_request_with_body;
+
+    let mut s1 = make_server();
+    s1.name = "r630-a".to_string();
+    let mut s2 = make_server();
+    s2.name = "r730-b".to_string();
+    let mut s3 = make_server();
+    s3.name = "r740-mon".to_string();
+    s3.monitor_only = true;
+
+    let ctrl = ControllerConfig::default();
+    let servers = vec![s1, s2, s3];
+    let tel = Arc::new(RwLock::new(TelemetryState::new(
+        &ctrl, &servers, 1000.0, false,
+    )));
+    let ov_store = OverrideStore::new();
+    let mut ctx = WebContext::read_only(tel, Arc::new(servers), 20, false);
+    ctx.control_token = Some(SecretString::new("fleet-token-xyz"));
+    ctx.override_store = Some(ov_store.clone());
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // Fleet pause to BMC Auto
+    let resp = route_request_with_body(
+        "POST",
+        "/api/override",
+        Some("Bearer fleet-token-xyz"),
+        Some(r#"{"server":"*","profile":"BMC Auto","ttl_minutes":30}"#),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(resp.status_code, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["fleet"], true);
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["profile"], "BMC Auto");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert_eq!(
+        ov_store.get_active("r630-a", now).unwrap().mode,
+        OverrideMode::DellAuto
+    );
+    assert_eq!(
+        ov_store.get_active("r730-b", now).unwrap().mode,
+        OverrideMode::DellAuto
+    );
+    assert!(ov_store.get_active("r740-mon", now).is_none());
+
+    // Fleet resume Normal clears both active servers
+    let resume = route_request_with_body(
+        "POST",
+        "/api/override",
+        Some("Bearer fleet-token-xyz"),
+        Some(r#"{"server":"*","profile":"Normal","ttl_minutes":30}"#),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(resume.status_code, 200);
+    assert!(ov_store.get_active("r630-a", now).is_none());
+    assert!(ov_store.get_active("r730-b", now).is_none());
+}
+
+#[test]
+fn redfish_read_only_config_validation_curl_stdin_and_multi_vendor_json_parsing() {
+    use dell_multi_fan_controller::config::IpmiInterface;
+    use dell_multi_fan_controller::ipmi::ChassisPowerState;
+    use dell_multi_fan_controller::redfish::{
+        build_curl_redfish_stdin_config, extract_first_member_odata_id,
+        parse_redfish_power_state_json, parse_redfish_power_watts_json, parse_redfish_thermal_json,
+    };
+
+    // 1. Config defaults monitor_only=true for ipmi_interface="redfish" and rejects monitor_only=false.
+    let valid_json = json!({
+        "servers": [{
+            "name": "r750-idrac10",
+            "ipmi_interface": "redfish",
+            "redfish_insecure_tls": true,
+            "redfish_chassis_id": "System.Embedded.1",
+            "idrac_host": "192.0.2.30",
+            "idrac_username": "readonly",
+            "idrac_password": "pw",
+            "poll_power_watts": true
+        }]
+    })
+    .to_string();
+    let (_ctrl, servers) = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &valid_json,
+        "t.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(servers[0].ipmi_interface, IpmiInterface::Redfish);
+    assert!(servers[0].monitor_only);
+    assert!(servers[0].redfish_insecure_tls);
+    assert_eq!(
+        servers[0].redfish_chassis_id.as_deref(),
+        Some("System.Embedded.1")
+    );
+
+    let bad_json = json!({
+        "servers": [{
+            "name": "r750-idrac10",
+            "ipmi_interface": "redfish",
+            "monitor_only": false,
+            "idrac_host": "192.0.2.30",
+            "idrac_username": "readonly",
+            "idrac_password": "pw",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}]
+        }]
+    })
+    .to_string();
+    let err = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &bad_json,
+        "t.json",
+        |_| None,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("strictly read-only"), "got: {err}");
+
+    // 2. Stdin curl config carries credentials and insecure flag strictly via stdin.
+    let stdin_cfg = build_curl_redfish_stdin_config(
+        "https://192.0.2.30/redfish/v1/Chassis/System.Embedded.1/Thermal",
+        "readonly",
+        "s3cr\"et",
+        10,
+        true,
+    );
+    assert!(stdin_cfg.contains("insecure\n"));
+    assert!(stdin_cfg.contains("user = \"readonly:s3cr\\\"et\""));
+    assert!(stdin_cfg.contains("header = \"Accept: application/json\""));
+
+    // 3. Chassis collection discovery + Thermal/Power/PowerState parsing.
+    let collection = json!({
+        "Members": [{"@odata.id": "/redfish/v1/Chassis/System.Embedded.1"}]
+    });
+    assert_eq!(
+        extract_first_member_odata_id(&collection).as_deref(),
+        Some("/redfish/v1/Chassis/System.Embedded.1")
+    );
+
+    let thermal = json!({
+        "Temperatures": [
+            {"Name": "System Board Inlet Temp", "ReadingCelsius": 23.4, "PhysicalContext": "Intake", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "System Board Exhaust Temp", "ReadingCelsius": 35.2, "PhysicalContext": "Exhaust", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "CPU1 Temp", "ReadingCelsius": 58.6, "PhysicalContext": "CPU", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "CPU2 Temp", "ReadingCelsius": 54.1, "PhysicalContext": "CPU", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "VRM Temp", "ReadingCelsius": 45, "PhysicalContext": "VoltageRegulator", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "Empty Slot", "ReadingCelsius": null, "Status": {"State": "Absent"}}
+        ],
+        "Fans": [
+            {"Name": "System Board Fan1A", "Reading": 4320, "ReadingUnits": "RPM", "Status": {"State": "Enabled", "Health": "OK"}},
+            {"Name": "System Board Fan2A", "Reading": 0, "ReadingUnits": "RPM", "Status": {"State": "Enabled", "Health": "Critical"}},
+            {"Name": "Percent Fan", "Reading": 35, "ReadingUnits": "Percent", "Status": {"State": "Enabled", "Health": "OK"}}
+        ]
+    });
+    let (cpus, all_t, fans) = parse_redfish_thermal_json(&thermal, &[]);
+    assert_eq!(
+        cpus,
+        vec![("CPU1 Temp".into(), 59), ("CPU2 Temp".into(), 54)]
+    );
+    assert_eq!(all_t.len(), 5);
+    assert_eq!(fans.len(), 2);
+    assert_eq!(fans[0].rpm, 4320);
+    assert!(!fans[0].degraded);
+    assert_eq!(fans[1].rpm, 0);
+    assert!(fans[1].degraded);
+
+    let power = json!({"PowerControl": [{"PowerConsumedWatts": 168.4}]});
+    assert_eq!(parse_redfish_power_watts_json(&power), Some(168));
+    assert_eq!(
+        parse_redfish_power_state_json(&json!({"PowerState": "Off"})),
+        Some(ChassisPowerState::Off)
+    );
+    assert_eq!(
+        parse_redfish_power_state_json(&json!({"PowerState": "On"})),
+        Some(ChassisPowerState::On)
+    );
+}
+
+#[test]
+fn summary_reports_power_by_fan_duty_correlation() {
+    let lines = [
+        json!({"ts":"2026-12-26T12:00:00Z","server":"r730","mode":"static","reason":"hold band","temp_c":46,"fan_pct":15,"power_watts":140}).to_string(),
+        json!({"ts":"2026-12-26T12:01:00Z","server":"r730","mode":"static","reason":"hold band","temp_c":47,"fan_pct":15,"power_watts":144}).to_string(),
+        json!({"ts":"2026-12-26T12:02:00Z","server":"r730","mode":"static","reason":"band up","temp_c":62,"fan_pct":45,"power_watts":190}).to_string(),
+        json!({"ts":"2026-12-26T12:03:00Z","server":"r730","mode":"static","reason":"hold band","temp_c":63,"fan_pct":45,"power_watts":194}).to_string(),
+    ]
+    .join("\n");
+    let summary = dell_multi_fan_controller::summary::LogSummary::from_jsonl(&lines);
+    let md = summary.to_markdown(None);
+    assert!(
+        md.contains("| Power by fan duty |"),
+        "missing power correlation row:\n{md}"
+    );
+    assert!(md.contains("15%: 142W (n=2)"), "missing low bucket:\n{md}");
+    assert!(md.contains("45%: 192W (n=2)"), "missing high bucket:\n{md}");
+    assert!(md.contains("+50W low->high"), "missing delta:\n{md}");
 }

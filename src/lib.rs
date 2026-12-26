@@ -7,6 +7,7 @@ pub mod ha;
 pub mod ipmi;
 pub mod mqtt;
 pub mod probe;
+pub mod redfish;
 pub mod schedule;
 pub mod settings;
 pub mod summary;

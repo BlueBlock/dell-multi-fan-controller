@@ -820,4 +820,61 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("#settings-modal")).not.toHaveClass(/open/);
     health.assertHealthy();
   });
+
+  test("supports Fleet Maintenance timed BMC Auto override and quick Resume Normal", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    const overrideCalls = [];
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.web_ui_control_enabled = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+    });
+    await page.route("**/api/override", async (route) => {
+      const req = route.request().postDataJSON();
+      overrideCalls.push(req);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          server: req.server,
+          fleet: req.server === "*",
+          count: 2,
+          profile: req.profile === "Normal" ? "Normal" : "BMC Auto",
+          ttl_minutes: req.profile === "Normal" ? 0 : req.ttl_minutes,
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("#btn-fleet-maint")).toBeVisible();
+    await page.locator("#btn-fleet-maint").click();
+    await expect(page.locator("#override-modal")).toHaveClass(/open/);
+    await expect(page.locator("#override-title")).toContainText("Fleet Maintenance");
+
+    await page.locator("#ov-token").fill("demo-fleet-token");
+    await page.locator('[data-ov-ttl="60"]').click();
+    await expect(page.locator("#ov-ttl")).toHaveValue("60");
+    await page.locator("#btn-apply-override").click();
+    await expect(page.locator("#ov-status")).toContainText("Applied 'BMC Auto' for *");
+    expect(overrideCalls[0]).toEqual({ server: "*", profile: "Dell Auto", ttl_minutes: 60 });
+
+    await expect(page.locator("#override-modal")).not.toHaveClass(/open/);
+
+    // Re-open and click Resume Normal.
+    await page.locator("#btn-fleet-maint").click();
+    await expect(page.locator("#override-modal")).toHaveClass(/open/);
+    await page.locator("#btn-ov-resume").click();
+    await expect(page.locator("#ov-status")).toContainText("Applied 'Normal' for *");
+    expect(overrideCalls[1]).toEqual({ server: "*", profile: "Normal", ttl_minutes: 30 });
+
+    health.assertHealthy();
+  });
 });

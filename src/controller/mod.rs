@@ -14,7 +14,9 @@ use zones::{
     extract_ambient_temps, find_fan_zone_for_fan,
 };
 
-use crate::config::{BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, ServerConfig};
+use crate::config::{
+    BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, IpmiInterface, ServerConfig,
+};
 use crate::external::{
     evaluate_external_sensors_with_zone_isolation, ExternalSensorStatus, ExternalTempStore,
 };
@@ -25,6 +27,7 @@ use crate::ipmi::{
     supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
+use crate::redfish::poll_redfish_telemetry;
 use crate::schedule::{
     active_schedule_at, apply_override_to_fan_pct, current_local_day_minute, OverrideMode,
     OverrideStore,
@@ -477,35 +480,51 @@ pub fn control_server_full<R: IpmiRunner>(
     override_store: Option<&OverrideStore>,
     local_day_min: Option<(u8, u16)>,
 ) -> Result<(ServerState, HostTickSnapshot), String> {
-    // Poll SDR sensors (batched in one RMCP+ session when `ipmi_batch_mode: true`).
-    let (sdr, fan_sdr, power_watts) = if server.ipmi_batch_mode {
-        let mut cmds: Vec<&[&str]> = vec![&["sdr", "type", "temperature"], &["sdr", "type", "fan"]];
-        if server.poll_power_watts {
-            cmds.push(&["dcmi", "power", "reading"]);
-        }
-        let combined = runner.run_batch(server, &cmds, timeout_seconds)?;
-        let watts = if server.poll_power_watts {
-            parse_power_watts(&combined)
-        } else {
-            None
-        };
-        (combined.clone(), combined, watts)
+    // Poll thermal & fan telemetry via Redfish REST (strictly read-only) or IPMI SDR.
+    let (cpu_sensors, all_temps, parsed_fans, power_watts, pre_chassis_power) = if server
+        .ipmi_interface
+        == IpmiInterface::Redfish
+    {
+        let rf = poll_redfish_telemetry(server, timeout_seconds)?;
+        (
+            rf.cpu_sensors,
+            rf.all_temps,
+            rf.fans,
+            rf.power_watts,
+            rf.chassis_power,
+        )
     } else {
-        let temp_out = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
-        let fan_out = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
-        let watts = if server.poll_power_watts {
-            runner
-                .run(server, &["dcmi", "power", "reading"], timeout_seconds)
-                .ok()
-                .and_then(|o| parse_power_watts(&o))
+        let (sdr, fan_sdr, watts) = if server.ipmi_batch_mode {
+            let mut cmds: Vec<&[&str]> =
+                vec![&["sdr", "type", "temperature"], &["sdr", "type", "fan"]];
+            if server.poll_power_watts {
+                cmds.push(&["dcmi", "power", "reading"]);
+            }
+            let combined = runner.run_batch(server, &cmds, timeout_seconds)?;
+            let watts = if server.poll_power_watts {
+                parse_power_watts(&combined)
+            } else {
+                None
+            };
+            (combined.clone(), combined, watts)
         } else {
-            None
+            let temp_out = runner.run(server, &["sdr", "type", "temperature"], timeout_seconds)?;
+            let fan_out = runner.run(server, &["sdr", "type", "fan"], timeout_seconds)?;
+            let watts = if server.poll_power_watts {
+                runner
+                    .run(server, &["dcmi", "power", "reading"], timeout_seconds)
+                    .ok()
+                    .and_then(|o| parse_power_watts(&o))
+            } else {
+                None
+            };
+            (temp_out, fan_out, watts)
         };
-        (temp_out, fan_out, watts)
+        let (cpu_s, all_t) = parse_temperature_sensors_with_filter(&sdr, &server.control_sensors);
+        let fans = parse_fan_sensors(&fan_sdr);
+        (cpu_s, all_t, fans, watts, None)
     };
 
-    let (cpu_sensors, all_temps) =
-        parse_temperature_sensors_with_filter(&sdr, &server.control_sensors);
     let cpu_temps: Vec<i32> = cpu_sensors.iter().map(|(_, t)| *t).collect();
     let cpu_temps_c: BTreeMap<String, i32> = cpu_sensors.into_iter().collect();
     let (inlet_temp, exhaust_temp) = extract_ambient_temps(
@@ -514,7 +533,6 @@ pub fn control_server_full<R: IpmiRunner>(
         server.exhaust_sensor.as_deref(),
     );
 
-    let parsed_fans = parse_fan_sensors(&fan_sdr);
     let max_fan_rpm = parsed_fans.iter().map(|f| f.rpm).max();
     let fan_readings: Vec<FanReading> = parsed_fans
         .iter()
@@ -553,10 +571,16 @@ pub fn control_server_full<R: IpmiRunner>(
     }
 
     if cpu_temps.is_empty() {
-        let chassis_power = runner
-            .run(server, &["chassis", "power", "status"], timeout_seconds)
-            .ok()
-            .and_then(|out| parse_chassis_power_status(&out));
+        let chassis_power = pre_chassis_power.or_else(|| {
+            if server.ipmi_interface == IpmiInterface::Redfish {
+                None
+            } else {
+                runner
+                    .run(server, &["chassis", "power", "status"], timeout_seconds)
+                    .ok()
+                    .and_then(|out| parse_chassis_power_status(&out))
+            }
+        });
         let chassis_power_str = chassis_power.map(|p| p.as_str().to_string());
         let skip_reason = match chassis_power {
             Some(ChassisPowerState::Off) => "host-powered-off",

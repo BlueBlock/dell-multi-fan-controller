@@ -13,7 +13,7 @@ use crate::config::{WebhookConfig, WebhookFormat};
 use crate::controller::log_line;
 use crate::ha::parse_url;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
@@ -426,6 +426,29 @@ pub fn spawn_webhook_dispatcher(
     Some(spawn_webhook_dispatcher_live(active, stop_flag))
 }
 
+fn alert_level_rank(level: &str) -> u8 {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "crit" | "critical" => 2,
+        "warn" | "warning" => 1,
+        _ => 0,
+    }
+}
+
+/// Evaluate whether `hook`'s `min_level` and `events` allowlist match `event`.
+/// Test notifications (`webhook-test`) always pass.
+pub fn webhook_matches_event(hook: &WebhookConfig, event: &AlertEvent) -> bool {
+    if event.event_key == "webhook-test" {
+        return true;
+    }
+    if !hook.events.is_empty() {
+        let key_lower = event.event_key.trim().to_ascii_lowercase();
+        if !hook.events.iter().any(|allowed| allowed == &key_lower) {
+            return false;
+        }
+    }
+    alert_level_rank(&event.level) >= alert_level_rank(&hook.min_level)
+}
+
 /// Always spawn the lightweight non-blocking webhook dispatcher so webhooks added later via
 /// hot-reload or the Settings UI activate immediately without a container restart.
 pub fn spawn_webhook_dispatcher_live(
@@ -438,6 +461,7 @@ pub fn spawn_webhook_dispatcher_live(
     let (tx, rx) = mpsc::sync_channel::<AlertEvent>(WEBHOOK_CHANNEL_CAPACITY);
     let handle = thread::spawn(move || {
         let mut last_sent: HashMap<(String, String, String), Instant> = HashMap::new();
+        let mut active_alert_keys: HashSet<(String, String, String)> = HashSet::new();
 
         while !stop_flag.load(Ordering::SeqCst) {
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -449,6 +473,12 @@ pub fn spawn_webhook_dispatcher_live(
                             event.server.clone(),
                             event.event_key.clone(),
                         );
+                        let is_recovery_for_sent_alert = event.bypass_cooldown
+                            && alert_level_rank(&event.level) == 0
+                            && active_alert_keys.remove(&key);
+                        if !is_recovery_for_sent_alert && !webhook_matches_event(hook, &event) {
+                            continue;
+                        }
                         if !event.bypass_cooldown && hook.cooldown_seconds > 0 {
                             if let Some(prev) = last_sent.get(&key) {
                                 if prev.elapsed() < Duration::from_secs(hook.cooldown_seconds) {
@@ -458,7 +488,10 @@ pub fn spawn_webhook_dispatcher_live(
                         }
                         match post_webhook(hook, &event) {
                             Ok(_) => {
-                                last_sent.insert(key, Instant::now());
+                                last_sent.insert(key.clone(), Instant::now());
+                                if alert_level_rank(&event.level) >= 1 {
+                                    active_alert_keys.insert(key);
+                                }
                             }
                             Err(err) => {
                                 log_line(&format!(

@@ -21,7 +21,14 @@
    - Grab the one-time `First-Run Admin Setup Token` from the container logs, create your Admin password, and add one or more Dell PowerEdge servers (each with its own write-only secret or **Auto-Create Dedicated Account** that creates a least-privilege iDRAC account and discards `root`).
    - Click **Save & Start Fan Control** — workers start automatically with zero container restart!
 
-## Networking & Local IPMI Notes
+## Networking & Local `/dev/ipmi0` Notes
 
-- **Remote iDRAC (`lanplus`, default):** Ensure the TrueNAS SCALE host can reach UDP port `623` on your iDRAC management subnet. If Docker bridge networking cannot reach that VLAN, uncomment `network_mode: host` in [compose.yaml](compose.yaml).
-- **Bare-metal Dell PowerEdge running TrueNAS SCALE (`open` interface):** Set `"idrac_host": "local"` in `servers.json` and pass through `/dev/ipmi0` (no iDRAC credentials needed; note `/dev/ipmi0` permissions on the host may require running with access to the device group or `root`).
+- **Remote BMC (`lanplus`, recommended default):** Works out of the box with the official TrueNAS Community App as non-root `apps` (`568:568`) with zero host device passthrough or elevated privileges. Ensure the TrueNAS SCALE host can reach UDP port `623` on your iDRAC/BMC management subnet (or uncomment `network_mode: host` in [compose.yaml](compose.yaml) if Docker bridge networking cannot route to that VLAN).
+- **Local bare-metal IPMI (`/dev/ipmi0`, `ipmi_interface: "open"`):**
+  - Why it requires a **Custom App** instead of the Community Catalog app: the TrueNAS Community Apps catalog enforces non-root `run_as` (`UID >= 568`) by default, whereas Linux `/dev/ipmi0` is typically `root:root` (`0600`).
+  - If you specifically want local in-band `/dev/ipmi0` (for example, on a Supermicro or Dell TrueNAS host without IPMI-over-LAN enabled):
+    1. Deploy via **Custom App (YAML)** using [compose.yaml](compose.yaml).
+    2. Add `devices: ["/dev/ipmi0:/dev/ipmi0"]` and run as `user: "0:0"` (or grant a matching host udev group to `/dev/ipmi0` and pass `group_add`).
+    3. Set `"idrac_host": "local"` (or `"ipmi_interface": "open"`) in `servers.json` (no BMC password required).
+  - For most TrueNAS deployments, pointing `lanplus` at the local host's dedicated BMC/iDRAC IP (even on the same machine) is simpler, keeps the container strictly non-root (`568:568`), and works directly with the official TrueNAS Community App.
+- **Read-only Redfish (`ipmi_interface: "redfish"`):** For locked iDRAC9/10, HPE iLO 5/6, or OpenBMC hosts where IPMI-over-LAN is disabled, set `"ipmi_interface": "redfish"` (and `"redfish_insecure_tls": true` if using a self-signed BMC certificate) — automatically runs strictly read-only (`monitor_only: true`) as non-root `568:568`.

@@ -1234,6 +1234,7 @@ summary:focus-visible,
     <div class="topbar-actions">
       <button class="btn" id="btn-unit" title="Toggle temperature display units (°C / °F)">°C</button>
       <button class="btn" id="btn-view" title="Toggle detailed Cards or compact Fleet Table view">Table View</button>
+      <button class="btn" id="btn-fleet-maint" style="display:none" title="Temporarily pause all active servers into BMC Auto (or resume Normal) for maintenance">Maintenance</button>
       <button class="btn" id="btn-settings" style="display:none" title="Manage Dell servers, write-only iDRAC credentials, and admin security">Settings</button>
       <button class="btn" id="btn-contribute" title="Open 24h tuning summary, read-only hardware probe, or copy an AI prompt">Tuning &amp; Diagnostics</button>
       <button class="btn" id="btn-refresh" title="Refresh now">Refresh</button>
@@ -2028,10 +2029,20 @@ summary:focus-visible,
           <input class="input" id="ov-ttl" type="number" min="1" max="1440" value="120">
         </div>
       </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+        <span style="font-size:0.75rem;color:var(--text-muted)">Quick TTL:</span>
+        <button type="button" class="btn btn-sm" data-ov-ttl="15">15m</button>
+        <button type="button" class="btn btn-sm" data-ov-ttl="30">30m</button>
+        <button type="button" class="btn btn-sm" data-ov-ttl="60">1h</button>
+        <button type="button" class="btn btn-sm" data-ov-ttl="120">2h</button>
+      </div>
     </div>
     <div class="modal-foot">
       <span id="ov-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
-      <button class="btn btn-primary" id="btn-apply-override">Apply Temporary Override</button>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="btn" id="btn-ov-resume">Resume Normal</button>
+        <button class="btn btn-primary" id="btn-apply-override">Apply Temporary Override</button>
+      </div>
     </div>
   </div>
 </div>
@@ -3335,6 +3346,8 @@ summary:focus-visible,
     if (setupPanel) setupPanel.classList.toggle("visible", awaiting);
     const btnSettings = document.getElementById("btn-settings");
     if (btnSettings) btnSettings.style.display = (!data.demo_mode && data.settings_writable) ? "inline-flex" : "none";
+    const btnMaint = document.getElementById("btn-fleet-maint");
+    if (btnMaint) btnMaint.style.display = (!awaiting && data.web_ui_control_enabled) ? "inline-flex" : "none";
     if (kpiGrid) kpiGrid.style.display = awaiting ? "none" : "";
     if (hostsHeader) hostsHeader.style.display = awaiting ? "none" : "";
     if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "table" ? "none" : "");
@@ -3790,14 +3803,34 @@ summary:focus-visible,
   function openOverrideModal(serverName) {
     lastFocusedTrigger = document.activeElement;
     overrideTargetServer = serverName;
-    document.getElementById("override-title").textContent = `Temporary Override — ${serverName}`;
+    const isFleet = serverName === "*";
+    document.getElementById("override-title").textContent = isFleet
+      ? "Fleet Maintenance — All Active Servers"
+      : `Temporary Override — ${serverName}`;
     document.getElementById("ov-token").value = sessionStorage.getItem("dmfc-ctrl-token") || "";
-    document.getElementById("ov-ttl").value = (latestStatus && latestStatus.override_ttl_minutes) || 120;
+    if (isFleet) {
+      document.getElementById("ov-profile").value = "Dell Auto";
+      document.getElementById("ov-ttl").value = 30;
+    } else {
+      document.getElementById("ov-ttl").value = (latestStatus && latestStatus.override_ttl_minutes) || 120;
+    }
     document.getElementById("ov-status").textContent = "";
     ovModal.classList.add("open");
     const tokenInp = document.getElementById("ov-token");
-    if (tokenInp) tokenInp.focus();
+    if (tokenInp && !tokenInp.value) tokenInp.focus();
   }
+  document.getElementById("btn-fleet-maint")?.addEventListener("click", () => openOverrideModal("*"));
+  document.querySelectorAll("[data-ov-ttl]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const ttlInp = document.getElementById("ov-ttl");
+      if (ttlInp) ttlInp.value = btn.getAttribute("data-ov-ttl") || "30";
+    });
+  });
+  document.getElementById("btn-ov-resume")?.addEventListener("click", () => {
+    const prof = document.getElementById("ov-profile");
+    if (prof) prof.value = "Normal";
+    document.getElementById("btn-apply-override")?.click();
+  });
   document.getElementById("btn-close-override").addEventListener("click", () => closeModalEl(ovModal));
   ovModal.addEventListener("click", (e) => { if (e.target === ovModal) closeModalEl(ovModal); });
   document.getElementById("btn-apply-override").addEventListener("click", async () => {
