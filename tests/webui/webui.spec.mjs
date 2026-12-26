@@ -263,6 +263,22 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(histWrap.locator(".chart-crosshair")).toHaveCSS("display", "none");
     await expect(histWrap.locator(".chart-hover-dot")).toBeHidden();
 
+    // Server 1 (storage-2u-nvme) renders external sensor & per-zone history chart overlays + legend + tooltip.
+    const histWrap1 = page.locator('#server-1 [data-history-host="1"]');
+    await expect(histWrap1.locator('[data-ext-series="nvme-max"]')).toHaveCount(1);
+    await expect(histWrap1.locator('[data-zone-series="Drive Bays"]')).toHaveCount(1);
+    await expect(page.locator('#server-1 [data-slot="hist-legend"]')).toContainText("nvme-max");
+    await expect(page.locator('#server-1 [data-slot="hist-legend"]')).toContainText("Drive Bays %");
+    await histWrap1.scrollIntoViewIfNeeded();
+    const histBox1 = await histWrap1.boundingBox();
+    expect(histBox1).not.toBeNull();
+    await page.mouse.move(histBox1.x + histBox1.width * 0.65, histBox1.y + histBox1.height * 0.5);
+    const histTip1 = histWrap1.locator(".chart-tooltip");
+    await expect(histTip1).toBeVisible();
+    await expect(histTip1).toContainText("nvme-max");
+    await expect(histTip1).toContainText("Drive Bays");
+    await page.mouse.move(5, 5);
+
     health.assertHealthy();
   });
 
@@ -665,6 +681,143 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("#wiz-provision-box")).toBeVisible();
     await expect(page.locator("#btn-wiz-provision")).toBeVisible();
 
+    health.assertHealthy();
+  });
+
+  test("supports Advanced JSON Config Editor, dry-run validation, live save, and Redacted Backup download", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    const sampleRedacted = JSON.stringify(
+      {
+        loop_interval_seconds: 30,
+        servers: [
+          {
+            name: "r630-main",
+            enabled: true,
+            idrac_host: "192.0.2.10",
+            idrac_username: "dmfc-fanctrl",
+            idrac_password: "__REDACTED__",
+            fan_curve: [{ temp_gte_c: 0, fan_pct: 15 }],
+          },
+        ],
+      },
+      null,
+      2
+    );
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.encryption_at_rest = true;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(body),
+      });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+        }),
+      });
+    });
+    await page.route("**/api/settings", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_path: "/app/config/servers.json",
+          config_exists: true,
+          config_writable: true,
+          encryption_at_rest: true,
+          loop_interval_seconds: 30,
+          command_timeout_seconds: 20,
+          max_runtime_minutes: 0,
+          config_watch_seconds: 15,
+          debug_log_path: null,
+          servers: [],
+        }),
+      });
+    });
+    await page.route("**/api/settings/raw", async (route) => {
+      if (route.request().method() === "PUT") {
+        const reqBody = route.request().postDataJSON();
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ok: true,
+            raw_json: reqBody.raw_json,
+            settings: {
+              config_path: "/app/config/servers.json",
+              config_exists: true,
+              config_writable: true,
+              encryption_at_rest: true,
+              loop_interval_seconds: 45,
+              command_timeout_seconds: 20,
+              max_runtime_minutes: 0,
+              config_watch_seconds: 15,
+              debug_log_path: null,
+              servers: [],
+            },
+          }),
+        });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, raw_json: sampleRedacted, redacted: true }),
+        });
+      }
+    });
+    await page.route("**/api/settings/raw/validate", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          valid: true,
+          total_servers: 1,
+          enabled_servers: 1,
+          message: "Configuration valid (1 enabled of 1 server(s)).",
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("#btn-settings")).toBeVisible();
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#set-tab-json")).toBeVisible();
+
+    await page.locator("#set-tab-json").click();
+    await expect(page.locator("#set-pane-json")).toBeVisible();
+    await expect(page.locator("#raw-json-editor")).toHaveValue(/__REDACTED__/);
+
+    await page.locator("#btn-raw-validate").click();
+    await expect(page.locator("#raw-json-msg")).toContainText("Configuration valid");
+
+    const updatedJson = sampleRedacted.replace("30", "45");
+    await page.locator("#raw-json-editor").fill(updatedJson);
+    await page.locator("#btn-raw-save").click();
+    await expect(page.locator("#raw-json-msg")).toContainText("Saved servers.json and triggered live worker reload");
+
+    await expect(page.locator("#btn-raw-download")).toBeVisible();
+    await page.locator("#btn-raw-download").click();
+    await expect(page.locator("#raw-json-msg")).toContainText("Downloaded redacted backup");
+
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#settings-modal")).not.toHaveClass(/open/);
     health.assertHealthy();
   });
 });

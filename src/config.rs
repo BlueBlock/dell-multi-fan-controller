@@ -338,6 +338,9 @@ pub enum ExternalSensorSource {
         metric: Option<String>,
         json_path: Option<String>,
         timeout_seconds: u64,
+        auth_header: Option<String>,
+        token: Option<SecretString>,
+        insecure_tls: bool,
     },
 }
 
@@ -813,6 +816,16 @@ struct RawExternalSensor {
     json_path: Option<String>,
     #[serde(default = "default_ha_primary_timeout")]
     timeout_seconds: i64,
+    #[serde(default)]
+    auth_header: Option<String>,
+    #[serde(default)]
+    token_env: Option<String>,
+    #[serde(default)]
+    token_file: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
+    #[serde(default)]
+    insecure_tls: bool,
     #[serde(default = "default_stale_after_seconds")]
     stale_after_seconds: i64,
     #[serde(default = "default_stale_fan_pct")]
@@ -2726,6 +2739,25 @@ where
                             "{name}.external[{sname}]: 'metric' is required when format is 'prometheus'"
                         ));
                     }
+                    let auth_header = raw_ext
+                        .auth_header
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Some(ref hdr) = auth_header {
+                        if hdr.contains(':') || hdr.contains('\r') || hdr.contains('\n') {
+                            return Err(format!(
+                                "{name}.external[{sname}]: invalid auth_header '{hdr}'"
+                            ));
+                        }
+                    }
+                    let token = resolve_optional_secret(
+                        &format!("{name}.external[{sname}].token"),
+                        &raw_ext.token_env,
+                        &raw_ext.token_file,
+                        &raw_ext.token,
+                        &env_lookup,
+                        require_credentials && item.enabled,
+                    )?;
                     ExternalSensorSource::Http {
                         url: url.to_string(),
                         format: fmt,
@@ -2738,6 +2770,9 @@ where
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty()),
                         timeout_seconds: raw_ext.timeout_seconds as u64,
+                        auth_header,
+                        token,
+                        insecure_tls: raw_ext.insecure_tls,
                     }
                 }
                 (Some(_), Some(_)) => {

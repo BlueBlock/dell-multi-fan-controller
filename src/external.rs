@@ -12,7 +12,9 @@
 //! - If an external sensor goes stale past `stale_after_seconds`, its configured `stale_fan_pct`
 //!   floor is applied so a crashed GPU/HDD exporter can never starve hot hardware of airflow.
 
-use crate::config::{ExternalSensorConfig, ExternalSensorFormat, ExternalSensorSource, FanBand};
+use crate::config::{
+    ExternalSensorConfig, ExternalSensorFormat, ExternalSensorSource, FanBand, SecretString,
+};
 use crate::controller::log_line;
 use crate::ha::parse_url;
 use serde::Serialize;
@@ -71,7 +73,191 @@ impl ExternalTempStore {
     }
 }
 
-/// Extract a numeric temperature from plain text, JSON (optional dot path), or Prometheus text exposition.
+fn collect_json_path_values<'a>(cur: &'a Value, segments: &[&str], out: &mut Vec<&'a Value>) {
+    let Some((&seg, rest)) = segments.split_first() else {
+        out.push(cur);
+        return;
+    };
+
+    if seg == "*" || seg == "[*]" {
+        match cur {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_json_path_values(item, rest, out);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    collect_json_path_values(item, rest, out);
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    if let Some(prefix) = seg.strip_suffix("[*]") {
+        let next = if prefix.is_empty() {
+            Some(cur)
+        } else {
+            cur.get(prefix)
+        };
+        if let Some(Value::Array(arr)) = next {
+            for item in arr {
+                collect_json_path_values(item, rest, out);
+            }
+        }
+        return;
+    }
+
+    if let Some(open) = seg.find('[') {
+        if let Some(idx_str) = seg[open + 1..].strip_suffix(']') {
+            if let Ok(idx) = idx_str.parse::<usize>() {
+                let prefix = &seg[..open];
+                let container = if prefix.is_empty() {
+                    Some(cur)
+                } else {
+                    cur.get(prefix)
+                };
+                if let Some(item) = container.and_then(|v| v.get(idx)) {
+                    collect_json_path_values(item, rest, out);
+                }
+                return;
+            }
+        }
+    }
+
+    match cur {
+        Value::Object(map) => {
+            if let Some(next) = map.get(seg) {
+                collect_json_path_values(next, rest, out);
+            }
+        }
+        Value::Array(arr) => {
+            if let Ok(idx) = seg.parse::<usize>() {
+                if let Some(next) = arr.get(idx) {
+                    collect_json_path_values(next, rest, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PromLabelMatcher {
+    key: String,
+    value: String,
+    negated: bool,
+}
+
+fn unescape_prom_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Split comma-separated Prometheus label assignments while respecting quoted strings & escapes.
+fn parse_prom_label_pairs(raw: &str) -> Vec<(String, String, bool)> {
+    let mut pairs = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b'!' && bytes[i] != b',' {
+            i += 1;
+        }
+        let key = raw[key_start..i].trim().to_string();
+        if key.is_empty() || i >= bytes.len() || bytes[i] == b',' {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        let negated = if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'=') {
+            i += 2;
+            true
+        } else if bytes[i] == b'=' {
+            i += 1;
+            false
+        } else {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        };
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+                i += 1;
+            }
+            let inner = &raw[val_start..i];
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+            unescape_prom_quoted(inner)
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            raw[val_start..i].trim().to_string()
+        };
+        pairs.push((key, val, negated));
+    }
+
+    pairs
+}
+
+fn parse_prom_matchers(inner: &str) -> Vec<PromLabelMatcher> {
+    parse_prom_label_pairs(inner)
+        .into_iter()
+        .map(|(key, value, negated)| PromLabelMatcher {
+            key,
+            value,
+            negated,
+        })
+        .collect()
+}
+
+/// Extract a numeric temperature from plain text, JSON (optional dot/wildcard path), or Prometheus text exposition.
 pub fn parse_external_temp(
     body: &str,
     format: ExternalSensorFormat,
@@ -92,40 +278,48 @@ pub fn parse_external_temp(
         ExternalSensorFormat::Json => {
             let parsed: Value =
                 serde_json::from_str(body.trim()).map_err(|e| format!("invalid JSON: {e}"))?;
-            let target = if let Some(path) = json_path.filter(|p| !p.trim().is_empty()) {
-                let mut cur = &parsed;
-                for segment in path.split('.') {
-                    cur = cur
-                        .get(segment)
-                        .ok_or_else(|| format!("JSON path segment '{segment}' not found"))?;
+            let matches: Vec<&Value> =
+                if let Some(path) = json_path.filter(|p| !p.trim().is_empty()) {
+                    let segments: Vec<&str> = path
+                        .split('.')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let mut found = Vec::new();
+                    collect_json_path_values(&parsed, &segments, &mut found);
+                    if found.is_empty() {
+                        return Err(format!("JSON path '{path}' matched no values"));
+                    }
+                    found
+                } else {
+                    vec![&parsed]
+                };
+            let mut max_val: Option<f64> = None;
+            for target in matches {
+                let maybe_num = target
+                    .as_f64()
+                    .or_else(|| target.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+                if let Some(val) = maybe_num {
+                    if val.is_finite() {
+                        max_val = Some(match max_val {
+                            Some(prev) => prev.max(val),
+                            None => val,
+                        });
+                    }
                 }
-                cur
-            } else {
-                &parsed
-            };
-            let val = target
-                .as_f64()
-                .or_else(|| target.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                .ok_or_else(|| "JSON value is not numeric".to_string())?;
-            if !val.is_finite() {
-                return Err("non-finite JSON temperature".to_string());
             }
-            Ok(val.round() as i32)
+            let best = max_val.ok_or_else(|| "JSON value is not numeric".to_string())?;
+            Ok(best.round() as i32)
         }
         ExternalSensorFormat::Prometheus => {
             let want = metric
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .ok_or_else(|| "prometheus format requires metric name".to_string())?;
-            let (want_name, label_filters): (&str, Vec<&str>) =
+            let (want_name, label_filters): (&str, Vec<PromLabelMatcher>) =
                 if let Some((name_part, rest)) = want.split_once('{') {
                     let inner = rest.strip_suffix('}').unwrap_or(rest);
-                    let filters = inner
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    (name_part.trim(), filters)
+                    (name_part.trim(), parse_prom_matchers(inner))
                 } else {
                     (want, Vec::new())
                 };
@@ -149,30 +343,54 @@ pub fn parse_external_temp(
                 if !matched {
                     continue;
                 }
+                // Locate closing `}` respecting quoted label values.
+                let after_name = &line[want_name.len()..];
+                let (line_labels, value_part) =
+                    if let Some(rest_after_open) = after_name.strip_prefix('{') {
+                        let mut in_quotes = false;
+                        let mut escaped = false;
+                        let mut close_idx = None;
+                        for (idx, ch) in rest_after_open.char_indices() {
+                            if escaped {
+                                escaped = false;
+                                continue;
+                            }
+                            if ch == '\\' && in_quotes {
+                                escaped = true;
+                            } else if ch == '"' {
+                                in_quotes = !in_quotes;
+                            } else if ch == '}' && !in_quotes {
+                                close_idx = Some(idx);
+                                break;
+                            }
+                        }
+                        let Some(c_idx) = close_idx else {
+                            continue;
+                        };
+                        let labels_inner = &rest_after_open[..c_idx];
+                        let val_rest = rest_after_open[c_idx + 1..].trim();
+                        (parse_prom_label_pairs(labels_inner), val_rest)
+                    } else {
+                        (Vec::new(), after_name.trim())
+                    };
+
                 if !label_filters.is_empty() {
-                    let Some(open_brace) = line.find('{') else {
-                        continue;
-                    };
-                    let Some(close_brace) = line.rfind('}') else {
-                        continue;
-                    };
-                    if close_brace <= open_brace {
-                        continue;
-                    }
-                    let labels_inner = &line[open_brace + 1..close_brace];
-                    let all_labels_match = label_filters
-                        .iter()
-                        .all(|flt| labels_inner.split(',').any(|entry| entry.trim() == *flt));
+                    let all_labels_match = label_filters.iter().all(|flt| {
+                        let found_val = line_labels
+                            .iter()
+                            .find(|(k, _, _)| k == &flt.key)
+                            .map(|(_, v, _)| v.as_str());
+                        if flt.negated {
+                            found_val != Some(flt.value.as_str())
+                        } else {
+                            found_val == Some(flt.value.as_str())
+                        }
+                    });
                     if !all_labels_match {
                         continue;
                     }
                 }
-                // Parse value token after optional `{labels}`
-                let value_part = if let Some(brace_end) = line.rfind('}') {
-                    line[brace_end + 1..].trim()
-                } else {
-                    line[want_name.len()..].trim()
-                };
+
                 if let Some(num_tok) = value_part.split_whitespace().next() {
                     if let Ok(v) = num_tok.parse::<f64>() {
                         if v.is_finite() {
@@ -353,24 +571,93 @@ pub fn decode_http_response(raw: &[u8]) -> Result<String, String> {
     }
 }
 
-/// Perform a lightweight HTTP/HTTPS `GET` for an external sensor endpoint.
+fn sanitize_header_value(s: &str) -> String {
+    s.replace(['\r', '\n'], " ")
+}
+
+fn escape_curl_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build a `curl --config -` stdin script for HTTPS external sensor polling.
+/// URLs and optional auth headers travel strictly via stdin (never on `argv`).
+pub fn build_curl_sensor_stdin_config(
+    url: &str,
+    timeout_seconds: u64,
+    auth_header: Option<&str>,
+    token: Option<&SecretString>,
+    insecure_tls: bool,
+) -> String {
+    let mut script = String::new();
+    script.push_str("silent\n");
+    script.push_str("show-error\n");
+    script.push_str("fail\n");
+    script.push_str("location\n");
+    script.push_str(&format!("max-time = {}\n", timeout_seconds.max(1)));
+    script.push_str(&format!("max-filesize = {MAX_EXTERNAL_HTTP_BYTES}\n"));
+    if insecure_tls {
+        script.push_str("insecure\n");
+    }
+    script.push_str(&format!("url = \"{}\"\n", escape_curl_quoted(url)));
+    script.push_str(&format!(
+        "header = \"User-Agent: dmfc-sensor/{}\"\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    script.push_str("header = \"Accept-Encoding: identity\"\n");
+    if let Some(tok) = token {
+        let hdr_name = auth_header.unwrap_or("Authorization");
+        script.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            escape_curl_quoted(hdr_name),
+            escape_curl_quoted(&sanitize_header_value(tok.expose()))
+        ));
+    }
+    script
+}
+
+/// Perform a lightweight HTTP/HTTPS `GET` for an external sensor endpoint (no auth, strict TLS).
 pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String> {
+    fetch_url_body_with_options(url, timeout_seconds, None, None, false)
+}
+
+/// Perform a lightweight HTTP/HTTPS `GET` for an external sensor endpoint with optional auth
+/// header (`Authorization` or custom) and optional `insecure_tls` for self-signed LAN HTTPS.
+pub fn fetch_url_body_with_options(
+    url: &str,
+    timeout_seconds: u64,
+    auth_header: Option<&str>,
+    token: Option<&SecretString>,
+    insecure_tls: bool,
+) -> Result<String, String> {
     let (scheme, host, port, path) = parse_url(url, "external_sensor.url", true, "/")?;
     let timeout = Duration::from_secs(timeout_seconds.max(1));
 
     if scheme == "https" {
-        let child = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--max-time",
-                &timeout_seconds.max(1).to_string(),
-                url,
-            ])
-            .stdin(Stdio::null())
+        let stdin_cfg =
+            build_curl_sensor_stdin_config(url, timeout_seconds, auth_header, token, insecure_tls);
+        let mut child = Command::new("curl")
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn curl for HTTPS sensor: {e}"))?;
+        if let Some(mut stdin_pipe) = child.stdin.take() {
+            stdin_pipe
+                .write_all(stdin_cfg.as_bytes())
+                .map_err(|e| format!("failed to write curl stdin config: {e}"))?;
+        }
         let output = child
             .wait_with_output()
             .map_err(|e| format!("curl wait failed: {e}"))?;
@@ -380,7 +667,12 @@ pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String>
                 output.status.code().unwrap_or(-1)
             ));
         }
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        let body_bytes = if output.stdout.len() > MAX_EXTERNAL_HTTP_BYTES {
+            &output.stdout[..MAX_EXTERNAL_HTTP_BYTES]
+        } else {
+            &output.stdout
+        };
+        return Ok(String::from_utf8_lossy(body_bytes).into_owned());
     }
 
     let socket_target = if host.contains(':') {
@@ -412,10 +704,18 @@ pub fn fetch_url_body(url: &str, timeout_seconds: u64) -> Result<String, String>
     } else {
         format!("{host}:{port}")
     };
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: dmfc-sensor/{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: dmfc-sensor/{}\r\nAccept-Encoding: identity\r\n",
         env!("CARGO_PKG_VERSION")
     );
+    if let Some(tok) = token {
+        let hdr_name = auth_header.unwrap_or("Authorization");
+        req.push_str(&format!(
+            "{hdr_name}: {}\r\n",
+            sanitize_header_value(tok.expose())
+        ));
+    }
+    req.push_str("Connection: close\r\n\r\n");
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("HTTP write failed: {e}"))?;
@@ -441,51 +741,147 @@ fn now_epoch() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HttpFetchKey {
+    url: String,
+    auth_header: Option<String>,
+    token: Option<String>,
+    insecure_tls: bool,
+}
+
+struct HttpSensorBinding {
+    server_name: String,
+    sensor_name: String,
+    format: ExternalSensorFormat,
+    metric: Option<String>,
+    json_path: Option<String>,
+}
+
+struct HttpFetchJob {
+    url: String,
+    auth_header: Option<String>,
+    token: Option<SecretString>,
+    insecure_tls: bool,
+    timeout_seconds: u64,
+    bindings: Vec<HttpSensorBinding>,
+}
+
 /// Spawn a lightweight background poller for all HTTP-sourced external sensors.
+/// Deduplicates identical endpoint fetches within each sweep and polls distinct endpoints
+/// concurrently so one slow/offline exporter never stalls other sensors.
 pub fn spawn_http_sensor_poller(
     targets: Vec<(String, ExternalSensorConfig)>,
     store: ExternalTempStore,
     poll_interval_seconds: u64,
     stop_flag: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
-    let http_targets: Vec<(String, ExternalSensorConfig)> = targets
-        .into_iter()
-        .filter(|(_, cfg)| matches!(cfg.source, ExternalSensorSource::Http { .. }))
-        .collect();
-    if http_targets.is_empty() {
+    let mut job_index: HashMap<HttpFetchKey, usize> = HashMap::new();
+    let mut jobs: Vec<HttpFetchJob> = Vec::new();
+
+    for (server_name, cfg) in targets {
+        if let ExternalSensorSource::Http {
+            url,
+            format,
+            metric,
+            json_path,
+            timeout_seconds,
+            auth_header,
+            token,
+            insecure_tls,
+        } = cfg.source
+        {
+            let key = HttpFetchKey {
+                url: url.clone(),
+                auth_header: auth_header.clone(),
+                token: token.as_ref().map(|t| t.expose().to_string()),
+                insecure_tls,
+            };
+            let binding = HttpSensorBinding {
+                server_name,
+                sensor_name: cfg.name,
+                format,
+                metric,
+                json_path,
+            };
+            if let Some(&idx) = job_index.get(&key) {
+                jobs[idx].timeout_seconds = jobs[idx].timeout_seconds.max(timeout_seconds);
+                jobs[idx].bindings.push(binding);
+            } else {
+                let idx = jobs.len();
+                job_index.insert(key, idx);
+                jobs.push(HttpFetchJob {
+                    url,
+                    auth_header,
+                    token,
+                    insecure_tls,
+                    timeout_seconds,
+                    bindings: vec![binding],
+                });
+            }
+        }
+    }
+
+    if jobs.is_empty() {
         return None;
     }
 
     let interval = Duration::from_secs(poll_interval_seconds.clamp(5, 60));
     let handle = thread::spawn(move || {
         while !stop_flag.load(Ordering::SeqCst) {
-            for (server_name, cfg) in &http_targets {
-                if stop_flag.load(Ordering::SeqCst) {
-                    break;
-                }
-                if let ExternalSensorSource::Http {
-                    ref url,
-                    format,
-                    ref metric,
-                    ref json_path,
-                    timeout_seconds,
-                } = cfg.source
-                {
-                    match fetch_url_body(url, timeout_seconds).and_then(|body| {
-                        parse_external_temp(&body, format, metric.as_deref(), json_path.as_deref())
-                    }) {
-                        Ok(temp_c) => {
-                            store.record(server_name, &cfg.name, temp_c, now_epoch());
+            thread::scope(|s| {
+                for job in &jobs {
+                    let store_ref = &store;
+                    let stop_ref = &stop_flag;
+                    s.spawn(move || {
+                        if stop_ref.load(Ordering::SeqCst) {
+                            return;
                         }
-                        Err(err) => {
-                            log_line(&format!(
-                                "Warning: [{server_name}] external sensor '{}' poll failed ({err})",
-                                cfg.name
-                            ));
+                        match fetch_url_body_with_options(
+                            &job.url,
+                            job.timeout_seconds,
+                            job.auth_header.as_deref(),
+                            job.token.as_ref(),
+                            job.insecure_tls,
+                        ) {
+                            Ok(body) => {
+                                let ts = now_epoch();
+                                for b in &job.bindings {
+                                    match parse_external_temp(
+                                        &body,
+                                        b.format,
+                                        b.metric.as_deref(),
+                                        b.json_path.as_deref(),
+                                    ) {
+                                        Ok(temp_c) => {
+                                            store_ref.record(
+                                                &b.server_name,
+                                                &b.sensor_name,
+                                                temp_c,
+                                                ts,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            log_line(&format!(
+                                                "Warning: [{}] external sensor '{}' parse failed ({err})",
+                                                b.server_name, b.sensor_name
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                for b in &job.bindings {
+                                    log_line(&format!(
+                                        "Warning: [{}] external sensor '{}' poll failed ({err})",
+                                        b.server_name, b.sensor_name
+                                    ));
+                                }
+                            }
                         }
-                    }
+                    });
                 }
-            }
+            });
+
             let mut slept = Duration::ZERO;
             while slept < interval && !stop_flag.load(Ordering::SeqCst) {
                 let step = Duration::from_millis(250).min(interval - slept);

@@ -91,6 +91,12 @@ pub struct HistoryPoint {
     pub max_fan_rpm: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_watts: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_fan_pct: BTreeMap<String, u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_temp_c: BTreeMap<String, i32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub external_temps_c: BTreeMap<String, i32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -737,6 +743,30 @@ impl TelemetryState {
                         }
                     }
                 }
+                let mut zone_fan_pct = BTreeMap::new();
+                if let Some(Value::Object(map)) = obj.get("zone_fan_pct") {
+                    for (k, v) in map {
+                        if let Some(pct) = v.as_u64().filter(|&p| p <= 100) {
+                            zone_fan_pct.insert(k.clone(), pct as u8);
+                        }
+                    }
+                }
+                let mut zone_temp_c = BTreeMap::new();
+                if let Some(Value::Object(map)) = obj.get("zone_temp_c") {
+                    for (k, v) in map {
+                        if let Some(t) = v.as_i64() {
+                            zone_temp_c.insert(k.clone(), t as i32);
+                        }
+                    }
+                }
+                let mut external_temps_c = BTreeMap::new();
+                if let Some(Value::Object(map)) = obj.get("external_temps_c") {
+                    for (k, v) in map {
+                        if let Some(t) = v.as_i64() {
+                            external_temps_c.insert(k.clone(), t as i32);
+                        }
+                    }
+                }
 
                 let pt = HistoryPoint {
                     ts,
@@ -770,6 +800,9 @@ impl TelemetryState {
                         .get("power_watts")
                         .and_then(Value::as_u64)
                         .map(|v| v as u32),
+                    zone_fan_pct,
+                    zone_temp_c,
+                    external_temps_c,
                 };
 
                 self.servers[idx].push_history(pt);
@@ -837,6 +870,25 @@ impl TelemetryState {
             host.temp_slope_c_per_min = (tick.temp_slope_c_per_min * 100.0).round() / 100.0;
             host.inlet_boost_active = tick.inlet_boost_active;
             host.exhaust_boost_active = tick.exhaust_boost_active;
+            let mut hist_zone_fan_pct = BTreeMap::new();
+            let mut hist_zone_temp_c = BTreeMap::new();
+            if tick.mode != "skip" && tick.mode != "monitor-only" {
+                for z in &tick.zones {
+                    hist_zone_fan_pct.insert(z.name.clone(), z.fan_pct);
+                    if let Some(t) = z.temp_c {
+                        hist_zone_temp_c.insert(z.name.clone(), t);
+                    }
+                }
+            }
+            let mut hist_external_temps_c = BTreeMap::new();
+            for ext in &tick.external_sensors {
+                if !ext.stale {
+                    if let Some(t) = ext.temp_c {
+                        hist_external_temps_c.insert(ext.name.clone(), t);
+                    }
+                }
+            }
+
             host.extra_sdr_temps_c = tick.extra_sdr_temps_c;
             host.external_sensors = tick.external_sensors;
             host.zones = tick.zones;
@@ -866,6 +918,9 @@ impl TelemetryState {
                 },
                 max_fan_rpm: tick.max_fan_rpm,
                 power_watts: tick.power_watts,
+                zone_fan_pct: hist_zone_fan_pct,
+                zone_temp_c: hist_zone_temp_c,
+                external_temps_c: hist_external_temps_c,
             });
             host.recompute_warnings();
             host.recompute_thermal_health_hints();
@@ -995,6 +1050,9 @@ impl TelemetryState {
                 band_index: None,
                 max_fan_rpm: None,
                 power_watts: None,
+                zone_fan_pct: BTreeMap::new(),
+                zone_temp_c: BTreeMap::new(),
+                external_temps_c: BTreeMap::new(),
             });
             host.recompute_warnings();
         }
@@ -1302,7 +1360,7 @@ impl TelemetryState {
         ));
 
         out.push_str(
-            "# HELP dmfc_server_cpu_temp_celsius Max CPU-zone temperature reported by iDRAC.\n",
+            "# HELP dmfc_server_cpu_temp_celsius Max CPU-zone temperature reported by BMC/iDRAC.\n",
         );
         out.push_str("# TYPE dmfc_server_cpu_temp_celsius gauge\n");
         for host in &self.servers {
@@ -1314,7 +1372,7 @@ impl TelemetryState {
             }
         }
 
-        out.push_str("# HELP dmfc_server_cpu_sensor_temp_celsius Individual CPU socket/sensor temperature reported by iDRAC.\n");
+        out.push_str("# HELP dmfc_server_cpu_sensor_temp_celsius Individual CPU socket/sensor temperature reported by BMC/iDRAC.\n");
         out.push_str("# TYPE dmfc_server_cpu_sensor_temp_celsius gauge\n");
         for host in &self.servers {
             let srv_label = prom_escape(&host.name);
@@ -1338,7 +1396,7 @@ impl TelemetryState {
         }
 
         out.push_str(
-            "# HELP dmfc_server_inlet_temp_celsius Inlet/ambient temperature reported by iDRAC.\n",
+            "# HELP dmfc_server_inlet_temp_celsius Inlet/ambient temperature reported by BMC/iDRAC.\n",
         );
         out.push_str("# TYPE dmfc_server_inlet_temp_celsius gauge\n");
         for host in &self.servers {
@@ -1351,7 +1409,7 @@ impl TelemetryState {
         }
 
         out.push_str(
-            "# HELP dmfc_server_exhaust_temp_celsius Exhaust temperature reported by iDRAC.\n",
+            "# HELP dmfc_server_exhaust_temp_celsius Exhaust temperature reported by BMC/iDRAC.\n",
         );
         out.push_str("# TYPE dmfc_server_exhaust_temp_celsius gauge\n");
         for host in &self.servers {
@@ -1398,7 +1456,9 @@ impl TelemetryState {
             }
         }
 
-        out.push_str("# HELP dmfc_server_max_fan_rpm Maximum chassis fan RPM reported by iDRAC.\n");
+        out.push_str(
+            "# HELP dmfc_server_max_fan_rpm Maximum chassis fan RPM reported by BMC/iDRAC.\n",
+        );
         out.push_str("# TYPE dmfc_server_max_fan_rpm gauge\n");
         for host in &self.servers {
             if let Some(rpm) = host.max_fan_rpm {
@@ -1409,7 +1469,9 @@ impl TelemetryState {
             }
         }
 
-        out.push_str("# HELP dmfc_server_fan_rpm Individual chassis fan RPM reported by iDRAC.\n");
+        out.push_str(
+            "# HELP dmfc_server_fan_rpm Individual chassis fan RPM reported by BMC/iDRAC.\n",
+        );
         out.push_str("# TYPE dmfc_server_fan_rpm gauge\n");
         for host in &self.servers {
             let srv_label = prom_escape(&host.name);

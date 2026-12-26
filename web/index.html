@@ -1771,6 +1771,7 @@ summary:focus-visible,
         <div class="modal-tabs">
           <button type="button" class="btn btn-sm btn-primary" id="set-tab-servers">Managed Servers</button>
           <button type="button" class="btn btn-sm" id="set-tab-global">Global &amp; Security</button>
+          <button type="button" class="btn btn-sm" id="set-tab-json">Advanced JSON &amp; Backup</button>
         </div>
 
         <!-- Servers Sub-View -->
@@ -1970,6 +1971,21 @@ summary:focus-visible,
               <button type="button" class="btn" id="btn-ch-pw">Update Admin Password</button>
             </div>
           </div>
+        </div>
+
+        <!-- Advanced JSON Editor & Redacted Backup Sub-View -->
+        <div id="set-pane-json" style="display:none;flex-direction:column;gap:12px">
+          <div class="privacy-note">
+            <strong>Write-Only Secret Protection:</strong> Edit full <code>servers.json</code> options (<code>fan_zones</code>, <code>external_sensors</code>, <code>schedules</code>, <code>pid</code>, <code>webhooks</code>, <code>mqtt</code>) live in your browser. Inline passwords/tokens are redacted as <code>__REDACTED__</code> and restored only when target hosts/URLs stay unchanged; managed <code>.secrets/</code> files are never exported in backups.
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" id="btn-raw-reload">Reload from Disk</button>
+            <button type="button" class="btn btn-sm" id="btn-raw-validate">Validate Config</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btn-raw-save">Save &amp; Live Reload</button>
+            <button type="button" class="btn btn-sm" id="btn-raw-download">Download Redacted Backup</button>
+          </div>
+          <div class="alert-row info" id="raw-json-msg" style="display:none"></div>
+          <textarea class="input" id="raw-json-editor" spellcheck="false" rows="16" style="font-family:var(--font-mono);font-size:0.78rem;line-height:1.45;resize:vertical;min-height:280px" placeholder="Loading redacted servers.json..."></textarea>
         </div>
       </div>
     </div>
@@ -2541,6 +2557,45 @@ summary:focus-visible,
       </svg>`;
   }
 
+  const EXT_SERIES_COLORS = ["#f472b6", "#2dd4bf", "#fb923c", "#a3e635"];
+  const ZONE_SERIES_COLORS = ["#c084fc", "#38bdf8", "#fb7185", "#34d399"];
+
+  function extractHistorySeriesKeys(validPoints) {
+    const extKeys = [];
+    const zoneKeys = [];
+    const extSeen = new Set();
+    const zoneSeen = new Set();
+    for (const p of validPoints) {
+      for (const k of Object.keys(p.external_temps_c || {})) {
+        if (!extSeen.has(k) && extKeys.length < 4) { extSeen.add(k); extKeys.push(k); }
+      }
+      for (const k of Object.keys(p.zone_fan_pct || {})) {
+        if (!zoneSeen.has(k) && zoneKeys.length < 4) { zoneSeen.add(k); zoneKeys.push(k); }
+      }
+    }
+    return { extKeys, zoneKeys };
+  }
+
+  function renderHistoryLegendHtml(points, monitorOnly = false) {
+    const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
+    const { extKeys, zoneKeys } = extractHistorySeriesKeys(valid);
+    const items = [
+      `<span><span class="legend-dot" style="background:var(--accent)"></span>CPU</span>`,
+      `<span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>`,
+      `<span><span class="legend-dot" style="background:var(--warn)"></span>Exhaust</span>`,
+      `<span><span class="legend-dot" style="background:var(--purple)"></span>${monitorOnly ? "Max RPM" : "Fan %"}</span>`,
+    ];
+    extKeys.forEach((k, i) => {
+      items.push(`<span><span class="legend-dot" style="background:${EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length]}"></span>${esc(k)}</span>`);
+    });
+    if (!monitorOnly && zoneKeys.length >= 2) {
+      zoneKeys.forEach((k, i) => {
+        items.push(`<span><span class="legend-dot" style="background:${ZONE_SERIES_COLORS[i % ZONE_SERIES_COLORS.length]}"></span>${esc(k)} %</span>`);
+      });
+    }
+    return items.join("");
+  }
+
   function renderHistorySvgInner(points, monitorOnly = false, containerWidth = 0) {
     const W = Math.max(240, Math.round(containerWidth || (monitorOnly ? 600 : 340)));
     const H = 168, padL = 34, padR = monitorOnly ? 38 : 34, padT = 14, padB = 26;
@@ -2551,7 +2606,14 @@ summary:focus-visible,
       return `<div class="empty-note" style="height:168px;display:grid;place-items:center">Collecting history points (${valid.length} sample${valid.length === 1 ? "" : "s"})...</div>`;
     }
 
-    const temps = valid.flatMap(p => [p.cpu_temp_c, p.inlet_temp_c, p.exhaust_temp_c].filter(v => v != null));
+    const { extKeys, zoneKeys } = extractHistorySeriesKeys(valid);
+    const temps = valid.flatMap(p => {
+      const base = [p.cpu_temp_c, p.inlet_temp_c, p.exhaust_temp_c];
+      for (const k of extKeys) {
+        if (p.external_temps_c && p.external_temps_c[k] != null) base.push(p.external_temps_c[k]);
+      }
+      return base.filter(v => v != null);
+    });
     const minT = Math.min(20, Math.floor((Math.min(...temps, 30) - 5) / 5) * 5);
     const maxT = Math.max(80, Math.ceil((Math.max(...temps, 70) + 5) / 5) * 5);
     const xIdx = i => padL + (i / (valid.length - 1)) * plotW;
@@ -2583,6 +2645,18 @@ summary:focus-visible,
     const rightPath = monitorOnly
       ? buildPath(p => p.max_fan_rpm, yR)
       : buildPath(p => p.fan_pct, yP);
+    const extPaths = extKeys.map((k, i) => ({
+      key: k,
+      color: EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length],
+      d: buildPath(p => (p.external_temps_c && p.external_temps_c[k] != null ? p.external_temps_c[k] : null), yT),
+    })).filter(s => s.d);
+    const zonePaths = (!monitorOnly && zoneKeys.length >= 2)
+      ? zoneKeys.map((k, i) => ({
+          key: k,
+          color: ZONE_SERIES_COLORS[i % ZONE_SERIES_COLORS.length],
+          d: buildPath(p => (p.zone_fan_pct && p.zone_fan_pct[k] != null ? p.zone_fan_pct[k] : null), yP),
+        })).filter(s => s.d)
+      : [];
     const firstTime = (valid[0].ts || "").slice(11, 16);
     const midTime = (valid[Math.floor(valid.length / 2)].ts || "").slice(11, 16);
     const lastTime = (valid[valid.length - 1].ts || "").slice(11, 16);
@@ -2610,6 +2684,8 @@ summary:focus-visible,
         <text x="${W - padR}" y="${H - 7}" text-anchor="end" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${esc(lastTime)}</text>
         ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
         ${exhaustPath ? `<path d="${exhaustPath}" fill="none" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="2 3" opacity="0.8"/>` : ""}
+        ${extPaths.map(s => `<path data-ext-series="${esc(s.key)}" d="${s.d}" fill="none" stroke="${s.color}" stroke-width="1.5" stroke-dasharray="4 2" opacity="0.9"/>`).join("")}
+        ${zonePaths.map(s => `<path data-zone-series="${esc(s.key)}" d="${s.d}" fill="none" stroke="${s.color}" stroke-width="1.4" stroke-dasharray="5 2" opacity="0.85"/>`).join("")}
         ${rightPath ? `<path d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
         ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
         <line class="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" style="display:none"/>
@@ -2659,7 +2735,7 @@ summary:focus-visible,
         <div class="panel-box">
           <div class="panel-title">
             <span data-slot="hist-title">History</span>
-            <span class="chart-legend">
+            <span class="chart-legend" data-slot="hist-legend">
               <span><span class="legend-dot" style="background:var(--accent)"></span>CPU</span>
               <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
               <span><span class="legend-dot" style="background:var(--warn)"></span>Exhaust</span>
@@ -2830,11 +2906,18 @@ summary:focus-visible,
         const cpuTip = p.cpu_temp_c != null
           ? `<span class="tip-item"><span class="legend-dot" style="background:var(--accent);margin:0"></span>CPU ${fmtTemp(p.cpu_temp_c)}${sockEntries.length >= 2 ? ` (${sockEntries.map(([k, v]) => `${esc(k)} ${fmtTemp(v, false)}`).join("/")})` : ""}</span>`
           : null;
+        const extEntries = Object.entries(p.external_temps_c || {});
+        const zoneEntries = Object.entries(p.zone_fan_pct || {});
         const items = [
           cpuTip,
           p.inlet_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--ok);margin:0"></span>Inlet ${fmtTemp(p.inlet_temp_c)}</span>` : null,
           p.exhaust_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--warn);margin:0"></span>Exh ${fmtTemp(p.exhaust_temp_c)}</span>` : null,
+          ...extEntries.map(([k, v], i) => `<span class="tip-item"><span class="legend-dot" style="background:${EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length]};margin:0"></span>${esc(k)} ${fmtTemp(v)}</span>`),
           p.fan_pct != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--purple);margin:0"></span>Fan ${p.fan_pct}%</span>` : null,
+          ...zoneEntries.map(([k, v], i) => {
+            const zt = p.zone_temp_c && p.zone_temp_c[k] != null ? ` (${fmtTemp(p.zone_temp_c[k])})` : "";
+            return `<span class="tip-item"><span class="legend-dot" style="background:${ZONE_SERIES_COLORS[i % ZONE_SERIES_COLORS.length]};margin:0"></span>${esc(k)} ${v}%${zt}</span>`;
+          }),
           p.max_fan_rpm != null ? `<span class="tip-item">RPM ${p.max_fan_rpm.toLocaleString()}</span>` : null,
           p.power_watts != null ? `<span class="tip-item">${p.power_watts}W</span>` : null,
         ].filter(Boolean).join("");
@@ -3138,8 +3221,11 @@ summary:focus-visible,
     }
     const histTitle = article.querySelector('[data-slot="hist-title"]');
     if (histTitle) histTitle.textContent = `History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})`;
+    const histPts = historyCache[server.index] || [];
+    const histLegend = article.querySelector('[data-slot="hist-legend"]');
+    if (histLegend) histLegend.innerHTML = renderHistoryLegendHtml(histPts, isMonitorOnly);
     const histSvg = article.querySelector('[data-slot="hist-svg"]');
-    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(historyCache[server.index] || [], isMonitorOnly, histSvg.clientWidth);
+    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(histPts, isMonitorOnly, histSvg.clientWidth);
   }
 
   function renderFleetTable(data) {
@@ -4306,17 +4392,98 @@ summary:focus-visible,
     closeModalEl(settingsModal);
   });
 
-  document.getElementById("set-tab-servers")?.addEventListener("click", () => {
-    document.getElementById("set-tab-servers").classList.add("btn-primary");
-    document.getElementById("set-tab-global").classList.remove("btn-primary");
-    document.getElementById("set-pane-servers").style.display = "flex";
-    document.getElementById("set-pane-global").style.display = "none";
+  function switchSettingsTab(tab) {
+    ["servers", "global", "json"].forEach(name => {
+      const btn = document.getElementById(`set-tab-${name}`);
+      const pane = document.getElementById(`set-pane-${name}`);
+      if (btn) btn.classList.toggle("btn-primary", name === tab);
+      if (pane) pane.style.display = name === tab ? "flex" : "none";
+    });
+  }
+
+  function setRawJsonMsg(kind, text) {
+    const el = document.getElementById("raw-json-msg");
+    if (!el) return;
+    if (!text) { el.style.display = "none"; el.textContent = ""; return; }
+    el.className = `alert-row ${kind}`;
+    el.textContent = text;
+    el.style.display = "flex";
+  }
+
+  async function loadRawJsonEditor() {
+    setRawJsonMsg("", "");
+    const editor = document.getElementById("raw-json-editor");
+    if (!editor) return;
+    editor.value = "Loading redacted servers.json...";
+    try {
+      const res = await apiJson("api/settings/raw");
+      editor.value = res.raw_json || "{}";
+      document.getElementById("set-status").textContent = "Loaded redacted servers.json";
+    } catch (err) {
+      editor.value = "";
+      setRawJsonMsg("crit", err.message);
+    }
+  }
+
+  document.getElementById("set-tab-servers")?.addEventListener("click", () => switchSettingsTab("servers"));
+  document.getElementById("set-tab-global")?.addEventListener("click", () => switchSettingsTab("global"));
+  document.getElementById("set-tab-json")?.addEventListener("click", () => {
+    switchSettingsTab("json");
+    loadRawJsonEditor();
   });
-  document.getElementById("set-tab-global")?.addEventListener("click", () => {
-    document.getElementById("set-tab-global").classList.add("btn-primary");
-    document.getElementById("set-tab-servers").classList.remove("btn-primary");
-    document.getElementById("set-pane-global").style.display = "flex";
-    document.getElementById("set-pane-servers").style.display = "none";
+
+  document.getElementById("btn-raw-reload")?.addEventListener("click", loadRawJsonEditor);
+
+  document.getElementById("btn-raw-validate")?.addEventListener("click", async () => {
+    setSettingsError("");
+    setRawJsonMsg("info", "Validating configuration...");
+    try {
+      const raw_json = document.getElementById("raw-json-editor")?.value || "";
+      const res = await apiJson("api/settings/raw/validate", "POST", { raw_json });
+      setRawJsonMsg("info", `OK: ${res.message || "Configuration valid."}`);
+      document.getElementById("set-status").textContent = res.message || "Config valid";
+    } catch (err) {
+      setRawJsonMsg("crit", err.message);
+    }
+  });
+
+  document.getElementById("btn-raw-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    setRawJsonMsg("info", "Validating & saving servers.json...");
+    try {
+      const raw_json = document.getElementById("raw-json-editor")?.value || "";
+      const res = await apiJson("api/settings/raw", "PUT", { raw_json });
+      settingsCache = res.settings;
+      if (res.raw_json) document.getElementById("raw-json-editor").value = res.raw_json;
+      renderSettingsServers();
+      document.getElementById("gl-loop").value = settingsCache.loop_interval_seconds;
+      document.getElementById("gl-timeout").value = settingsCache.command_timeout_seconds;
+      document.getElementById("gl-watch").value = settingsCache.config_watch_seconds;
+      setRawJsonMsg("info", "Saved servers.json and triggered live worker reload.");
+      document.getElementById("set-status").textContent = "Saved raw JSON — live reload triggered.";
+    } catch (err) {
+      setRawJsonMsg("crit", err.message);
+    }
+  });
+
+  document.getElementById("btn-raw-download")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const res = await apiJson("api/settings/raw");
+      const content = (res.raw_json || "{}") + "\n";
+      const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "servers.backup.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setRawJsonMsg("info", "Downloaded redacted backup (servers.backup.json; .secrets/ excluded).");
+    } catch (err) {
+      setRawJsonMsg("crit", err.message);
+    }
   });
 
   document.getElementById("btn-set-new-srv")?.addEventListener("click", () => openServerEditor(null));

@@ -584,6 +584,10 @@ pub fn build_server_discovery_messages_for_vendor(
     if cfg.allow_control && !monitor_only {
         let topic = format!("{}/select/{}/profile/config", cfg.discovery_prefix, node_id);
         let cmd_topic = server_profile_command_topic(cfg, server_name);
+        let auto_label = match vendor {
+            BmcVendor::Supermicro => "BMC Auto",
+            BmcVendor::Dell => "Dell Auto",
+        };
         let payload = json!({
             "name": "Fan Profile",
             "has_entity_name": true,
@@ -591,7 +595,7 @@ pub fn build_server_discovery_messages_for_vendor(
             "state_topic": state_topic,
             "value_template": "{{ value_json.profile }}",
             "command_topic": cmd_topic,
-            "options": ["Normal", "Quiet", "Turbo", "Dell Auto"],
+            "options": ["Normal", "Quiet", "Turbo", auto_label],
             "icon": "mdi:fan-auto",
             "availability_topic": avail_topic,
             "payload_available": "online",
@@ -599,6 +603,71 @@ pub fn build_server_discovery_messages_for_vendor(
             "device": device,
         });
         messages.push((topic, payload.to_string()));
+    }
+
+    messages
+}
+
+/// Build Home Assistant MQTT Auto-Discovery messages for one configured fan zone
+/// (Fan Duty `%` for all zones, plus driving Temperature `°C` for independent zones).
+pub fn build_zone_discovery_messages_for_vendor(
+    cfg: &MqttConfig,
+    server_name: &str,
+    zone_name: &str,
+    independent: bool,
+    vendor: BmcVendor,
+) -> Vec<(String, String)> {
+    let srv_slug = slugify(server_name);
+    let zone_slug = slugify(zone_name);
+    let node_id = format!("dmfc_{srv_slug}");
+    let state_topic = server_state_topic(cfg, server_name);
+    let avail_topic = availability_topic(cfg);
+    let device = device_object_for_vendor(server_name, &srv_slug, vendor);
+
+    let mut messages = Vec::with_capacity(if independent { 2 } else { 1 });
+
+    let duty_obj_id = format!("zone_{zone_slug}_duty");
+    let duty_topic = format!(
+        "{}/sensor/{}/{}/config",
+        cfg.discovery_prefix, node_id, duty_obj_id
+    );
+    let duty_payload = json!({
+        "name": format!("{zone_name} Fan Duty"),
+        "has_entity_name": true,
+        "unique_id": format!("{node_id}_{duty_obj_id}"),
+        "state_topic": state_topic,
+        "value_template": format!("{{{{ value_json.zones.{zone_slug}.fan_pct | default(none) if value_json.zones is mapping and value_json.zones.{zone_slug} is mapping else none }}}}"),
+        "unit_of_measurement": "%",
+        "state_class": "measurement",
+        "icon": "mdi:fan",
+        "availability_topic": avail_topic,
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": device,
+    });
+    messages.push((duty_topic, duty_payload.to_string()));
+
+    if independent {
+        let temp_obj_id = format!("zone_{zone_slug}_temp");
+        let temp_topic = format!(
+            "{}/sensor/{}/{}/config",
+            cfg.discovery_prefix, node_id, temp_obj_id
+        );
+        let temp_payload = json!({
+            "name": format!("{zone_name} Temperature"),
+            "has_entity_name": true,
+            "unique_id": format!("{node_id}_{temp_obj_id}"),
+            "state_topic": state_topic,
+            "value_template": format!("{{{{ value_json.zones.{zone_slug}.temp_c | default(none) if value_json.zones is mapping and value_json.zones.{zone_slug} is mapping else none }}}}"),
+            "unit_of_measurement": "°C",
+            "device_class": "temperature",
+            "state_class": "measurement",
+            "availability_topic": avail_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device,
+        });
+        messages.push((temp_topic, temp_payload.to_string()));
     }
 
     messages
@@ -650,6 +719,7 @@ enum MqttUpdate {
         server_name: String,
         state_json: String,
         fan_names: Vec<String>,
+        zones: Vec<(String, bool)>,
     },
     Error {
         server_name: String,
@@ -696,7 +766,9 @@ impl MqttPublisher {
         };
 
         let mut zones_map = serde_json::Map::new();
+        let mut zone_metas = Vec::with_capacity(snapshot.zones.len());
         for z in &snapshot.zones {
+            zone_metas.push((z.name.clone(), z.independent));
             zones_map.insert(
                 slugify(&z.name),
                 json!({
@@ -743,6 +815,7 @@ impl MqttPublisher {
             server_name: server_name.to_string(),
             state_json: payload.to_string(),
             fan_names,
+            zones: zone_metas,
         });
     }
 
@@ -977,6 +1050,15 @@ pub fn spawn_mqtt_client_full(
         }
     }
 
+    // Pre-seed known fan_zones from config so HA auto-discovers zone entities immediately on connect.
+    let mut initial_zones: HashMap<String, HashMap<String, bool>> = HashMap::new();
+    for srv in &servers {
+        let entry = initial_zones.entry(srv.name.clone()).or_default();
+        for z in &srv.fan_zones {
+            entry.insert(z.display_name(), z.is_independent());
+        }
+    }
+
     let birth_topic = ha_birth_topic(&cfg);
     let mut sub_topics: Vec<String> = ext_topic_map
         .keys()
@@ -992,6 +1074,7 @@ pub fn spawn_mqtt_client_full(
         cfg: &MqttConfig,
         server_metas: &[ServerMeta],
         discovered_fans: &HashMap<String, HashSet<String>>,
+        discovered_zones: &HashMap<String, HashMap<String, bool>>,
         latest_state_by_server: &HashMap<String, String>,
     ) -> bool {
         if sess
@@ -1027,6 +1110,21 @@ pub fn spawn_mqtt_client_full(
                     }
                 }
             }
+            if let Some(zones) = discovered_zones.get(&meta.name) {
+                for (zone_name, &independent) in zones {
+                    for (topic, payload) in build_zone_discovery_messages_for_vendor(
+                        cfg,
+                        &meta.name,
+                        zone_name,
+                        independent,
+                        meta.bmc_vendor,
+                    ) {
+                        if sess.publish(&topic, &payload, true).is_err() {
+                            return false;
+                        }
+                    }
+                }
+            }
             if let Some(state_json) = latest_state_by_server.get(&meta.name) {
                 if sess
                     .publish(&server_state_topic(cfg, &meta.name), state_json, true)
@@ -1047,6 +1145,7 @@ pub fn spawn_mqtt_client_full(
 
         let mut latest_state_by_server: HashMap<String, String> = HashMap::new();
         let mut discovered_fans: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut discovered_zones: HashMap<String, HashMap<String, bool>> = initial_zones;
 
         while !stop_flag.load(Ordering::SeqCst) {
             if session.is_none() && Instant::now() >= next_retry {
@@ -1073,6 +1172,7 @@ pub fn spawn_mqtt_client_full(
                                 &cfg,
                                 &server_metas,
                                 &discovered_fans,
+                                &discovered_zones,
                                 &latest_state_by_server,
                             );
                         }
@@ -1120,6 +1220,7 @@ pub fn spawn_mqtt_client_full(
                                     &cfg,
                                     &server_metas,
                                     &discovered_fans,
+                                    &discovered_zones,
                                     &latest_state_by_server,
                                 ) {
                                     drop_session = true;
@@ -1159,9 +1260,13 @@ pub fn spawn_mqtt_client_full(
                                                 now,
                                                 "mqtt-ha",
                                             );
+                                            let vendor = vendor_by_server
+                                                .get(srv_name)
+                                                .copied()
+                                                .unwrap_or(BmcVendor::Dell);
+                                            let profile_label = mode.as_label_for_vendor(vendor);
                                             log_line(&format!(
-                                                "[{srv_name}] MQTT profile override set to '{}' (TTL {}m)",
-                                                mode.as_label(),
+                                                "[{srv_name}] MQTT profile override set to '{profile_label}' (TTL {}m)",
                                                 override_ttl_minutes
                                             ));
                                             // Immediately reflect the new profile in retained state so HA's
@@ -1175,7 +1280,7 @@ pub fn spawn_mqtt_client_full(
                                                     if let Some(obj) = parsed.as_object_mut() {
                                                         obj.insert(
                                                             "profile".into(),
-                                                            Value::from(mode.as_label()),
+                                                            Value::from(profile_label),
                                                         );
                                                         let updated = parsed.to_string();
                                                         latest_state_by_server.insert(
@@ -1224,12 +1329,13 @@ pub fn spawn_mqtt_client_full(
 
             match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(update) => {
-                    let (server_name, state_json, fan_names) = match update {
+                    let (server_name, mut state_json, fan_names, zones) = match update {
                         MqttUpdate::Tick {
                             server_name,
                             state_json,
                             fan_names,
-                        } => (server_name, state_json, fan_names),
+                            zones,
+                        } => (server_name, state_json, fan_names, zones),
                         MqttUpdate::Error { server_name } => {
                             let err_json = json!({
                                 "cpu_temp_c": null,
@@ -1253,11 +1359,27 @@ pub fn spawn_mqtt_client_full(
                                 "chassis_power": null,
                                 "chassis_power_on": null,
                                 "fans": {},
+                                "zones": {},
                             })
                             .to_string();
-                            (server_name, err_json, Vec::new())
+                            (server_name, err_json, Vec::new(), Vec::new())
                         }
                     };
+
+                    let vendor = vendor_by_server
+                        .get(&server_name)
+                        .copied()
+                        .unwrap_or(BmcVendor::Dell);
+                    if vendor == BmcVendor::Supermicro && state_json.contains("\"Dell Auto\"") {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(&state_json) {
+                            if parsed.get("profile").and_then(Value::as_str) == Some("Dell Auto") {
+                                if let Some(obj) = parsed.as_object_mut() {
+                                    obj.insert("profile".into(), Value::from("BMC Auto"));
+                                    state_json = parsed.to_string();
+                                }
+                            }
+                        }
+                    }
 
                     latest_state_by_server.insert(server_name.clone(), state_json.clone());
                     let entry = discovered_fans.entry(server_name.clone()).or_default();
@@ -1270,13 +1392,22 @@ pub fn spawn_mqtt_client_full(
                         }
                     }
 
+                    let zone_entry = discovered_zones.entry(server_name.clone()).or_default();
+                    let mut newly_discovered_zones = Vec::new();
+                    for (zone_name, independent) in zones {
+                        let changed = match zone_entry.get(&zone_name).copied() {
+                            Some(prev_ind) => prev_ind != independent,
+                            None => true,
+                        };
+                        if changed {
+                            zone_entry.insert(zone_name.clone(), independent);
+                            newly_discovered_zones.push((zone_name, independent));
+                        }
+                    }
+
                     if let Some(ref mut sess) = session {
                         let mut ok = true;
                         for fan_name in newly_discovered {
-                            let vendor = vendor_by_server
-                                .get(&server_name)
-                                .copied()
-                                .unwrap_or(BmcVendor::Dell);
                             let (topic, payload) = build_fan_discovery_message_for_vendor(
                                 &cfg,
                                 &server_name,
@@ -1286,6 +1417,25 @@ pub fn spawn_mqtt_client_full(
                             if sess.publish(&topic, &payload, true).is_err() {
                                 ok = false;
                                 break;
+                            }
+                        }
+                        if ok {
+                            for (zone_name, independent) in newly_discovered_zones {
+                                for (topic, payload) in build_zone_discovery_messages_for_vendor(
+                                    &cfg,
+                                    &server_name,
+                                    &zone_name,
+                                    independent,
+                                    vendor,
+                                ) {
+                                    if sess.publish(&topic, &payload, true).is_err() {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
                             }
                         }
                         if ok

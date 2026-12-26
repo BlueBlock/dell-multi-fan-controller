@@ -760,6 +760,38 @@ fn insert_cpu_temps(payload: &mut Map<String, Value>, cpu_temps_c: &BTreeMap<Str
     }
 }
 
+fn insert_zones_and_external_temps(
+    payload: &mut Map<String, Value>,
+    zones: &[ZoneStatusDto],
+    external_sensors: &[ExternalSensorStatus],
+) {
+    if !zones.is_empty() {
+        let mut fan_map = Map::with_capacity(zones.len());
+        let mut temp_map = Map::new();
+        for z in zones {
+            fan_map.insert(z.name.clone(), Value::from(z.fan_pct));
+            if let Some(t) = z.temp_c {
+                temp_map.insert(z.name.clone(), Value::from(t));
+            }
+        }
+        payload.insert("zone_fan_pct".into(), Value::Object(fan_map));
+        if !temp_map.is_empty() {
+            payload.insert("zone_temp_c".into(), Value::Object(temp_map));
+        }
+    }
+    let mut ext_map = Map::new();
+    for ext in external_sensors {
+        if !ext.stale {
+            if let Some(t) = ext.temp_c {
+                ext_map.insert(ext.name.clone(), Value::from(t));
+            }
+        }
+    }
+    if !ext_map.is_empty() {
+        payload.insert("external_temps_c".into(), Value::Object(ext_map));
+    }
+}
+
 fn evaluate_extra_sdr_sensors(
     server: &ServerConfig,
     all_temps: &[(String, i32)],
@@ -2210,6 +2242,7 @@ pub fn control_server_full<R: IpmiRunner>(
         }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+        insert_zones_and_external_temps(&mut payload, &zone_dtos, &ext_statuses);
         debug_logger.write_event(payload);
 
         let next = ServerState {
@@ -2329,8 +2362,10 @@ pub fn control_server_full<R: IpmiRunner>(
     if exhaust_boost_active {
         payload.insert("exhaust_boost".into(), Value::from(true));
     }
+    let hold_zone_dtos = build_all_zone_dtos(server, state.fan_pct, &zone_eval.dtos);
     insert_cpu_temps(&mut payload, &cpu_temps_c);
     insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+    insert_zones_and_external_temps(&mut payload, &hold_zone_dtos, &ext_statuses);
     debug_logger.write_event(payload);
 
     let next = ServerState {

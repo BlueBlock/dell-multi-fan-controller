@@ -7339,3 +7339,687 @@ smartctl_device_temperature{device=\"sda1\",temperature_type=\"current\"} 55
     .unwrap();
     assert_eq!(parsed, 44);
 }
+
+#[test]
+fn external_http_auth_headers_insecure_tls_json_wildcards_prom_negation_and_dedup() {
+    use dell_multi_fan_controller::config::{
+        ExternalSensorConfig, ExternalSensorFormat, ExternalSensorSource, SecretString,
+    };
+    use dell_multi_fan_controller::external::{
+        build_curl_sensor_stdin_config, fetch_url_body_with_options, parse_external_temp,
+        spawn_http_sensor_poller, ExternalTempStore,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    // 1. JSON array wildcard `[*]` max() and numeric index traversal
+    let scrutiny_like = r#"{
+        "disks": [
+            {"name": "sda", "temperature": 36},
+            {"name": "sdb", "temperature": 44.6},
+            {"name": "sdc", "temperature": null}
+        ]
+    }"#;
+    assert_eq!(
+        parse_external_temp(
+            scrutiny_like,
+            ExternalSensorFormat::Json,
+            None,
+            Some("disks[*].temperature")
+        )
+        .unwrap(),
+        45
+    );
+    assert_eq!(
+        parse_external_temp(
+            scrutiny_like,
+            ExternalSensorFormat::Json,
+            None,
+            Some("disks[0].temperature")
+        )
+        .unwrap(),
+        36
+    );
+    let top_array = r#"[{"temp": 41}, {"temp": 52}]"#;
+    assert_eq!(
+        parse_external_temp(
+            top_array,
+            ExternalSensorFormat::Json,
+            None,
+            Some("[*].temp")
+        )
+        .unwrap(),
+        52
+    );
+
+    // 2. Prometheus quoted commas + negative `!=` matcher
+    let prom_body = "\
+disk_temp{model=\"WD, Red\",type=\"current\",device=\"sda\"} 39
+disk_temp{model=\"WD, Red\",type=\"limit_max\",device=\"sda\"} 70
+disk_temp{model=\"Samsung\",type=\"current\",device=\"nvme0\"} 48
+";
+    assert_eq!(
+        parse_external_temp(
+            prom_body,
+            ExternalSensorFormat::Prometheus,
+            Some("disk_temp{type!=\"limit_max\",model=\"WD, Red\"}"),
+            None
+        )
+        .unwrap(),
+        39
+    );
+    assert_eq!(
+        parse_external_temp(
+            prom_body,
+            ExternalSensorFormat::Prometheus,
+            Some("disk_temp{type!=\"limit_max\"}"),
+            None
+        )
+        .unwrap(),
+        48
+    );
+
+    // 3. HTTPS curl stdin config carries auth header & insecure flag strictly over stdin
+    let tok = SecretString::new("Bearer super-secret-tok");
+    let stdin_cfg = build_curl_sensor_stdin_config(
+        "https://192.0.2.50/api/metrics",
+        8,
+        Some("X-API-Key"),
+        Some(&tok),
+        true,
+    );
+    assert!(stdin_cfg.contains("insecure\n"));
+    assert!(stdin_cfg.contains("header = \"X-API-Key: Bearer super-secret-tok\""));
+    assert!(stdin_cfg.contains("url = \"https://192.0.2.50/api/metrics\""));
+
+    // 4. Config parsing resolves token_env, auth_header, and insecure_tls
+    let cfg_json = json!({
+        "servers": [{
+            "name": "node-auth",
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "pw",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}],
+            "external_sensors": [{
+                "name": "truenas-hdd",
+                "url": "https://192.0.2.50/api/v2.0/reporting/get_data",
+                "format": "json",
+                "json_path": "disks[*].temp",
+                "auth_header": "Authorization",
+                "token_env": "EXT_TEST_TOK",
+                "insecure_tls": true
+            }]
+        }]
+    })
+    .to_string();
+    let (_ctrl, servers) = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &cfg_json,
+        "test.json",
+        |k| (k == "EXT_TEST_TOK").then(|| "Bearer my-token".to_string()),
+        true,
+    )
+    .unwrap();
+    match &servers[0].external_sensors[0].source {
+        ExternalSensorSource::Http {
+            auth_header,
+            token,
+            insecure_tls,
+            ..
+        } => {
+            assert_eq!(auth_header.as_deref(), Some("Authorization"));
+            assert_eq!(token.as_ref().unwrap().expose(), "Bearer my-token");
+            assert!(insecure_tls);
+        }
+        other => panic!("expected Http source, got {other:?}"),
+    }
+
+    // 5. Live HTTP fetch sends auth header + poller deduplicates 2 sensors on the same URL
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_auth_srv = Arc::clone(&saw_auth);
+    let srv_handle = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        listener.set_nonblocking(false).unwrap();
+        // Serve up to 2 connections (1 direct fetch + 1 deduplicated poller sweep)
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.contains("X-Sensor-Token: secret-42") {
+                saw_auth_srv.store(true, Ordering::SeqCst);
+            }
+            let body = "{\"hdd\": 39, \"nvme\": 47}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let url = format!("http://127.0.0.1:{port}/temps");
+    let direct_tok = SecretString::new("secret-42");
+    let direct_body =
+        fetch_url_body_with_options(&url, 3, Some("X-Sensor-Token"), Some(&direct_tok), false)
+            .unwrap();
+    assert!(direct_body.contains("\"nvme\": 47"));
+    assert!(saw_auth.load(Ordering::SeqCst));
+
+    let store = ExternalTempStore::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let poller = spawn_http_sensor_poller(
+        vec![
+            (
+                "srv-1".to_string(),
+                ExternalSensorConfig {
+                    name: "hdd".to_string(),
+                    source: ExternalSensorSource::Http {
+                        url: url.clone(),
+                        format: ExternalSensorFormat::Json,
+                        metric: None,
+                        json_path: Some("hdd".to_string()),
+                        timeout_seconds: 3,
+                        auth_header: Some("X-Sensor-Token".to_string()),
+                        token: Some(SecretString::new("secret-42")),
+                        insecure_tls: false,
+                    },
+                    stale_after_seconds: 120,
+                    stale_fan_pct: 40,
+                    fan_curve: vec![],
+                    emergency_threshold_c: None,
+                },
+            ),
+            (
+                "srv-1".to_string(),
+                ExternalSensorConfig {
+                    name: "nvme".to_string(),
+                    source: ExternalSensorSource::Http {
+                        url,
+                        format: ExternalSensorFormat::Json,
+                        metric: None,
+                        json_path: Some("nvme".to_string()),
+                        timeout_seconds: 3,
+                        auth_header: Some("X-Sensor-Token".to_string()),
+                        token: Some(SecretString::new("secret-42")),
+                        insecure_tls: false,
+                    },
+                    stale_after_seconds: 120,
+                    stale_fan_pct: 40,
+                    fan_curve: vec![],
+                    emergency_threshold_c: None,
+                },
+            ),
+        ],
+        store.clone(),
+        30,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    for _ in 0..40 {
+        if store.get("srv-1", "hdd").is_some() && store.get("srv-1", "nvme").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::SeqCst);
+    poller.join().unwrap();
+    srv_handle.join().unwrap();
+
+    assert_eq!(store.get("srv-1", "hdd").unwrap().temp_c, 39);
+    assert_eq!(store.get("srv-1", "nvme").unwrap().temp_c, 47);
+    // 1 direct fetch + 1 deduplicated fetch for BOTH sensors = 2 total HTTP requests.
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn mqtt_zone_auto_discovery_and_supermicro_bmc_auto_label() {
+    use dell_multi_fan_controller::config::{BmcVendor, MqttConfig};
+    use dell_multi_fan_controller::mqtt::{
+        build_server_discovery_messages_for_vendor, build_zone_discovery_messages_for_vendor,
+    };
+    use dell_multi_fan_controller::schedule::OverrideMode;
+
+    let mut mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: None,
+        password: None,
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-test".to_string(),
+        publish_individual_fans: true,
+        allow_control: true,
+    };
+
+    // Supermicro uses "BMC Auto" in select options; Dell preserves "Dell Auto".
+    let sm_msgs = build_server_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "sm-box",
+        false,
+        false,
+        BmcVendor::Supermicro,
+    );
+    let sm_profile = sm_msgs
+        .iter()
+        .find(|(t, _)| t.ends_with("/select/dmfc_sm_box/profile/config"))
+        .unwrap();
+    assert!(sm_profile.1.contains("\"BMC Auto\""));
+    assert!(!sm_profile.1.contains("\"Dell Auto\""));
+    assert_eq!(
+        OverrideMode::DellAuto.as_label_for_vendor(BmcVendor::Supermicro),
+        "BMC Auto"
+    );
+    assert_eq!(
+        OverrideMode::DellAuto.as_label_for_vendor(BmcVendor::Dell),
+        "Dell Auto"
+    );
+
+    let dell_msgs = build_server_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "r630",
+        false,
+        false,
+        BmcVendor::Dell,
+    );
+    let dell_profile = dell_msgs
+        .iter()
+        .find(|(t, _)| t.ends_with("/select/dmfc_r630/profile/config"))
+        .unwrap();
+    assert!(dell_profile.1.contains("\"Dell Auto\""));
+
+    // Independent zone publishes BOTH Fan Duty (%) and Temperature (°C) discovery sensors.
+    mqtt_cfg.allow_control = false;
+    let indep_msgs = build_zone_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "sm-box",
+        "Drive Bays",
+        true,
+        BmcVendor::Supermicro,
+    );
+    assert_eq!(indep_msgs.len(), 2);
+    assert!(indep_msgs[0]
+        .0
+        .ends_with("/sensor/dmfc_sm_box/zone_drive_bays_duty/config"));
+    assert!(indep_msgs[0]
+        .1
+        .contains("value_json.zones.drive_bays.fan_pct"));
+    assert!(indep_msgs[1]
+        .0
+        .ends_with("/sensor/dmfc_sm_box/zone_drive_bays_temp/config"));
+    assert!(indep_msgs[1]
+        .1
+        .contains("value_json.zones.drive_bays.temp_c"));
+    assert!(indep_msgs[1].1.contains("\"device_class\":\"temperature\""));
+
+    // Offset-only zone publishes Fan Duty (%) only.
+    let offset_msgs = build_zone_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "r630",
+        "PCIe Slot",
+        false,
+        BmcVendor::Dell,
+    );
+    assert_eq!(offset_msgs.len(), 1);
+    assert!(offset_msgs[0]
+        .0
+        .ends_with("/sensor/dmfc_r630/zone_pcie_slot_duty/config"));
+}
+
+#[test]
+fn history_point_records_and_seeds_zone_and_external_sensor_series() {
+    use dell_multi_fan_controller::external::ExternalSensorStatus;
+    use dell_multi_fan_controller::telemetry::{HostTickSnapshot, TelemetryState, ZoneStatusDto};
+
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1700000000.0, false);
+
+    tel.record_tick(
+        &srv.name,
+        HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "startup-init".to_string(),
+            cpu_temp_c: Some(54),
+            fan_pct: 30,
+            zones: vec![
+                ZoneStatusDto {
+                    fan_id: 0,
+                    name: "CPU".to_string(),
+                    independent: true,
+                    fan_pct: 30,
+                    temp_c: Some(54),
+                    stale: false,
+                    reason: "startup-init".to_string(),
+                    fans: vec!["FAN5".to_string()],
+                },
+                ZoneStatusDto {
+                    fan_id: 1,
+                    name: "Drive Bays".to_string(),
+                    independent: true,
+                    fan_pct: 45,
+                    temp_c: Some(41),
+                    stale: false,
+                    reason: "startup-init".to_string(),
+                    fans: vec!["FAN2".to_string()],
+                },
+            ],
+            external_sensors: vec![ExternalSensorStatus {
+                name: "hdd-max".to_string(),
+                temp_c: Some(41),
+                stale: false,
+                required_fan_pct: 45,
+                emergency: false,
+            }],
+            ..Default::default()
+        },
+        1700000030.0,
+    );
+
+    let hist = tel.history_json(0, 60, 1700000060.0).unwrap();
+    assert_eq!(hist["points"][0]["zone_fan_pct"]["Drive Bays"], 45);
+    assert_eq!(hist["points"][0]["zone_temp_c"]["Drive Bays"], 41);
+    assert_eq!(hist["points"][0]["external_temps_c"]["hdd-max"], 41);
+
+    // Verify JSONL pre-seeding restores zone_fan_pct, zone_temp_c, and external_temps_c.
+    let tmp = TempDir::new().unwrap();
+    let log_path = tmp.path().join("dmfc.jsonl");
+    fs::write(
+        &log_path,
+        format!(
+            "{}\n",
+            json!({
+                "ts": "2026-12-26 12:00:00",
+                "server": srv.name,
+                "mode": "static",
+                "reason": "hold band",
+                "temp_c": 52,
+                "fan_pct": 25,
+                "zone_fan_pct": {"CPU": 25, "Drive Bays": 42},
+                "zone_temp_c": {"CPU": 52, "Drive Bays": 40},
+                "external_temps_c": {"hdd-max": 40}
+            })
+        ),
+    )
+    .unwrap();
+
+    let mut seeded = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1700000000.0, false);
+    seeded.seed_from_jsonl_path(&log_path);
+    let seeded_pt = &seeded.servers[0].history[0];
+    assert_eq!(seeded_pt.zone_fan_pct.get("Drive Bays"), Some(&42));
+    assert_eq!(seeded_pt.zone_temp_c.get("Drive Bays"), Some(&40));
+    assert_eq!(seeded_pt.external_temps_c.get("hdd-max"), Some(&40));
+}
+
+#[test]
+fn settings_raw_json_editor_redacts_secrets_enforces_host_swap_and_blocks_untrusted_file_paths() {
+    use dell_multi_fan_controller::auth::AuthManager;
+    use dell_multi_fan_controller::settings::{SettingsStore, REDACTED_SECRET_SENTINEL};
+    use dell_multi_fan_controller::web::{route_request_full, HttpRequestMeta};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let secrets_dir = tmp.path().join(".secrets");
+    fs::create_dir_all(&secrets_dir).unwrap();
+    let secret_file = secrets_dir.join("r630");
+    fs::write(&secret_file, "file-secret-pw\n").unwrap();
+
+    let initial = json!({
+        "loop_interval_seconds": 30,
+        "command_timeout_seconds": 20,
+        "web_ui_control_token": "ctrl-secret-123",
+        "mqtt": {
+            "enabled": true,
+            "host": "192.0.2.50",
+            "port": 1883,
+            "username": "ha",
+            "password": "mqtt-inline-secret"
+        },
+        "webhooks": [{
+            "name": "ops",
+            "enabled": true,
+            "url": "http://192.0.2.60:8080/notify",
+            "format": "ntfy",
+            "token": "Bearer hook-secret"
+        }],
+        "servers": [
+            {
+                "name": "r630",
+                "enabled": true,
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "dmfc-fanctrl",
+                "idrac_password_file": secret_file.display().to_string(),
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 15}],
+                "external_sensors": [{
+                    "name": "gpu",
+                    "url": "http://192.0.2.70:9100/metrics",
+                    "format": "prometheus",
+                    "metric": "gpu_temp",
+                    "token": "Bearer ext-secret"
+                }]
+            },
+            {
+                "name": "r730",
+                "enabled": true,
+                "idrac_host": "192.0.2.11",
+                "idrac_username": "root",
+                "idrac_password": "inline-r730-secret",
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}]
+            }
+        ]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let store = SettingsStore::new(cfg_path.clone(), true);
+
+    // 1. Read redacted JSON never leaks ANY inline secret.
+    let redacted = store.read_redacted_raw_json().unwrap();
+    for leaked in [
+        "ctrl-secret-123",
+        "mqtt-inline-secret",
+        "hook-secret",
+        "ext-secret",
+        "inline-r730-secret",
+        "file-secret-pw",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "leaked secret '{leaked}' in redacted JSON"
+        );
+    }
+    assert!(redacted.contains(REDACTED_SECRET_SENTINEL));
+
+    // 2. Dry-run validate accepts unchanged redacted JSON + curve edit without modifying disk.
+    let mut edited: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+    edited["loop_interval_seconds"] = json!(45);
+    let val_res = store
+        .validate_raw_json(&serde_json::to_string_pretty(&edited).unwrap())
+        .unwrap();
+    assert!(val_res.valid);
+    assert_eq!(val_res.enabled_servers, 2);
+    // Disk still has original 30s interval after dry-run validate.
+    assert!(fs::read_to_string(&cfg_path).unwrap().contains("30"));
+
+    // 3. Host-Swap Guard rejects changing server host while reusing .secrets/r630.
+    let mut swap_file = edited.clone();
+    swap_file["servers"][0]["idrac_host"] = json!("198.51.100.99");
+    let err = store
+        .validate_raw_json(&serde_json::to_string_pretty(&swap_file).unwrap())
+        .unwrap_err();
+    assert!(
+        err.contains("Target host, port, or username changed"),
+        "got: {err}"
+    );
+
+    // 4. Host-Swap Guard rejects changing webhook URL while keeping __REDACTED__ token.
+    let mut swap_hook = edited.clone();
+    swap_hook["webhooks"][0]["url"] = json!("http://198.51.100.99/steal");
+    let err = store
+        .validate_raw_json(&serde_json::to_string_pretty(&swap_hook).unwrap())
+        .unwrap_err();
+    assert!(err.contains("webhooks[ops].url changed"), "got: {err}");
+
+    // 5. File-path oracle guard blocks introducing an arbitrary new *_file path.
+    let mut bad_file = edited.clone();
+    bad_file["servers"][1]["idrac_password_file"] = json!("/etc/passwd");
+    let err = store
+        .validate_raw_json(&serde_json::to_string_pretty(&bad_file).unwrap())
+        .unwrap_err();
+    assert!(
+        err.contains("Cannot introduce new secret file path"),
+        "got: {err}"
+    );
+
+    // 6. Saving valid edited JSON restores inline secrets cleanly and preserves disk config.
+    let (view, saved_redacted) = store
+        .save_raw_json(&serde_json::to_string_pretty(&edited).unwrap())
+        .unwrap();
+    assert_eq!(view.loop_interval_seconds, 45);
+    assert!(!saved_redacted.contains("inline-r730-secret"));
+    let on_disk = fs::read_to_string(&cfg_path).unwrap();
+    assert!(on_disk.contains("inline-r730-secret"));
+    assert!(on_disk.contains("mqtt-inline-secret"));
+    assert!(on_disk.contains("Bearer hook-secret"));
+    assert!(on_disk.contains("Bearer ext-secret"));
+
+    // 7. Removing r630 in raw JSON cleans up orphaned managed .secrets/r630 file.
+    let mut remove_r630: serde_json::Value = serde_json::from_str(&saved_redacted).unwrap();
+    remove_r630["servers"] = json!([remove_r630["servers"][1]]);
+    let (_view2, _) = store
+        .save_raw_json(&serde_json::to_string_pretty(&remove_r630).unwrap())
+        .unwrap();
+    assert!(
+        !secret_file.exists(),
+        "orphaned managed secret file should be removed"
+    );
+
+    // 8. End-to-end HTTP routes require Admin auth + CSRF.
+    let auth = Arc::new(AuthManager::with_options(
+        tmp.path(),
+        true,
+        10,
+        Some("dmfc-setup-test".to_string()),
+        false,
+        false,
+    ));
+    let now_ep = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let session_tok = auth
+        .setup_admin(Some("dmfc-setup-test"), "AdminPass#2026", false, now_ep)
+        .unwrap();
+    let cookie = format!("dmfc_session={session_tok}");
+    let ctrl = ControllerConfig::default();
+    let srv = make_server();
+    let tel = Arc::new(RwLock::new(TelemetryState::new(
+        &ctrl,
+        std::slice::from_ref(&srv),
+        1000.0,
+        false,
+    )));
+    let mut ctx = WebContext::read_only(tel, Arc::new(vec![srv]), 20, false);
+    ctx.auth = Some(auth);
+    ctx.settings = Some(Arc::new(store));
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // Unauthenticated GET /api/settings/raw -> 401
+    let unauth = route_request_full(
+        "GET",
+        "/api/settings/raw",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &mock,
+    );
+    assert_eq!(unauth.status_code, 401);
+
+    // Authenticated GET /api/settings/raw -> 200 redacted
+    let authed = route_request_full(
+        "GET",
+        "/api/settings/raw",
+        HttpRequestMeta {
+            cookie_header: Some(&cookie),
+            ..Default::default()
+        },
+        None,
+        &ctx,
+        &mock,
+    );
+    assert_eq!(authed.status_code, 200);
+    let body_json: serde_json::Value = serde_json::from_slice(&authed.body).unwrap();
+    assert_eq!(body_json["redacted"], true);
+    assert!(!body_json["raw_json"]
+        .as_str()
+        .unwrap()
+        .contains("inline-r730-secret"));
+}
+
+#[test]
+fn webhook_live_dispatcher_activates_targets_added_after_startup() {
+    use dell_multi_fan_controller::config::{WebhookConfig, WebhookFormat};
+    use dell_multi_fan_controller::webhooks::{spawn_webhook_dispatcher_live, AlertEvent};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let received = Arc::new(AtomicBool::new(false));
+    let received_srv = Arc::clone(&received);
+    let srv = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            if txt.contains("hot-reloaded-alert") {
+                received_srv.store(true, Ordering::SeqCst);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    // Start with ZERO webhooks (e.g. fresh Setup Wizard boot)
+    let (dispatcher, handle) = spawn_webhook_dispatcher_live(Vec::new(), Arc::clone(&stop));
+
+    // Hot-reload adds a webhook target later
+    dispatcher.update_targets(vec![WebhookConfig {
+        name: "live-hook".to_string(),
+        enabled: true,
+        url: format!("http://127.0.0.1:{port}/hook"),
+        format: WebhookFormat::Generic,
+        cooldown_seconds: 0,
+        timeout_seconds: 3,
+        auth_header: None,
+        token: None,
+        user_key: None,
+        chat_id: None,
+    }]);
+
+    dispatcher.send(AlertEvent {
+        event_key: "hot-reloaded-alert".to_string(),
+        level: "warn".to_string(),
+        server: "node-01".to_string(),
+        title: "Live Webhook Test".to_string(),
+        message: "Activated via hot-reload".to_string(),
+        bypass_cooldown: true,
+    });
+
+    for _ in 0..40 {
+        if received.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+    srv.join().unwrap();
+    assert!(received.load(Ordering::SeqCst));
+}

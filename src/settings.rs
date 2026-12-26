@@ -27,9 +27,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const SECRETS_DIR_NAME: &str = ".secrets";
+pub const REDACTED_SECRET_SENTINEL: &str = "__REDACTED__";
 pub const DELL_DISABLE_PCIE_RESPONSE_HEX: &[&str] = &[
     "0x30", "0xce", "0x00", "0x16", "0x05", "0x00", "0x00", "0x00",
 ];
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RawConfigValidationResult {
+    pub valid: bool,
+    pub total_servers: usize,
+    pub enabled_servers: usize,
+    pub message: String,
+}
 
 /// Probe whether the parent directory of `config_path` is writable (false on `:ro` mounts).
 pub fn is_config_dir_writable(config_path: &Path) -> bool {
@@ -781,6 +790,123 @@ impl SettingsStore {
         self.read_settings_view()
     }
 
+    /// Return the current `servers.json` pretty-printed with all inline secret fields replaced by
+    /// `REDACTED_SECRET_SENTINEL` so passwords/tokens are never sent back to the browser.
+    pub fn read_redacted_raw_json(&self) -> Result<String, String> {
+        let root = self.load_raw_json()?;
+        let redacted = redact_raw_config_value(&Value::Object(root));
+        serde_json::to_string_pretty(&redacted)
+            .map_err(|e| format!("Failed serializing redacted servers.json: {e}"))
+    }
+
+    /// Dry-run validate a candidate raw `servers.json` payload from the Advanced JSON Editor
+    /// (enforcing secret redaction restore, Host-Swap guards, and safe `*_file` path checks)
+    /// without writing anything to disk.
+    pub fn validate_raw_json(&self, raw_json: &str) -> Result<RawConfigValidationResult, String> {
+        let (_candidate, total_servers, enabled_servers, _referenced_secrets) =
+            self.prepare_and_validate_raw_json(raw_json)?;
+        Ok(RawConfigValidationResult {
+            valid: true,
+            total_servers,
+            enabled_servers,
+            message: format!(
+                "Configuration valid ({enabled_servers} enabled of {total_servers} server(s))."
+            ),
+        })
+    }
+
+    /// Validate and atomically save an edited raw `servers.json` from the Advanced JSON Editor,
+    /// preserving write-only secrets, enforcing Host-Swap protection, and cleaning up orphaned
+    /// managed `.secrets/` files for removed servers.
+    pub fn save_raw_json(&self, raw_json: &str) -> Result<(SettingsView, String), String> {
+        if !self.writable {
+            return Err(
+                "Config directory is mounted read-only; settings cannot be saved".to_string(),
+            );
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let existing_root = self.load_raw_json()?;
+        let old_managed_secrets = collect_managed_secret_paths(&existing_root, &self.secrets_dir());
+
+        let (candidate, _total_servers, _enabled_servers, new_managed_secrets) =
+            self.prepare_and_validate_raw_json(raw_json)?;
+
+        atomic_write_file(
+            &self.config_path,
+            format!("{candidate}\n").as_bytes(),
+            0o644,
+        )?;
+
+        for old_path in old_managed_secrets {
+            if !new_managed_secrets.contains(&old_path) {
+                self.remove_managed_secret_if_present(&old_path);
+            }
+        }
+
+        let view = self.read_settings_view()?;
+        let redacted = self.read_redacted_raw_json()?;
+        Ok((view, redacted))
+    }
+
+    fn prepare_and_validate_raw_json(
+        &self,
+        raw_json: &str,
+    ) -> Result<(String, usize, usize, std::collections::HashSet<String>), String> {
+        let parsed: Value =
+            serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+        let mut incoming = parsed
+            .as_object()
+            .cloned()
+            .ok_or_else(|| "Top-level servers.json value must be a JSON object".to_string())?;
+
+        let existing_root = self.load_raw_json()?;
+        let existing_file_paths =
+            collect_all_file_field_values(&Value::Object(existing_root.clone()));
+        let secrets_dir = self.secrets_dir();
+
+        // Guard 1: Prevent introducing arbitrary new `*_file` paths via the Web UI (local file read oracle).
+        verify_no_untrusted_file_paths(
+            &Value::Object(incoming.clone()),
+            &existing_file_paths,
+            &secrets_dir,
+        )?;
+
+        // Guard 2: Restore unchanged `__REDACTED__` inline secrets & enforce Host-Swap protection.
+        restore_and_guard_raw_secrets(&mut incoming, &existing_root)?;
+
+        let candidate = serde_json::to_string_pretty(&Value::Object(incoming.clone()))
+            .map_err(|e| format!("Failed serializing servers.json: {e}"))?;
+
+        let mk_opt = self.effective_master_key();
+        let (_ctrl, servers) = parse_config_str_with_env(
+            &candidate,
+            "servers.json",
+            |k| {
+                if k == "DMFC_MASTER_KEY" {
+                    mk_opt.clone()
+                } else {
+                    std::env::var(k).ok()
+                }
+            },
+            true,
+        )?;
+
+        let total_servers = servers.len();
+        let enabled_servers = servers.iter().filter(|s| s.enabled).count();
+        if enabled_servers == 0 {
+            return Err("At least one server must be enabled".to_string());
+        }
+
+        let referenced_secrets = collect_managed_secret_paths(&incoming, &secrets_dir);
+        Ok((
+            candidate,
+            total_servers,
+            enabled_servers,
+            referenced_secrets,
+        ))
+    }
+
     /// Build a temporary `ServerConfig` for read-only "Test & Auto-Detect" probing.
     ///
     /// **Host-Swap Guard:** If `password` is blank and referencing a saved server (`original_name`),
@@ -1284,6 +1410,385 @@ impl SettingsStore {
 
         Ok((obj, secret_to_write, old_secret_to_delete, existing_idx))
     }
+}
+
+fn redact_raw_config_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let is_secret_key = matches!(
+                    k.as_str(),
+                    "idrac_password" | "password" | "token" | "user_key" | "web_ui_control_token"
+                );
+                if is_secret_key && v.as_str().is_some_and(|s| !s.is_empty()) {
+                    out.insert(
+                        k.clone(),
+                        Value::String(REDACTED_SECRET_SENTINEL.to_string()),
+                    );
+                } else {
+                    out.insert(k.clone(), redact_raw_config_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_raw_config_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn collect_all_file_field_values(val: &Value) -> std::collections::HashSet<String> {
+    fn walk(v: &Value, out: &mut std::collections::HashSet<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if k.ends_with("_file") {
+                        if let Some(s) = child.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            out.insert(s.to_string());
+                        }
+                    }
+                    walk(child, out);
+                }
+            }
+            Value::Array(arr) => {
+                for child in arr {
+                    walk(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut set = std::collections::HashSet::new();
+    walk(val, &mut set);
+    set
+}
+
+fn verify_no_untrusted_file_paths(
+    val: &Value,
+    existing_paths: &std::collections::HashSet<String>,
+    secrets_dir: &Path,
+) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if k.ends_with("_file") {
+                    if let Some(raw_p) = child.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if !existing_paths.contains(raw_p) {
+                            let p = Path::new(raw_p);
+                            let in_managed_dir = p.parent() == Some(secrets_dir)
+                                && p.file_name().is_some()
+                                && !raw_p.contains("..")
+                                && p.is_file();
+                            if !in_managed_dir {
+                                return Err(format!(
+                                    "Cannot introduce new secret file path '{raw_p}' in '{k}' via the Web UI — use *_env variables or the Managed Servers tab instead"
+                                ));
+                            }
+                        }
+                    }
+                }
+                verify_no_untrusted_file_paths(child, existing_paths, secrets_dir)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                verify_no_untrusted_file_paths(child, existing_paths, secrets_dir)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn collect_managed_secret_paths(
+    root: &Map<String, Value>,
+    secrets_dir: &Path,
+) -> std::collections::HashSet<String> {
+    let mut paths = std::collections::HashSet::new();
+    if let Some(servers) = root.get("servers").and_then(Value::as_array) {
+        for srv in servers {
+            if let Some(p) = srv
+                .get("idrac_password_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if Path::new(p).parent() == Some(secrets_dir) {
+                    paths.insert(p.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
+fn restore_and_guard_raw_secrets(
+    incoming: &mut Map<String, Value>,
+    existing_root: &Map<String, Value>,
+) -> Result<(), String> {
+    // 1. Top-level web_ui_control_token
+    if incoming.get("web_ui_control_token").and_then(Value::as_str)
+        == Some(REDACTED_SECRET_SENTINEL)
+    {
+        match existing_root
+            .get("web_ui_control_token")
+            .and_then(Value::as_str)
+        {
+            Some(orig) => {
+                incoming.insert(
+                    "web_ui_control_token".into(),
+                    Value::String(orig.to_string()),
+                );
+            }
+            None => {
+                return Err(
+                    "web_ui_control_token is set to '__REDACTED__' but no saved inline token exists"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. MQTT password (with Host-Swap guard on host/port/username)
+    if let Some(inc_mqtt) = incoming.get_mut("mqtt").and_then(Value::as_object_mut) {
+        if inc_mqtt.get("password").and_then(Value::as_str) == Some(REDACTED_SECRET_SENTINEL) {
+            let Some(ex_mqtt) = existing_root.get("mqtt").and_then(Value::as_object) else {
+                return Err(
+                    "mqtt.password is '__REDACTED__' but no saved MQTT password exists".to_string(),
+                );
+            };
+            let same_host = ex_mqtt
+                .get("host")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(
+                    inc_mqtt
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim(),
+                );
+            let same_port = ex_mqtt.get("port") == inc_mqtt.get("port");
+            let same_user = ex_mqtt.get("username") == inc_mqtt.get("username");
+            if !same_host || !same_port || !same_user {
+                return Err(
+                    "MQTT host, port, or username changed — please enter the new MQTT password instead of '__REDACTED__'"
+                        .to_string(),
+                );
+            }
+            match ex_mqtt.get("password").and_then(Value::as_str) {
+                Some(orig) => {
+                    inc_mqtt.insert("password".into(), Value::String(orig.to_string()));
+                }
+                None => {
+                    return Err(
+                        "mqtt.password is '__REDACTED__' but no saved inline MQTT password exists"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Webhooks token & user_key (with Host-Swap guard on URL)
+    let existing_hooks: Vec<&Map<String, Value>> = existing_root
+        .get("webhooks")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+    if let Some(inc_hooks) = incoming.get_mut("webhooks").and_then(Value::as_array_mut) {
+        for hook_val in inc_hooks {
+            let Some(hook) = hook_val.as_object_mut() else {
+                continue;
+            };
+            let hook_name = hook
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let hook_url = hook
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            for field in ["token", "user_key"] {
+                if hook.get(field).and_then(Value::as_str) == Some(REDACTED_SECRET_SENTINEL) {
+                    let matched = existing_hooks.iter().find(|eh| {
+                        eh.get("name").and_then(Value::as_str).unwrap_or("").trim() == hook_name
+                    });
+                    let Some(orig_hook) = matched else {
+                        return Err(format!(
+                            "webhooks[{hook_name}].{field} is '__REDACTED__' but no matching saved webhook exists"
+                        ));
+                    };
+                    let orig_url = orig_hook
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if orig_url != hook_url {
+                        return Err(format!(
+                            "webhooks[{hook_name}].url changed — please enter the new '{field}' instead of '__REDACTED__'"
+                        ));
+                    }
+                    match orig_hook.get(field).and_then(Value::as_str) {
+                        Some(orig_val) => {
+                            hook.insert(field.into(), Value::String(orig_val.to_string()));
+                        }
+                        None => {
+                            return Err(format!(
+                                "webhooks[{hook_name}].{field} is '__REDACTED__' but no saved inline value exists"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Servers: Host-Swap guard on `idrac_password_file` & inline `idrac_password`, plus external_sensors tokens.
+    let existing_servers: Vec<&Map<String, Value>> = existing_root
+        .get("servers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+        .unwrap_or_default();
+
+    if let Some(inc_servers) = incoming.get_mut("servers").and_then(Value::as_array_mut) {
+        for srv_val in inc_servers {
+            let Some(srv) = srv_val.as_object_mut() else {
+                continue;
+            };
+            let srv_name = srv
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let new_host = srv
+                .get("idrac_host")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let new_user = srv
+                .get("idrac_username")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let new_port = srv
+                .get("ipmi_port")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok());
+
+            // Check Host-Swap if referencing an existing server's `idrac_password_file`.
+            if let Some(pw_file) = srv
+                .get("idrac_password_file")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(orig) = existing_servers.iter().find(|es| {
+                    es.get("idrac_password_file")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some(pw_file)
+                }) {
+                    verify_target_unchanged(orig, &new_host, &new_user, new_port)?;
+                }
+            }
+
+            // Restore redacted inline `idrac_password` only when target host/user/port unchanged.
+            if srv.get("idrac_password").and_then(Value::as_str) == Some(REDACTED_SECRET_SENTINEL) {
+                let Some(orig) = existing_servers.iter().find(|es| {
+                    es.get("name").and_then(Value::as_str).unwrap_or("").trim() == srv_name
+                }) else {
+                    return Err(format!(
+                        "{srv_name}: idrac_password is '__REDACTED__' but no saved server with that name exists"
+                    ));
+                };
+                verify_target_unchanged(orig, &new_host, &new_user, new_port)?;
+                match orig.get("idrac_password").and_then(Value::as_str) {
+                    Some(orig_pw) => {
+                        srv.insert("idrac_password".into(), Value::String(orig_pw.to_string()));
+                    }
+                    None => {
+                        return Err(format!(
+                            "{srv_name}: idrac_password is '__REDACTED__' but no saved inline password exists"
+                        ));
+                    }
+                }
+            }
+
+            // Restore redacted inline external_sensors[].token only when URL is unchanged.
+            let orig_srv = existing_servers
+                .iter()
+                .find(|es| es.get("name").and_then(Value::as_str).unwrap_or("").trim() == srv_name);
+            let orig_exts: Vec<&Map<String, Value>> = orig_srv
+                .and_then(|s| s.get("external_sensors"))
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_object).collect())
+                .unwrap_or_default();
+
+            if let Some(inc_exts) = srv
+                .get_mut("external_sensors")
+                .and_then(Value::as_array_mut)
+            {
+                for ext_val in inc_exts {
+                    let Some(ext) = ext_val.as_object_mut() else {
+                        continue;
+                    };
+                    if ext.get("token").and_then(Value::as_str) == Some(REDACTED_SECRET_SENTINEL) {
+                        let ext_name = ext
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let ext_url = ext
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let Some(orig_ext) = orig_exts.iter().find(|oe| {
+                            oe.get("name").and_then(Value::as_str).unwrap_or("").trim() == ext_name
+                        }) else {
+                            return Err(format!(
+                                "{srv_name}.external[{ext_name}].token is '__REDACTED__' but no saved sensor matches"
+                            ));
+                        };
+                        let orig_url = orig_ext
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim();
+                        if orig_url != ext_url {
+                            return Err(format!(
+                                "{srv_name}.external[{ext_name}].url changed — please enter the new token instead of '__REDACTED__'"
+                            ));
+                        }
+                        match orig_ext.get("token").and_then(Value::as_str) {
+                            Some(orig_tok) => {
+                                ext.insert("token".into(), Value::String(orig_tok.to_string()));
+                            }
+                            None => {
+                                return Err(format!(
+                                    "{srv_name}.external[{ext_name}].token is '__REDACTED__' but no saved inline token exists"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn default_root_json() -> Map<String, Value> {

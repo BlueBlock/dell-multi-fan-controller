@@ -8,6 +8,7 @@ use crate::config::{
     IpmiPrivilegeLevel, SecretString, ServerConfig,
 };
 use crate::controller::log_line;
+use crate::external::ExternalSensorStatus;
 use crate::ipmi::{provision_dedicated_idrac_user, IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
 use crate::schedule::{apply_override_to_fan_pct, OverrideMode, OverrideStore};
@@ -15,7 +16,7 @@ use crate::settings::{
     GlobalSettingsUpdate, ProvisionUserRequest, ServerUpsertRequest, SettingsStore,
     TestServerRequest, WizardCompleteRequest,
 };
-use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState};
+use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState, ZoneStatusDto};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
-const MAX_HTTP_BODY_BYTES: usize = 65536;
+const MAX_HTTP_BODY_BYTES: usize = 262_144;
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -851,6 +852,72 @@ pub fn route_request_full<R: IpmiRunner>(
             };
         }
 
+        if (method == "GET" || method == "HEAD") && path == "/api/settings/raw" {
+            return match settings.read_redacted_raw_json() {
+                Ok(raw_json) => HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({
+                        "ok": true,
+                        "raw_json": raw_json,
+                        "redacted": true,
+                    }),
+                ),
+                Err(err) => {
+                    HttpResponse::json(500, "Internal Server Error", &json!({"error": err}))
+                }
+            };
+        }
+
+        if method == "POST" && path == "/api/settings/raw/validate" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid request JSON: {e}")}),
+                    );
+                }
+            };
+            let raw_json = parsed
+                .get("raw_json")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return match settings.validate_raw_json(raw_json) {
+                Ok(res) => HttpResponse::json(200, "OK", &json!(res)),
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        if method == "PUT" && path == "/api/settings/raw" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid request JSON: {e}")}),
+                    );
+                }
+            };
+            let raw_json = parsed
+                .get("raw_json")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return match settings.save_raw_json(raw_json) {
+                Ok((view, redacted)) => {
+                    ctx.notify_reload();
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({"ok": true, "settings": view, "raw_json": redacted}),
+                    )
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
         if method == "PUT" && path == "/api/settings/global" {
             let req: GlobalSettingsUpdate = match serde_json::from_str(body.unwrap_or_default()) {
                 Ok(v) => v,
@@ -1479,6 +1546,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             band_index: Some(c1_band),
             max_fan_rpm: Some(2600 + u32::from(c1_pct) * 110),
             power_watts: Some(118 + u32::from(c1_pct) * 2),
+            zone_fan_pct: BTreeMap::new(),
+            zone_temp_c: BTreeMap::new(),
+            external_temps_c: BTreeMap::new(),
         });
 
         // storage-2u-nvme
@@ -1490,6 +1560,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         } else {
             (1, 32)
         };
+        let c2_nvme_temp = (41.0 + (phase * 0.6 + 0.5).cos() * 4.0).round() as i32;
+        let c2_drive_zone_pct = if c2_nvme_temp >= 44 { 50 } else { 36 };
         state.servers[1].push_history(HistoryPoint {
             ts: ts.clone(),
             epoch: ep,
@@ -1506,6 +1578,15 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             band_index: Some(c2_band),
             max_fan_rpm: Some(3200 + u32::from(c2_pct) * 95),
             power_watts: Some(176 + u32::from(c2_pct)),
+            zone_fan_pct: BTreeMap::from([
+                ("CPU".to_string(), c2_pct),
+                ("Drive Bays".to_string(), c2_drive_zone_pct),
+            ]),
+            zone_temp_c: BTreeMap::from([
+                ("CPU".to_string(), c2_temp),
+                ("Drive Bays".to_string(), c2_nvme_temp),
+            ]),
+            external_temps_c: BTreeMap::from([("nvme-max".to_string(), c2_nvme_temp)]),
         });
 
         // compute-14g-idrac9 (iDRAC9 >= 3.34 read-only monitor mode)
@@ -1526,6 +1607,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             band_index: None,
             max_fan_rpm: Some(5800 + ((c4_temp - 45).max(0) as u32) * 140),
             power_watts: Some(154),
+            zone_fan_pct: BTreeMap::new(),
+            zone_temp_c: BTreeMap::new(),
+            external_temps_c: BTreeMap::new(),
         });
 
         // remote-standby-01
@@ -1542,6 +1626,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             band_index: None,
             max_fan_rpm: Some(1920),
             power_watts: None,
+            zone_fan_pct: BTreeMap::new(),
+            zone_temp_c: BTreeMap::new(),
+            external_temps_c: BTreeMap::new(),
         });
     }
 
@@ -1683,6 +1770,8 @@ pub fn tick_demo_state_with_overrides(
         FanReading::ok("Fan5", c2_base_rpm + 60),
         FanReading::ok("Fan6", c2_base_rpm - 60),
     ];
+    let c2_nvme_temp = (42.0 + (phase * 0.6 + 0.5).cos() * 3.0).round() as i32;
+    let c2_drive_zone_pct = if c2_nvme_temp >= 44 { 50 } else { 36 };
     let c2_snap = HostTickSnapshot {
         mode: c2_mode,
         reason: c2_reason,
@@ -1709,6 +1798,35 @@ pub fn tick_demo_state_with_overrides(
             "Oscillating between Band 1 (52C->32%) and Band 2 (58C->42%): try \"hysteresis_down_c\": 3, \"min_step_hold_seconds\": 360, or insert intermediate band {\"temp_gte_c\": 55, \"fan_pct\": 37}".into(),
         ),
         temp_slope_c_per_min: 1.2,
+        external_sensors: vec![ExternalSensorStatus {
+            name: "nvme-max".to_string(),
+            temp_c: Some(c2_nvme_temp),
+            stale: false,
+            required_fan_pct: c2_drive_zone_pct,
+            emergency: false,
+        }],
+        zones: vec![
+            ZoneStatusDto {
+                fan_id: 0,
+                name: "CPU".to_string(),
+                independent: true,
+                fan_pct: c2_pct,
+                temp_c: Some(c2_temp),
+                stale: false,
+                reason: "zone-hold".to_string(),
+                fans: vec!["Fan1".into(), "Fan2".into(), "Fan3".into()],
+            },
+            ZoneStatusDto {
+                fan_id: 1,
+                name: "Drive Bays".to_string(),
+                independent: true,
+                fan_pct: c2_drive_zone_pct,
+                temp_c: Some(c2_nvme_temp),
+                stale: false,
+                reason: "zone-hold".to_string(),
+                fans: vec!["Fan4".into(), "Fan5".into(), "Fan6".into()],
+            },
+        ],
         active_override: c2_active_override,
         override_remaining_seconds: c2_override_rem,
         ..HostTickSnapshot::default()

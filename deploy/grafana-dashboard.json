@@ -2,9 +2,9 @@
   "title": "Dell Multi-Fan Controller (PowerEdge Fleet)",
   "uid": "dmfc-homelab-fleet",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
-  "tags": ["dell", "idrac", "ipmi", "homelab"],
+  "tags": ["dell", "idrac", "supermicro", "ipmi", "homelab"],
   "templating": {
     "list": [
       {
@@ -95,6 +95,26 @@
         { "expr": "dmfc_server_external_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} {{sensor}} (°C)" },
         { "expr": "dmfc_server_power_watts{server=~\"$server\"}", "legendFormat": "{{server}} Power (W)" }
       ]
+    },
+    {
+      "id": 9,
+      "title": "Per-Zone Fan Duty (%)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [
+        { "expr": "dmfc_server_zone_fan_duty_percent{server=~\"$server\"}", "legendFormat": "{{server}} {{zone}} (z{{fan_id}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100 } }
+    },
+    {
+      "id": 10,
+      "title": "Per-Zone Driving Temperature (°C)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [
+        { "expr": "dmfc_server_zone_temp_celsius{server=~\"$server\"}", "legendFormat": "{{server}} {{zone}} (z{{fan_id}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "celsius" } }
     }
   ]
 }

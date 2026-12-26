@@ -20,7 +20,7 @@ use dell_multi_fan_controller::web::{
     build_demo_fixture, spawn_web_server, tick_demo_state_with_overrides, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
-    send_test_webhooks, spawn_webhook_dispatcher, AlertEvent, WebhookDispatcher,
+    send_test_webhooks, spawn_webhook_dispatcher_live, AlertEvent, WebhookDispatcher,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -837,13 +837,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(|| controller_config.web_ui_bind.clone());
 
     let mqtt_env_override = parse_env_bool("MQTT_ENABLED");
-    let active_mqtt_config = controller_config.mqtt.clone().filter(|cfg| {
-        if let Some(enabled_override) = mqtt_env_override {
-            enabled_override
-        } else {
-            cfg.enabled
-        }
-    });
+    let mut active_mqtt_config = resolve_active_mqtt_config(&controller_config, mqtt_env_override);
 
     if check_only {
         let mqtt_desc = match &active_mqtt_config {
@@ -971,40 +965,23 @@ fn main() -> ExitCode {
         None
     };
 
-    let (webhook_dispatcher, webhook_handle) = match spawn_webhook_dispatcher(
-        controller_config.webhooks.clone(),
-        Arc::clone(&stop_requested),
-    ) {
-        Some((dispatcher, handle)) => {
-            let enabled_hooks = controller_config
-                .webhooks
-                .iter()
-                .filter(|w| w.enabled)
-                .count();
+    let (webhook_dispatcher, webhook_handle) = {
+        let enabled_hooks = controller_config
+            .webhooks
+            .iter()
+            .filter(|w| w.enabled)
+            .count();
+        if enabled_hooks > 0 {
             log_line(&format!(
                 "Alert webhooks enabled ({enabled_hooks} target(s))."
             ));
-            (Some(dispatcher), Some(handle))
         }
-        None => (None, None),
+        let (dispatcher, handle) = spawn_webhook_dispatcher_live(
+            controller_config.webhooks.clone(),
+            Arc::clone(&stop_requested),
+        );
+        (Some(dispatcher), Some(handle))
     };
-
-    // Spawn background HTTP poller for any HTTP-sourced external sensors (GPU/NVMe/HDD).
-    let http_ext_targets: Vec<_> = enabled_servers
-        .iter()
-        .flat_map(|s| {
-            s.external_sensors
-                .iter()
-                .cloned()
-                .map(|ext| (s.name.clone(), ext))
-        })
-        .collect();
-    let ext_http_handle = spawn_http_sensor_poller(
-        http_ext_targets,
-        external_store.clone(),
-        controller_config.loop_interval_seconds,
-        Arc::clone(&stop_requested),
-    );
 
     let debug_logger = Arc::new(Mutex::new(DebugLogger::with_options(
         controller_config.debug_log_path.clone(),
@@ -1073,6 +1050,8 @@ fn main() -> ExitCode {
                     &live_loop_interval_secs,
                     &telemetry_store,
                     &webhook_dispatcher,
+                    &active_mqtt_config,
+                    mqtt_env_override,
                     controller_config.command_timeout_seconds,
                 ) {
                     apply_live_server_list_reload(
@@ -1086,7 +1065,8 @@ fn main() -> ExitCode {
                         &states,
                         &debug_logger,
                         &telemetry_store,
-                        &active_mqtt_config,
+                        &mut active_mqtt_config,
+                        mqtt_env_override,
                         &webhook_dispatcher,
                         &external_store,
                         &override_store,
@@ -1212,6 +1192,8 @@ fn main() -> ExitCode {
                     &live_loop_interval_secs,
                     &telemetry_store,
                     &webhook_dispatcher,
+                    &active_mqtt_config,
+                    mqtt_env_override,
                     controller_config.command_timeout_seconds,
                 ) {
                     apply_live_server_list_reload(
@@ -1225,7 +1207,8 @@ fn main() -> ExitCode {
                         &states,
                         &debug_logger,
                         &telemetry_store,
-                        &active_mqtt_config,
+                        &mut active_mqtt_config,
+                        mqtt_env_override,
                         &webhook_dispatcher,
                         &external_store,
                         &override_store,
@@ -1275,9 +1258,6 @@ fn main() -> ExitCode {
         log_line("Hot standby exiting cleanly (0 IPMI shutdown writes needed).");
     }
 
-    if let Some(handle) = ext_http_handle {
-        let _ = handle.join();
-    }
     if let Some(handle) = web_handle {
         let _ = handle.join();
     }
@@ -1287,8 +1267,22 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn resolve_active_mqtt_config(
+    ctrl: &ControllerConfig,
+    mqtt_env_override: Option<bool>,
+) -> Option<MqttConfig> {
+    ctrl.mqtt.clone().filter(|cfg| {
+        if let Some(enabled_override) = mqtt_env_override {
+            enabled_override
+        } else {
+            cfg.enabled
+        }
+    })
+}
+
 /// Apply in-place curve/tuning hot-reload, or return `Some((ctrl, enabled_servers))` when
-/// servers were added, removed, renamed, or toggled so worker threads can be respawned live.
+/// servers, external sensors, or MQTT configuration changed so worker threads respawn live.
+#[allow(clippy::too_many_arguments)]
 fn try_hot_reload_config(
     config_path: &Path,
     last_config_text: &mut String,
@@ -1296,6 +1290,8 @@ fn try_hot_reload_config(
     live_loop_interval_secs: &Arc<AtomicU64>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
+    current_mqtt_config: &Option<MqttConfig>,
+    mqtt_env_override: Option<bool>,
     default_timeout_seconds: u64,
 ) -> Option<(ControllerConfig, Vec<ServerConfig>)> {
     let Ok(new_text) = std::fs::read_to_string(config_path) else {
@@ -1320,9 +1316,10 @@ fn try_hot_reload_config(
                 wh.update_targets(new_ctrl.webhooks.clone());
             }
 
+            let new_mqtt_config = resolve_active_mqtt_config(&new_ctrl, mqtt_env_override);
             let mut updated_list = Vec::new();
             let mut handed_back_to_monitor: Vec<ServerConfig> = Vec::new();
-            let mut topology_changed = false;
+            let mut topology_changed = new_mqtt_config != *current_mqtt_config;
 
             if let Ok(mut map) = live_configs.write() {
                 if map.len() != new_enabled.len() {
@@ -1337,6 +1334,7 @@ fn try_hot_reload_config(
                             || prev.ipmi_interface != srv.ipmi_interface
                             || prev.ipmi_port != srv.ipmi_port
                             || prev.bmc_vendor != srv.bmc_vendor
+                            || prev.external_sensors != srv.external_sensors
                         {
                             topology_changed = true;
                         }
@@ -1407,7 +1405,8 @@ fn apply_live_server_list_reload(
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
-    active_mqtt_config: &Option<MqttConfig>,
+    active_mqtt_config: &mut Option<MqttConfig>,
+    mqtt_env_override: Option<bool>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
     external_store: &ExternalTempStore,
     override_store: &OverrideStore,
@@ -1423,6 +1422,7 @@ fn apply_live_server_list_reload(
         workers.stop_and_join(false);
     }
 
+    *active_mqtt_config = resolve_active_mqtt_config(&new_ctrl, mqtt_env_override);
     *controller_config = new_ctrl;
     *enabled_servers = Arc::new(new_enabled);
 
@@ -1474,6 +1474,7 @@ struct ActiveWorkers {
     worker_handles: Vec<std::thread::JoinHandle<()>>,
     mqtt_publish_offline: Arc<AtomicBool>,
     mqtt_handle: Option<std::thread::JoinHandle<()>>,
+    ext_http_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ActiveWorkers {
@@ -1490,6 +1491,9 @@ impl ActiveWorkers {
             let _ = handle.join();
         }
         if let Some(handle) = self.mqtt_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ext_http_handle {
             let _ = handle.join();
         }
     }
@@ -1530,6 +1534,22 @@ fn spawn_active_workers(
     } else {
         (None, None)
     };
+
+    let http_ext_targets: Vec<_> = enabled_servers
+        .iter()
+        .flat_map(|s| {
+            s.external_sensors
+                .iter()
+                .cloned()
+                .map(|ext| (s.name.clone(), ext))
+        })
+        .collect();
+    let ext_http_handle = spawn_http_sensor_poller(
+        http_ext_targets,
+        external_store.clone(),
+        controller_config.loop_interval_seconds,
+        Arc::clone(&cycle_stop),
+    );
 
     let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&cycle_stop)));
     let default_timeout = controller_config.command_timeout_seconds;
@@ -1810,5 +1830,6 @@ fn spawn_active_workers(
         worker_handles,
         mqtt_publish_offline,
         mqtt_handle,
+        ext_http_handle,
     }
 }

@@ -414,7 +414,7 @@ pub fn send_test_webhooks(webhooks: &[WebhookConfig]) -> Vec<(String, Result<u16
 }
 
 /// Spawn a dedicated non-blocking webhook worker thread for all configured webhooks.
-/// Always spawns when `webhooks` is non-empty (or allow hot-reload updates via `update_targets`).
+/// Returns `None` when no enabled webhooks are configured at startup.
 pub fn spawn_webhook_dispatcher(
     webhooks: Vec<WebhookConfig>,
     stop_flag: Arc<AtomicBool>,
@@ -423,7 +423,16 @@ pub fn spawn_webhook_dispatcher(
     if active.is_empty() {
         return None;
     }
+    Some(spawn_webhook_dispatcher_live(active, stop_flag))
+}
 
+/// Always spawn the lightweight non-blocking webhook dispatcher so webhooks added later via
+/// hot-reload or the Settings UI activate immediately without a container restart.
+pub fn spawn_webhook_dispatcher_live(
+    webhooks: Vec<WebhookConfig>,
+    stop_flag: Arc<AtomicBool>,
+) -> (WebhookDispatcher, JoinHandle<()>) {
+    let active: Vec<WebhookConfig> = webhooks.into_iter().filter(|w| w.enabled).collect();
     let targets = Arc::new(RwLock::new(active));
     let worker_targets = Arc::clone(&targets);
     let (tx, rx) = mpsc::sync_channel::<AlertEvent>(WEBHOOK_CHANNEL_CAPACITY);
@@ -466,5 +475,5 @@ pub fn spawn_webhook_dispatcher(
         }
     });
 
-    Some((WebhookDispatcher { tx, targets }, handle))
+    (WebhookDispatcher { tx, targets }, handle)
 }

@@ -6,6 +6,7 @@
 //! - Temporary overrides expire automatically after their TTL (`override_ttl_minutes`) so a host
 //!   can never be left permanently pinned in a manual or quiet state.
 
+use crate::config::BmcVendor;
 use jiff::civil::Weekday;
 use jiff::ZonedDateTime;
 use serde::Serialize;
@@ -135,11 +136,18 @@ pub enum OverrideMode {
 
 impl OverrideMode {
     pub fn as_label(&self) -> String {
+        self.as_label_for_vendor(BmcVendor::Dell)
+    }
+
+    pub fn as_label_for_vendor(&self, vendor: BmcVendor) -> String {
         match self {
             OverrideMode::Normal => "Normal".to_string(),
             OverrideMode::Quiet => "Quiet".to_string(),
             OverrideMode::Turbo => "Turbo".to_string(),
-            OverrideMode::DellAuto => "Dell Auto".to_string(),
+            OverrideMode::DellAuto => match vendor {
+                BmcVendor::Supermicro => "BMC Auto".to_string(),
+                BmcVendor::Dell => "Dell Auto".to_string(),
+            },
             OverrideMode::FixedPct(p) => format!("Fixed {p}%"),
         }
     }
