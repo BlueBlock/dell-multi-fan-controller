@@ -1,5 +1,5 @@
 <div align="center">
-  <h1>dell-multi-fan-controller</h1>
+  <h1>Dell Multi-Fan Controller</h1>
   <p>
     <a href="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/BlueBlock/dell-multi-fan-controller/actions/workflows/ci.yml/badge.svg?branch=main"></a>
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
