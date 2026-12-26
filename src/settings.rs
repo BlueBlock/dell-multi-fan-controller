@@ -1269,17 +1269,30 @@ impl SettingsStore {
             }
         }
 
-        obj.insert("name".into(), json!(name));
-        obj.insert("enabled".into(), json!(req.enabled));
-        obj.insert("monitor_only".into(), json!(req.monitor_only));
+        let mut effective_monitor_only = req.monitor_only;
         if let Some(ref raw_vendor) = req.bmc_vendor {
             let vendor = BmcVendor::parse(raw_vendor)?;
-            if vendor == BmcVendor::Supermicro {
-                obj.insert("bmc_vendor".into(), json!("supermicro"));
-            } else {
-                obj.remove("bmc_vendor");
+            match vendor {
+                BmcVendor::Supermicro => {
+                    obj.insert("bmc_vendor".into(), json!("supermicro"));
+                }
+                BmcVendor::Generic => {
+                    obj.insert("bmc_vendor".into(), json!("generic"));
+                    effective_monitor_only = true;
+                    obj.remove("supermicro_zones");
+                    obj.remove("supermicro_auto_mode");
+                    obj.remove("pre_static_raw_commands");
+                }
+                BmcVendor::Dell => {
+                    obj.remove("bmc_vendor");
+                }
             }
+        } else if obj.get("bmc_vendor").and_then(Value::as_str) == Some("generic") {
+            effective_monitor_only = true;
         }
+        obj.insert("name".into(), json!(name));
+        obj.insert("enabled".into(), json!(req.enabled));
+        obj.insert("monitor_only".into(), json!(effective_monitor_only));
         if let Some(ref zones) = req.supermicro_zones {
             if zones.is_empty() {
                 obj.remove("supermicro_zones");

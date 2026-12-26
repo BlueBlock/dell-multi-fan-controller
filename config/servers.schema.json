@@ -99,7 +99,7 @@
       "type": "object",
       "properties": {
         "preset": { "type": ["string", "null"], "enum": ["quiet-2u", "balanced-1u", "nvme-storage", "tower-quiet", null] },
-        "bmc_vendor": { "type": "string", "enum": ["dell", "supermicro"], "default": "dell" },
+        "bmc_vendor": { "type": "string", "enum": ["dell", "supermicro", "generic"], "default": "dell" },
         "supermicro_zones": { "type": "array", "minItems": 1, "items": { "type": "integer", "minimum": 0, "maximum": 15 } },
         "supermicro_auto_mode": { "type": ["integer", "null"], "minimum": 0, "maximum": 15 },
         "ipmi_interface": { "type": "string", "enum": ["lanplus", "open"] },

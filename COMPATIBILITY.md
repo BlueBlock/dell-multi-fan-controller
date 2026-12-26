@@ -39,6 +39,14 @@ Starting in **`v1.14.0`**, `dell-multi-fan-controller` includes an opt-in, clean
 |---|---|---|---|---|---|
 | **Supermicro X10SRA-F** | AST2400 (`0x0857`), FW `3.88` (IPMI `2.0`) | Works *(Experimental)* | Zone `0x00` (`FAN1`–`FAN4`), Zone `0x01` (`FAN5` / `Fan A`); `CPU Temp` | Verified read-only `--probe`, both remote `lanplus` and local `/dev/ipmi0` (`open`), and independent Zone `0x00` / Zone `0x01` PWM control (`FAN1` empty ok); recommended `"inlet_sensor": "System Temp"`, `"exhaust_sensor": "PCH Temp"`. | [#20](https://github.com/BlueBlock/dell-multi-fan-controller/issues/20), [#23](https://github.com/BlueBlock/dell-multi-fan-controller/issues/23) |
 
+### Generic IPMI 2.0 Read-Only Fleet Monitoring (`"bmc_vendor": "generic"`)
+
+For mixed-vendor racks containing **HPE iLO**, **Lenovo XClarity**, **ASRock Rack**, **Gigabyte**, **Cisco CIMC**, or other standard IPMI 2.0 servers, set `"bmc_vendor": "generic"`:
+
+- Automatically enforces `"monitor_only": true` (**0 OEM raw commands or fan writes** on poll, emergency, probe, or shutdown; explicitly setting `"monitor_only": false` is rejected at config validation).
+- Surfaces CPU/socket temps, custom `inlet_sensor`/`exhaust_sensor` mappings, chassis fan RPMs & failed-fan alerts, host power state, optional wattage (`poll_power_watts: true`), Web UI charts, Prometheus `/metrics`, and Home Assistant MQTT Auto-Discovery (`BMC Reachable`).
+- Test read-only sensor parsing anytime via `--probe-host <host> --probe-user <user> --probe-vendor generic --generate-config`.
+
 - **Known scope & caveats:**
   - **X14 / H14 OpenBMC stacks** use a different IPMI command set and watchdog; `--probe` checks for OpenBMC read-only and flags it if detected.
   - **Low-RPM threshold loops:** If lowering quiet/Noctua fans trips BMC lower-critical RPM thresholds, the BMC will override raw commands to 100%; adjust thresholds manually with `ipmitool sensor thresh` rather than letting this controller rewrite BMC thresholds automatically.

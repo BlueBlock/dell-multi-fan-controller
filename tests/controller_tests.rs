@@ -8023,3 +8023,146 @@ fn webhook_live_dispatcher_activates_targets_added_after_startup() {
     srv.join().unwrap();
     assert!(received.load(Ordering::SeqCst));
 }
+
+#[test]
+fn generic_bmc_vendor_enforces_read_only_telemetry_zero_oem_writes_probe_and_mqtt() {
+    use dell_multi_fan_controller::config::{BmcVendor, MqttConfig};
+    use dell_multi_fan_controller::controller::{
+        apply_shutdown_safety_parallel, control_server_with_snapshot, initial_state, DebugLogger,
+    };
+    use dell_multi_fan_controller::ipmi::{apply_bmc_dynamic, apply_bmc_static};
+    use dell_multi_fan_controller::mqtt::build_server_discovery_messages_for_vendor;
+    use dell_multi_fan_controller::probe::run_probe;
+
+    // 1. Config defaults monitor_only=true for bmc_vendor="generic" with no fan_curve required.
+    let valid_json = json!({
+        "servers": [{
+            "name": "hpe-dl380",
+            "bmc_vendor": "generic",
+            "idrac_host": "192.0.2.25",
+            "idrac_username": "monitor",
+            "idrac_password": "pw",
+            "inlet_sensor": "01-Inlet Ambient",
+            "exhaust_sensor": "08-HD Max"
+        }]
+    })
+    .to_string();
+    let (_ctrl, servers) = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &valid_json,
+        "t.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(servers[0].bmc_vendor, BmcVendor::Generic);
+    assert!(servers[0].monitor_only);
+    assert!(servers[0].fan_curve.is_empty());
+
+    // 2. Explicitly setting monitor_only: false on generic vendor is rejected.
+    let bad_json = json!({
+        "servers": [{
+            "name": "hpe-dl380",
+            "bmc_vendor": "generic",
+            "monitor_only": false,
+            "idrac_host": "192.0.2.25",
+            "idrac_username": "monitor",
+            "idrac_password": "pw",
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}]
+        }]
+    })
+    .to_string();
+    let err = dell_multi_fan_controller::config::parse_config_str_with_env(
+        &bad_json,
+        "t.json",
+        |_| None,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("strictly read-only"), "got: {err}");
+
+    // 3. Defense-in-depth: apply_bmc_static and apply_bmc_dynamic refuse writes for Generic.
+    let empty_mock = MockIpmi::from_outputs(&[]);
+    assert!(apply_bmc_static(&empty_mock, &servers[0], 30, 10).is_err());
+    assert!(apply_bmc_dynamic(&empty_mock, &servers[0], None, 10).is_err());
+    assert!(empty_mock.recorded_args().is_empty());
+
+    // 4. Control loop + shutdown issue ZERO `raw` writes while reporting CPU/inlet/exhaust/fan telemetry.
+    let temp_sdr = "\
+01-Inlet Ambient | 01h | ok  |  7.1 | 23 degrees C
+02-CPU 1         | 02h | ok  |  3.1 | 51 degrees C
+03-CPU 2         | 03h | ok  |  3.2 | 49 degrees C
+08-HD Max        | 08h | ok  |  7.2 | 35 degrees C
+";
+    let fan_sdr = "\
+Fan 1            | 10h | ok  |  7.1 | 3200 RPM
+Fan 2            | 11h | ok  |  7.1 | 3100 RPM
+";
+    let mock = MockIpmi::from_outputs(&[temp_sdr, fan_sdr]);
+    let mut logger = DebugLogger::buffered();
+    let st = initial_state(&servers[0]);
+    let (next, snap) =
+        control_server_with_snapshot(&mock, &servers[0], &st, 10, &mut logger, 1000.0).unwrap();
+    assert_eq!(snap.mode, "monitor-only");
+    assert_eq!(snap.cpu_temp_c, Some(51));
+    assert_eq!(snap.inlet_temp_c, Some(23));
+    assert_eq!(snap.exhaust_temp_c, Some(35));
+    assert_eq!(snap.max_fan_rpm, Some(3200));
+
+    let mut states = HashMap::new();
+    states.insert(servers[0].name.clone(), next);
+    apply_shutdown_safety_parallel(&mock, &servers, &states, 10);
+    assert!(
+        mock.recorded_args()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("raw")),
+        "generic vendor must never execute raw OEM commands: {:?}",
+        mock.recorded_args()
+    );
+
+    // 5. Read-only --probe skips Dell/Supermicro raw OEM queries and generates valid generic config.
+    let probe_mock = MockIpmi::from_outputs(&[
+        "Device ID : 32\nFirmware Revision : 2.75\nIPMI Version : 2.0\nManufacturer Name : Hewlett-Packard\n",
+        "Product Manufacturer : HPE\nProduct Name : ProLiant DL380 Gen10\n",
+        temp_sdr,
+        fan_sdr,
+    ]);
+    let report = run_probe(&probe_mock, &servers[0], 10);
+    assert_eq!(report.bmc_vendor, "generic");
+    assert!(
+        probe_mock
+            .recorded_args()
+            .iter()
+            .all(|call| call.first().map(String::as_str) != Some("raw")),
+        "generic probe must not issue raw OEM commands: {:?}",
+        probe_mock.recorded_args()
+    );
+    let md = report.to_markdown("Host #1");
+    assert!(md.contains("`generic`"));
+    let generated = report.to_starter_config_json("192.0.2.25", "monitor");
+    assert!(generated.contains("\"bmc_vendor\": \"generic\""));
+    assert!(generated.contains("\"monitor_only\": true"));
+
+    // 6. Home Assistant MQTT Auto-Discovery uses Generic IPMI metadata & skips active-control entities.
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: None,
+        password: None,
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-test".to_string(),
+        publish_individual_fans: true,
+        allow_control: true,
+    };
+    let msgs = build_server_discovery_messages_for_vendor(
+        &mqtt_cfg,
+        "hpe-dl380",
+        true,
+        false,
+        BmcVendor::Generic,
+    );
+    assert!(msgs.iter().any(|(_, p)| p.contains("Generic IPMI 2.0")));
+    assert!(msgs.iter().any(|(_, p)| p.contains("\"BMC Reachable\"")));
+    assert!(!msgs.iter().any(|(t, _)| t.contains("/select/")));
+}

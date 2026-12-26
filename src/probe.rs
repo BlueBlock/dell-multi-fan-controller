@@ -135,6 +135,11 @@ impl ProbeReport {
                 "- **BMC stack / manual fan control:** `{}`\n\n",
                 escape_md_cell(&self.manual_fan_support)
             ));
+        } else if self.bmc_vendor == "generic" {
+            out.push_str(&format!(
+                "- **BMC vendor mode:** `generic` (`{}`)\n\n",
+                escape_md_cell(&self.manual_fan_support)
+            ));
         } else {
             out.push_str(&format!(
                 "- **Dell 3rd-party PCIe fan response (read-only query):** `{}`\n",
@@ -218,6 +223,20 @@ impl ProbeReport {
         } else {
             "balanced-1u"
         };
+
+        if self.bmc_vendor == "generic" {
+            let obj = serde_json::json!({
+                "name": server_name,
+                "enabled": true,
+                "bmc_vendor": "generic",
+                "monitor_only": true,
+                "idrac_host": host_placeholder,
+                "idrac_username": username,
+                "idrac_password_env": "IDRAC_PW_HOST_01",
+                "emergency_threshold_c": 76
+            });
+            return serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string());
+        }
 
         if self.bmc_vendor == "supermicro" {
             let obj = serde_json::json!({
@@ -771,7 +790,16 @@ pub fn run_probe<R: IpmiRunner>(
             }
         };
 
-    let (pcie_response_status, manual_fan_support) = if server.bmc_vendor == BmcVendor::Supermicro {
+    let (pcie_response_status, manual_fan_support) = if server.bmc_vendor == BmcVendor::Generic {
+        notes.push(
+            "Generic IPMI 2.0 mode is strictly read-only (`monitor_only: true`, 0 OEM fan writes) — works with HPE iLO, Lenovo XClarity, ASRock Rack, Gigabyte, Cisco CIMC, and other standard IPMI 2.0 BMCs. Use `control_sensors`, `inlet_sensor`, and `exhaust_sensor` if your board uses custom SDR names."
+                .to_string(),
+        );
+        (
+            "skipped (generic IPMI 2.0 read-only mode)".to_string(),
+            "read-only telemetry only (0 OEM fan writes; monitor_only enforced)".to_string(),
+        )
+    } else if server.bmc_vendor == BmcVendor::Supermicro {
         let mut mode_status =
             match runner.run(server, &["raw", "0x30", "0x45", "0x00"], timeout_seconds) {
                 Ok(out) => {

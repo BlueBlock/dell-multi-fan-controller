@@ -85,7 +85,7 @@ Usage:\n  \
   {name} --healthcheck [--config <path>] [--web-ui-bind <addr>]\n  \
   {name} --test-webhooks [--config <path>]\n  \
   {name} --probe [--config <path>] [--server <name>] [--generate-config]\n  \
-  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-vendor dell|supermicro] [--probe-timeout <sec>] [--generate-config]\n  \
+  IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-vendor dell|supermicro|generic] [--probe-timeout <sec>] [--generate-config]\n  \
   {name} --summarize-log <path> [--config <path>]\n  \
   {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
@@ -100,7 +100,7 @@ Options:\n  \
   --server <name>          Limit --probe to one server name from servers.json\n  \
   --probe-host <host>      Run standalone read-only scrubbed probe (reads password from $IPMI_PASSWORD)\n  \
   --probe-user <user>      BMC/iDRAC username for --probe-host (default: root)\n  \
-  --probe-vendor <vendor>  BMC vendor for --probe-host: dell (default) or supermicro\n  \
+  --probe-vendor <vendor>  BMC vendor for --probe-host: dell (default), supermicro, or generic\n  \
   --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
   --generate-config        Emit a starter servers.json server snippet alongside --probe / --probe-host\n  \
   --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
@@ -691,7 +691,7 @@ fn main() -> ExitCode {
                     }
                     None => {
                         eprintln!(
-                            "Fatal CLI error: --probe-vendor requires 'dell' or 'supermicro'"
+                            "Fatal CLI error: --probe-vendor requires 'dell', 'supermicro', or 'generic'"
                         );
                         return ExitCode::FAILURE;
                     }

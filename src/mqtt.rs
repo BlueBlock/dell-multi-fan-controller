@@ -273,6 +273,11 @@ fn device_object_for_vendor(server_name: &str, server_slug: &str, vendor: BmcVen
             "Supermicro (dell-multi-fan-controller)",
             "Supermicro IPMI Fan Controller (Experimental)",
         ),
+        BmcVendor::Generic => (
+            format!("IPMI BMC Monitor ({server_name})"),
+            "Generic IPMI 2.0 (dell-multi-fan-controller)",
+            "Generic IPMI 2.0 Read-Only Monitor",
+        ),
     };
     json!({
         "identifiers": [format!("dmfc_{server_slug}")],
@@ -485,10 +490,10 @@ pub fn build_server_discovery_messages_for_vendor(
         EntitySpec {
             component: "binary_sensor",
             object_id: "reachable",
-            name: if vendor == BmcVendor::Supermicro {
-                "BMC Reachable"
-            } else {
+            name: if vendor == BmcVendor::Dell {
                 "iDRAC Reachable"
+            } else {
+                "BMC Reachable"
             },
             value_template: "{{ value_json.online }}",
             unit: None,
@@ -585,8 +590,8 @@ pub fn build_server_discovery_messages_for_vendor(
         let topic = format!("{}/select/{}/profile/config", cfg.discovery_prefix, node_id);
         let cmd_topic = server_profile_command_topic(cfg, server_name);
         let auto_label = match vendor {
-            BmcVendor::Supermicro => "BMC Auto",
             BmcVendor::Dell => "Dell Auto",
+            BmcVendor::Supermicro | BmcVendor::Generic => "BMC Auto",
         };
         let payload = json!({
             "name": "Fan Profile",

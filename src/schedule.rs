@@ -145,7 +145,7 @@ impl OverrideMode {
             OverrideMode::Quiet => "Quiet".to_string(),
             OverrideMode::Turbo => "Turbo".to_string(),
             OverrideMode::DellAuto => match vendor {
-                BmcVendor::Supermicro => "BMC Auto".to_string(),
+                BmcVendor::Supermicro | BmcVendor::Generic => "BMC Auto".to_string(),
                 BmcVendor::Dell => "Dell Auto".to_string(),
             },
             OverrideMode::FixedPct(p) => format!("Fixed {p}%"),

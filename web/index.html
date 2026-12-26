@@ -1306,6 +1306,7 @@ summary:focus-visible,
             <select class="select" id="wiz-srv-vendor">
               <option value="dell">Dell PowerEdge (iDRAC)</option>
               <option value="supermicro">Supermicro X9–X13 (Experimental)</option>
+              <option value="generic">Generic IPMI 2.0 (Read-Only Telemetry)</option>
             </select>
           </div>
           <div class="field-group">
@@ -1804,6 +1805,7 @@ summary:focus-visible,
                 <select class="select" id="ed-vendor">
                   <option value="dell">Dell PowerEdge (iDRAC)</option>
                   <option value="supermicro">Supermicro X9–X13 (Experimental)</option>
+                  <option value="generic">Generic IPMI 2.0 (Read-Only Telemetry)</option>
                 </select>
               </div>
               <div class="field-group">
@@ -2954,7 +2956,7 @@ summary:focus-visible,
         <h3 class="server-name">${esc(server.name)}</h3>
         ${statusBadge(server)}
         ${idracBadge(server)}
-        ${server.bmc_vendor === "supermicro" ? `<span class="badge badge-accent" title="Experimental Supermicro BMC driver">SUPERMICRO EXP</span>` : ""}
+        ${server.bmc_vendor === "supermicro" ? `<span class="badge badge-accent" title="Experimental Supermicro BMC driver">SUPERMICRO EXP</span>` : server.bmc_vendor === "generic" ? `<span class="badge badge-muted" title="Generic IPMI 2.0 read-only telemetry">GENERIC IPMI</span>` : ""}
         ${!isMonitorOnly && server.force_static_mode ? `<span class="badge badge-purple" title="Always stays in manual static mode">FORCE-STATIC</span>` : ""}
         ${!isMonitorOnly && server.inlet_boost_active ? `<span class="badge badge-warn" title="Ambient inlet boost active">INLET BOOST</span>` : ""}
         ${!isMonitorOnly && server.exhaust_boost_active ? `<span class="badge badge-warn" title="Exhaust temp/delta boost active">EXHAUST BOOST</span>` : ""}
@@ -3970,12 +3972,19 @@ summary:focus-visible,
   function toggleWizIfaceFields() {
     const vendor = document.getElementById("wiz-srv-vendor")?.value || "dell";
     const isSm = vendor === "supermicro";
+    const isGeneric = vendor === "generic";
+    const isNonDell = isSm || isGeneric;
     const iface = document.getElementById("wiz-srv-iface")?.value || "lanplus";
     const pwSel = document.getElementById("wiz-srv-pw-mode");
     if (pwSel) {
       const provOpt = pwSel.querySelector('option[value="provision"]');
-      if (provOpt) { provOpt.hidden = isSm; provOpt.disabled = isSm; }
-      if (isSm && pwSel.value === "provision") pwSel.value = "secret_file";
+      if (provOpt) { provOpt.hidden = isNonDell; provOpt.disabled = isNonDell; }
+      if (isNonDell && pwSel.value === "provision") pwSel.value = "secret_file";
+    }
+    const monChk = document.getElementById("wiz-srv-monitor");
+    if (monChk) {
+      if (isGeneric) monChk.checked = true;
+      monChk.disabled = isGeneric;
     }
     const pwMode = pwSel?.value || "provision";
     const isLocal = iface === "open";
@@ -3986,11 +3995,11 @@ summary:focus-visible,
     const smRow = document.getElementById("wiz-sm-row");
     const pcieWrap = document.getElementById("wiz-pcie-wrap");
     if (rem) rem.style.display = isLocal ? "none" : "grid";
-    if (provBox) provBox.style.display = (!isLocal && !isSm && pwMode === "provision") ? "flex" : "none";
+    if (provBox) provBox.style.display = (!isLocal && !isNonDell && pwMode === "provision") ? "flex" : "none";
     if (secRow) secRow.style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
     if (envRow) envRow.style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
     if (smRow) smRow.style.display = isSm ? "grid" : "none";
-    if (pcieWrap) pcieWrap.style.display = isSm ? "none" : "inline-flex";
+    if (pcieWrap) pcieWrap.style.display = isNonDell ? "none" : "inline-flex";
   }
 
   document.getElementById("wiz-srv-vendor")?.addEventListener("change", toggleWizIfaceFields);
@@ -4212,24 +4221,31 @@ summary:focus-visible,
   function toggleEdIfaceFields() {
     const vendor = document.getElementById("ed-vendor")?.value || "dell";
     const isSm = vendor === "supermicro";
+    const isGeneric = vendor === "generic";
+    const isNonDell = isSm || isGeneric;
     const iface = document.getElementById("ed-iface")?.value || "lanplus";
     const pwSel = document.getElementById("ed-pw-mode");
     if (pwSel) {
       const provOpt = pwSel.querySelector('option[value="provision"]');
-      if (provOpt) { provOpt.hidden = isSm; provOpt.disabled = isSm; }
-      if (isSm && pwSel.value === "provision") pwSel.value = "secret_file";
+      if (provOpt) { provOpt.hidden = isNonDell; provOpt.disabled = isNonDell; }
+      if (isNonDell && pwSel.value === "provision") pwSel.value = "secret_file";
+    }
+    const monChk = document.getElementById("ed-monitor");
+    if (monChk) {
+      if (isGeneric) monChk.checked = true;
+      monChk.disabled = isGeneric;
     }
     const pwMode = pwSel?.value || "secret_file";
     const isLocal = iface === "open";
     document.getElementById("ed-remote-fields").style.display = isLocal ? "none" : "grid";
     const provBox = document.getElementById("ed-provision-box");
-    if (provBox) provBox.style.display = (!isLocal && !isSm && pwMode === "provision") ? "flex" : "none";
+    if (provBox) provBox.style.display = (!isLocal && !isNonDell && pwMode === "provision") ? "flex" : "none";
     document.getElementById("ed-pw-secret-row").style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
     document.getElementById("ed-pw-env-row").style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
     const smRow = document.getElementById("ed-sm-row");
     const pcieWrap = document.getElementById("ed-pcie-wrap");
     if (smRow) smRow.style.display = isSm ? "grid" : "none";
-    if (pcieWrap) pcieWrap.style.display = isSm ? "none" : "inline-flex";
+    if (pcieWrap) pcieWrap.style.display = isNonDell ? "none" : "inline-flex";
     checkEditorHostSwapWarning();
   }
 
@@ -4295,7 +4311,7 @@ summary:focus-visible,
       return `
         <div class="settings-server-row">
           <div class="settings-server-meta">
-            <strong>${esc(s.name)} ${s.bmc_vendor === "supermicro" ? `<span class="badge badge-accent">SUPERMICRO EXP</span>` : ""} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
+            <strong>${esc(s.name)} ${s.bmc_vendor === "supermicro" ? `<span class="badge badge-accent">SUPERMICRO EXP</span>` : s.bmc_vendor === "generic" ? `<span class="badge badge-muted">GENERIC IPMI</span>` : ""} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
             <span class="settings-server-sub">${s.ipmi_interface === "open" ? "local" : `${esc(s.idrac_host)} · ${esc(s.idrac_username)}`} · Emerg ${s.emergency_threshold_c}°C</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">

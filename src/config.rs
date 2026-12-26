@@ -43,6 +43,7 @@ pub enum BmcVendor {
     #[default]
     Dell,
     Supermicro,
+    Generic,
 }
 
 impl BmcVendor {
@@ -50,6 +51,7 @@ impl BmcVendor {
         match self {
             BmcVendor::Dell => "dell",
             BmcVendor::Supermicro => "supermicro",
+            BmcVendor::Generic => "generic",
         }
     }
 
@@ -57,8 +59,9 @@ impl BmcVendor {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "dell" | "idrac" => Ok(BmcVendor::Dell),
             "supermicro" | "sm" => Ok(BmcVendor::Supermicro),
+            "generic" | "ipmi" | "readonly" | "read-only" => Ok(BmcVendor::Generic),
             other => Err(format!(
-                "bmc_vendor must be 'dell' or 'supermicro', got '{other}'"
+                "bmc_vendor must be 'dell', 'supermicro', or 'generic', got '{other}'"
             )),
         }
     }
@@ -1028,7 +1031,7 @@ struct RawServer {
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
-    monitor_only: bool,
+    monitor_only: Option<bool>,
     #[serde(default)]
     preset: Option<String>,
     #[serde(default)]
@@ -2069,6 +2072,16 @@ where
             None => BmcVendor::Dell,
         };
 
+        let monitor_only = match (bmc_vendor, item.monitor_only) {
+            (BmcVendor::Generic, Some(false)) => {
+                return Err(format!(
+                    "{name}: bmc_vendor 'generic' is strictly read-only telemetry (omit monitor_only or set \"monitor_only\": true)"
+                ));
+            }
+            (BmcVendor::Generic, _) => true,
+            (_, explicit) => explicit.unwrap_or(false),
+        };
+
         let mut supermicro_zones = Vec::new();
         if let Some(raw_zones) = item
             .supermicro_zones
@@ -2219,7 +2232,7 @@ where
                         p.min_fan_pct, p.max_fan_pct
                     ));
                 }
-                if !item.monitor_only && p.target_temp_c >= emergency_threshold_c {
+                if !monitor_only && p.target_temp_c >= emergency_threshold_c {
                     return Err(format!(
                         "{name}: pid target_temp_c ({}C) must be strictly lower than emergency_threshold_c ({}C)",
                         p.target_temp_c, emergency_threshold_c
@@ -2258,7 +2271,7 @@ where
             None => None,
         };
 
-        if control_strategy == ControlStrategy::Pid && !item.monitor_only && pid.is_none() {
+        if control_strategy == ControlStrategy::Pid && !monitor_only && pid.is_none() {
             return Err(format!(
                 "{name}: 'pid' configuration block is required when control_strategy is 'pid'"
             ));
@@ -2473,7 +2486,7 @@ where
         let top_level_curve_unused = all_sm_zones_independent && explicit_top_level_curve;
 
         // In PID mode, fan_curve is optional — synthesize a safe 2-band fallback for UI/emergency/shutdown floor.
-        if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid && !item.monitor_only {
+        if raw_bands.is_empty() && control_strategy == ControlStrategy::Pid && !monitor_only {
             if let Some(ref p) = pid {
                 raw_bands.push(FanBand {
                     temp_gte_c: 0,
@@ -2486,13 +2499,13 @@ where
             }
         }
         // When all Supermicro zones have independent curves, top-level fan_curve may be omitted.
-        if raw_bands.is_empty() && all_sm_zones_independent && !item.monitor_only {
+        if raw_bands.is_empty() && all_sm_zones_independent && !monitor_only {
             if let Some(first_zone) = fan_zones.iter().find(|fz| fz.is_independent()) {
                 raw_bands = first_zone.fan_curve.clone();
             }
         }
         // In monitor_only mode, fan_curve is optional (0 IPMI writes will ever be sent).
-        let fan_curve = if item.monitor_only && raw_bands.is_empty() {
+        let fan_curve = if monitor_only && raw_bands.is_empty() {
             Vec::new()
         } else {
             sort_and_validate_bands(raw_bands, &name)?
@@ -2884,7 +2897,7 @@ where
         servers.push(ServerConfig {
             name,
             enabled: item.enabled,
-            monitor_only: item.monitor_only,
+            monitor_only,
             bmc_vendor,
             supermicro_zones,
             supermicro_auto_mode,
