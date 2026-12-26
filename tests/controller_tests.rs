@@ -23,7 +23,8 @@ use dell_multi_fan_controller::controller::{
     DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::external::{
-    evaluate_external_sensors, parse_external_temp, ExternalTempStore,
+    decode_http_response, evaluate_external_sensors, fetch_url_body, parse_external_temp,
+    ExternalTempStore,
 };
 use dell_multi_fan_controller::ha::{
     parse_http_url, probe_primary_healthz, HaCoordinator, HaTransition,
@@ -7242,4 +7243,99 @@ FAN2             | 42h | cr  | 29.2 | 0 RPM
     // Zone 0: max(40+20, top 60) = 60%; Zone 1: max(50+20, top 50) = 70%.
     assert_eq!(snap7.zones[0].fan_pct, 60);
     assert_eq!(snap7.zones[1].fan_pct, 70);
+}
+
+#[test]
+fn external_http_chunked_large_netdata_response_and_prometheus_label_selector() {
+    // 1. Chunked HTTP response splitting right in the middle of a Prometheus metric line.
+    let chunk1 = b"netdata_smartd_log_temperature_celsius{dimension=\"sda\"} 38.0\nnetdata_smartd_log_tempera";
+    let chunk2 = b"ture_celsius{dimension=\"sdb\"} 43.4 1703500000000\n";
+    let raw = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunk1.len(),
+        std::str::from_utf8(chunk1).unwrap(),
+        chunk2.len(),
+        std::str::from_utf8(chunk2).unwrap()
+    );
+    let body = decode_http_response(raw.as_bytes()).unwrap();
+    let max_disk = parse_external_temp(
+        &body,
+        ExternalSensorFormat::Prometheus,
+        Some("netdata_smartd_log_temperature_celsius"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(max_disk, 43);
+
+    // 2. PromQL-style label filtering ignores non-matching label series (e.g. limit_max=70C).
+    let smartctl_prom = "\
+# TYPE smartctl_device_temperature gauge
+smartctl_device_temperature{device=\"sda\",temperature_type=\"current\"} 37
+smartctl_device_temperature{device=\"sdb\",temperature_type=\"current\"} 41
+smartctl_device_temperature{device=\"sda\",temperature_type=\"limit_max\"} 70
+smartctl_device_temperature{device=\"sda1\",temperature_type=\"current\"} 55
+";
+    let current_only = parse_external_temp(
+        smartctl_prom,
+        ExternalSensorFormat::Prometheus,
+        Some("smartctl_device_temperature{temperature_type=\"current\",device=\"sda\"}"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(current_only, 37);
+    let all_current = parse_external_temp(
+        smartctl_prom,
+        ExternalSensorFormat::Prometheus,
+        Some("smartctl_device_temperature{temperature_type=\"current\"}"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(all_current, 55);
+    let unfiltered = parse_external_temp(
+        smartctl_prom,
+        ExternalSensorFormat::Prometheus,
+        Some("smartctl_device_temperature"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unfiltered, 70);
+
+    // 3. Live local TCP server sending >1.5 MB chunked Netdata-like Prometheus response.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_thread = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .unwrap();
+        let filler = "netdata_system_cpu_percentage{dimension=\"idle\"} 95.0\n".repeat(400);
+        let chunk_hdr = format!("{:x}\r\n", filler.len());
+        for _ in 0..75 {
+            stream.write_all(chunk_hdr.as_bytes()).unwrap();
+            stream.write_all(filler.as_bytes()).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        let tail = "smartctl_device_temperature{device=\"sda\",temperature_type=\"current\"} 44\n";
+        stream
+            .write_all(format!("{:x}\r\n{tail}\r\n0\r\n\r\n", tail.len()).as_bytes())
+            .unwrap();
+    });
+
+    let url = format!("http://127.0.0.1:{port}/api/v1/allmetrics?format=prometheus");
+    let fetched = fetch_url_body(&url, 5).unwrap();
+    server_thread.join().unwrap();
+    assert!(fetched.len() > 1_500_000);
+    let parsed = parse_external_temp(
+        &fetched,
+        ExternalSensorFormat::Prometheus,
+        Some("smartctl_device_temperature{temperature_type=\"current\"}"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(parsed, 44);
 }

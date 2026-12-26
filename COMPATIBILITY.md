@@ -37,7 +37,7 @@ Starting in **`v1.14.0`**, `dell-multi-fan-controller` includes an opt-in, clean
 
 | Motherboard | BMC / Firmware | Status | Zones & Sensors | Notes | Report |
 |---|---|---|---|---|---|
-| **Supermicro X10SRA-F** | AST2400, FW `3.88` (IPMI `2.0`) | Works *(Experimental)* | Zones `0`, `1`; `CPU Temp`, `FAN1`–`FAN4` (`FAN5` `ns` ignored) | Verified read-only `--probe` and active remote `lanplus` fan control from Kubernetes; recommended `"inlet_sensor": "System Temp"`, `"exhaust_sensor": "PCH Temp"`. | [#20](https://github.com/BlueBlock/dell-multi-fan-controller/issues/20) |
+| **Supermicro X10SRA-F** | AST2400 (`0x0857`), FW `3.88` (IPMI `2.0`) | Works *(Experimental)* | Zone `0x00` (`FAN1`–`FAN4`), Zone `0x01` (`FAN5` / `Fan A`); `CPU Temp` | Verified read-only `--probe`, both remote `lanplus` and local `/dev/ipmi0` (`open`), and independent Zone `0x00` / Zone `0x01` PWM control (`FAN1` empty ok); recommended `"inlet_sensor": "System Temp"`, `"exhaust_sensor": "PCH Temp"`. | [#20](https://github.com/BlueBlock/dell-multi-fan-controller/issues/20), [#23](https://github.com/BlueBlock/dell-multi-fan-controller/issues/23) |
 
 - **Known scope & caveats:**
   - **X14 / H14 OpenBMC stacks** use a different IPMI command set and watchdog; `--probe` checks for OpenBMC read-only and flags it if detected.
