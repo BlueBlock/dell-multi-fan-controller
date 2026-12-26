@@ -4,6 +4,30 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0] - 2026-12-26
+
+### Added
+- **Independent Per-Zone Fan Curves & Per-Zone RPM Guards (`src/config.rs`, `src/controller.rs`, `src/external.rs`, `src/ipmi.rs`, `src/telemetry.rs`, `src/mqtt.rs`, `web/index.html`, #25):**
+  - Extended `fan_zones` with optional independent curve mode (`name`, `sensors`, `fan_curve`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`) while keeping existing `offset_pct` / `min_pct` / `max_pct` zone configs 100% backward-compatible.
+  - Added per-zone fan mapping (`fans`) and per-zone RPM guard overrides (`min_fan_rpm_guard`, `max_fan_rpm_guard`) so mixed fan sizes (e.g., 80mm drive-bay fans vs. smaller high-RPM CPU coolers) can enforce distinct stall/runaway limits and show zone labels on Web UI fan tiles.
+  - Enforced strict zone isolation: independent zones never fall back to the top-level CPU curve; missing/stale zone sensors fall back to `stale_fan_pct` only for their bound zone(s), and zone-only `external_sensors` (empty top-level `fan_curve`) do not bleed `stale_fan_pct` into the top-level curve.
+  - Top-level `fan_curve` may be omitted on Supermicro hosts where every zone in `supermicro_zones` defines an independent curve; if still configured, the Web UI surfaces an informational `top-level-curve-unused` notice.
+  - Any zone hitting `emergency_threshold_c` triggers full-chassis thermal emergency fallback with `emergency_release_delta_c` recovery hysteresis; temporary manual/profile overrides and `force_static_mode` failed-fan boosts apply cleanly across independent zones.
+  - Exposed per-zone telemetry in `/api/status` (`zones`), Prometheus (`dmfc_server_zone_fan_duty_percent`, `dmfc_server_zone_temp_celsius`), Home Assistant MQTT state payloads (`zones`), and Web UI zone chips.
+- **Supermicro Setup Wizard, Settings UI & `--probe-vendor` CLI (`src/main.rs`, `src/settings.rs`, `web/index.html`, #24):**
+  - Added `--probe-vendor dell|supermicro` for standalone `--probe-host` runs, plus `bmc_vendor`, `supermicro_zones`, `inlet_sensor`, and `exhaust_sensor` fields in the First-Time Setup Wizard and Settings editor with BMC-neutral labels.
+- **Client-Side Copy AI Prompt, Tuning & Diagnostics Framing, and Quick Guide (`web/index.html`, `README.md`):**
+  - Added 100% offline, client-side **Copy AI Prompt** actions (with scrubbed telemetry and full schema keys including independent `fan_zones`) in the Curve Sandbox and Tuning & Diagnostics modal, plus a Quick Guide — zero API keys or outbound AI requests.
+- **Prometheus External Sensor Label Selectors (`src/external.rs`, #27):**
+  - Added optional PromQL-style `{label="value"}` filtering inside `external_sensors[].metric` (e.g., `smartctl_device_temperature{temperature_type="current"}`) while keeping plain metric-name max arbitration unchanged.
+
+### Fixed
+- **Chunked & Large External HTTP Sensor Polling (`src/external.rs`, #27):**
+  - Added pure-Rust `Transfer-Encoding: chunked` decoding, sent `Accept-Encoding: identity`, and raised the HTTP response size cap from 1 MB to 8 MB so large chunked endpoints (such as TrueNAS Netdata `/api/v1/allmetrics?format=prometheus`) never split lines or truncate SMART metrics.
+- **Documentation & Compatibility (`COMPATIBILITY.md`, `README.md`):**
+  - Updated **Supermicro X10SRA-F** in `COMPATIBILITY.md` with verified `lanplus` + `/dev/ipmi0` and independent Zone `0x00`/`0x01` PWM control findings (#21, #23), fixed the `extra_sdr_sensors` `match` key typo in `README.md`, and highlighted `GET /api/status` fleet rollups (`fleet.*`).
+- **Tests:** Expanded test suite to **125** Rust unit/integration tests and **9** Playwright Web UI E2E tests.
+
 ## [1.14.0] - 2026-12-22
 
 ### Added

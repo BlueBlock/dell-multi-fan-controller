@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.15.0
+
+- Added **independent per-zone fan curves & per-zone RPM guards** (`fan_zones` with `sensors`, `fan_curve`, `name`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`, `fans`, `min_fan_rpm_guard`, and `max_fan_rpm_guard`), with strict zone isolation and per-zone telemetry in Web UI, `/api/status`, Prometheus, and Home Assistant MQTT.
+- Added Supermicro (`bmc_vendor`, `supermicro_zones`) and custom `inlet_sensor` / `exhaust_sensor` fields directly in the Web UI Setup Wizard and Settings editor (plus `--probe-vendor`).
+- Added offline, client-side **Copy AI Prompt** buttons, Tuning & Diagnostics framing, and a Quick Guide in the Web UI (zero cloud AI keys or outbound requests).
+- Hardened HTTP external sensor polling with pure-Rust `Transfer-Encoding: chunked` decoding, an 8 MB response cap (for TrueNAS Netdata Prometheus endpoints), and optional PromQL-style `{label="value"}` filtering in `metric`.
+
 ## 1.14.0
 
 - Added experimental **Supermicro BMC support (`X9`–`X13` / ATEN BMCs)** via `"bmc_vendor": "supermicro"` (remote IPMI `0x30 0x45` / `0x30 0x70 0x66` zone control with prior-mode capture/restore, BMC settle pauses, Supermicro `Probe` output, `SUPERMICRO EXP` UI badge, and Supermicro Home Assistant MQTT Auto-Discovery device metadata; verified on X10SRA-F).
