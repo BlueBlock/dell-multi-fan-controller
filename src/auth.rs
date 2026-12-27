@@ -8,11 +8,12 @@
 //! - PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070)
 //! - ChaCha20-Poly1305 AEAD (RFC 8439)
 
-use crate::controller::log_line;
+use crate::controller::{log_line, timestamp_rfc3339_now};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -598,8 +599,211 @@ pub fn atomic_write_file(path: &Path, content: &[u8], mode: u32) -> Result<(), S
     Ok(())
 }
 
+/// Role-Based Access Control (RBAC) privilege tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer = 1,
+    Operator = 2,
+    Admin = 3,
+}
+
+impl Role {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Ok(Role::Viewer),
+            "operator" => Ok(Role::Operator),
+            "admin" | "administrator" => Ok(Role::Admin),
+            other => Err(format!(
+                "role must be 'viewer', 'operator', or 'admin', got '{other}'"
+            )),
+        }
+    }
+
+    pub fn satisfies(self, required: Role) -> bool {
+        self >= required
+    }
+}
+
+/// Authenticated caller identity resolved from HA Ingress, CIDR-verified Forward-Auth SSO,
+/// local PBKDF2 session cookie, or legacy `web_ui_control_token`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIdentity {
+    pub username: String,
+    pub role: Role,
+    /// `"session"` | `"forward_auth"` | `"ha_ingress"` | `"control_token"`
+    pub auth_method: String,
+    pub via_ha_ingress: bool,
+}
+
+/// Public, non-sensitive summary of a stored RBAC user (never includes password hash or salt).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct UserSummary {
+    pub username: String,
+    pub role: Role,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+/// Pure-stdlib IPv4 / IPv6 CIDR block matcher (zero external crates).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IpCidr {
+    network: IpAddr,
+    prefix_len: u8,
+}
+
+impl IpCidr {
+    /// Parse an IPv4 or IPv6 CIDR (e.g. `"192.0.2.10/32"`, `"198.51.100.0/24"`, `"2001:db8::/32"`)
+    /// or bare IP address (treated as `/32` for IPv4, `/128` for IPv6).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("CIDR entry cannot be empty".to_string());
+        }
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip_clean = ip_str.trim_start_matches('[').trim_end_matches(']');
+        let ip: IpAddr = ip_clean
+            .parse()
+            .map_err(|_| format!("invalid IP address in CIDR '{trimmed}'"))?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| n <= 32)
+                        .ok_or_else(|| format!("invalid IPv4 prefix length in '{trimmed}'"))?,
+                    None => 32,
+                };
+                let mask = ipv4_mask(prefix);
+                let masked = Ipv4Addr::from(u32::from(v4) & mask);
+                Ok(Self {
+                    network: IpAddr::V4(masked),
+                    prefix_len: prefix,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| n <= 128)
+                        .ok_or_else(|| format!("invalid IPv6 prefix length in '{trimmed}'"))?,
+                    None => 128,
+                };
+                let mask = ipv6_mask(prefix);
+                let masked = Ipv6Addr::from(u128::from(v6) & mask);
+                Ok(Self {
+                    network: IpAddr::V6(masked),
+                    prefix_len: prefix,
+                })
+            }
+        }
+    }
+
+    /// Return true when `ip` falls inside this CIDR (normalizing IPv4-mapped IPv6 addresses
+    /// like `::ffff:192.0.2.1` cleanly for dual-stack sockets).
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let normalized_ip = normalize_ip(ip);
+        let normalized_net = normalize_ip(self.network);
+        match (normalized_net, normalized_ip) {
+            (IpAddr::V4(net), IpAddr::V4(addr)) => {
+                let prefix = if matches!(self.network, IpAddr::V6(_)) {
+                    self.prefix_len.saturating_sub(96).min(32)
+                } else {
+                    self.prefix_len
+                };
+                let mask = ipv4_mask(prefix);
+                (u32::from(addr) & mask) == (u32::from(net) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(addr)) => {
+                let mask = ipv6_mask(self.prefix_len);
+                (u128::from(addr) & mask) == (u128::from(net) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+fn ipv4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        !0u32 << (32 - prefix)
+    }
+}
+
+fn ipv6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        !0u128 << (128 - prefix)
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        other => other,
+    }
+}
+
+pub fn parse_cidr_list(raw_list: &[String]) -> Result<Vec<IpCidr>, String> {
+    let mut out = Vec::with_capacity(raw_list.len());
+    for raw in raw_list {
+        out.push(IpCidr::parse(raw)?);
+    }
+    Ok(out)
+}
+
+/// Check whether a raw TCP peer IP string matches any trusted CIDR block.
+pub fn ip_matches_any_cidr(peer_ip: &str, cidrs: &[IpCidr]) -> bool {
+    let clean = peer_ip.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(addr) = clean.parse::<IpAddr>() else {
+        return false;
+    };
+    cidrs.iter().any(|cidr| cidr.contains(addr))
+}
+
+/// Validate and normalize a local RBAC username (`1..=64` ASCII `[a-z0-9._@-]`, starting with alphanumeric).
+pub fn validate_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("Username must be 1 to 64 characters long".to_string());
+    }
+    let mut chars = trimmed.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_alphanumeric() {
+        return Err("Username must start with an ASCII letter or digit".to_string());
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@')) {
+        return Err(
+            "Username may only contain ASCII letters, digits, '.', '_', '-', or '@'".to_string(),
+        );
+    }
+    Ok(trimmed)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredAuthFile {
+struct StoredAuthFileV1 {
     version: u32,
     kdf: String,
     iterations: u32,
@@ -607,8 +811,76 @@ struct StoredAuthFile {
     hash_hex: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredUserRecord {
+    username: String,
+    role: Role,
+    #[serde(default = "default_iterations_fallback")]
+    iterations: u32,
+    salt_hex: String,
+    hash_hex: String,
+    #[serde(default = "default_enabled_true")]
+    enabled: bool,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn default_iterations_fallback() -> u32 {
+    PBKDF2_DEFAULT_ITERATIONS
+}
+
+fn default_enabled_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredAuthFileV2 {
+    version: u32,
+    kdf: String,
+    iterations: u32,
+    users: Vec<StoredUserRecord>,
+}
+
+fn load_stored_auth_file(path: &Path) -> Option<StoredAuthFileV2> {
+    let txt = fs::read_to_string(path).ok()?;
+    let raw: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let ver = raw.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+    if ver >= 2 || raw.get("users").is_some() {
+        let mut v2 = serde_json::from_value::<StoredAuthFileV2>(raw).ok()?;
+        if v2.users.is_empty() {
+            return None;
+        }
+        let default_iters = v2.iterations.max(1);
+        for u in &mut v2.users {
+            if u.iterations == 0 {
+                u.iterations = default_iters;
+            }
+            u.username = u.username.trim().to_ascii_lowercase();
+        }
+        Some(v2)
+    } else {
+        let v1 = serde_json::from_value::<StoredAuthFileV1>(raw).ok()?;
+        let iters = v1.iterations.max(1);
+        Some(StoredAuthFileV2 {
+            version: 2,
+            kdf: v1.kdf,
+            iterations: iters,
+            users: vec![StoredUserRecord {
+                username: "admin".to_string(),
+                role: Role::Admin,
+                iterations: iters,
+                salt_hex: v1.salt_hex,
+                hash_hex: v1.hash_hex,
+                enabled: true,
+                created_at: String::new(),
+            }],
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SessionEntry {
+    username: String,
     created_epoch: f64,
     last_seen_epoch: f64,
 }
@@ -616,15 +888,15 @@ struct SessionEntry {
 #[derive(Debug)]
 struct AuthInner {
     auth_file_path: PathBuf,
-    stored: Option<StoredAuthFile>,
+    stored: Option<StoredAuthFileV2>,
     setup_token: Option<String>,
     sessions: HashMap<[u8; 32], SessionEntry>,
     failed_logins: HashMap<String, Vec<f64>>,
     iterations: u32,
 }
 
-/// Thread-safe Admin authentication, one-time first-run setup token, login rate limiter,
-/// and session store for writable Web UI Setup Wizard & Settings endpoints.
+/// Thread-safe multi-user RBAC authentication, one-time first-run setup token, login rate
+/// limiter, and session store for writable Web UI Setup Wizard & Settings endpoints.
 #[derive(Debug)]
 pub struct AuthManager {
     inner: Mutex<AuthInner>,
@@ -633,7 +905,7 @@ pub struct AuthManager {
 }
 
 impl AuthManager {
-    /// Initialize from `config_dir` (loads `.auth.json` if present; otherwise generates a
+    /// Initialize from `config_dir` (loads `.auth.json` v1 or v2 if present; otherwise generates a
     /// one-time setup token when `writable` is true and logs it once to stdout).
     pub fn new(config_dir: &Path, writable: bool) -> Self {
         Self::with_options(
@@ -661,9 +933,7 @@ impl AuthManager {
         log_token: bool,
     ) -> Self {
         let auth_file_path = config_dir.join(AUTH_FILENAME);
-        let stored = fs::read_to_string(&auth_file_path)
-            .ok()
-            .and_then(|txt| serde_json::from_str::<StoredAuthFile>(&txt).ok());
+        let stored = load_stored_auth_file(&auth_file_path);
 
         let setup_token = if stored.is_none() && writable {
             let tok = explicit_setup_token
@@ -699,12 +969,55 @@ impl AuthManager {
     pub fn is_configured(&self) -> bool {
         self.inner
             .lock()
-            .map(|g| g.stored.is_some())
+            .map(|g| g.stored.as_ref().is_some_and(|s| !s.users.is_empty()))
             .unwrap_or(false)
     }
 
     pub fn needs_setup(&self) -> bool {
         self.writable && !self.is_configured()
+    }
+
+    /// Number of local RBAC users configured in `.auth.json`.
+    pub fn user_count(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.stored.as_ref().map_or(0, |s| s.users.len()))
+            .unwrap_or(0)
+    }
+
+    /// True when more than one local user exists in `.auth.json`.
+    pub fn multi_user_enabled(&self) -> bool {
+        self.user_count() > 1
+    }
+
+    /// Enterprise feature label when multi-user RBAC (`> 1` user) is active.
+    pub fn rbac_enterprise_feature_label(&self) -> Option<String> {
+        let n = self.user_count();
+        if n > 1 {
+            Some(format!("RBAC ({n} users)"))
+        } else {
+            None
+        }
+    }
+
+    /// List all stored local RBAC users (without password hashes or salts).
+    pub fn list_users(&self) -> Vec<UserSummary> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .stored
+            .as_ref()
+            .map(|s| {
+                s.users
+                    .iter()
+                    .map(|u| UserSummary {
+                        username: u.username.clone(),
+                        role: u.role,
+                        enabled: u.enabled,
+                        created_at: u.created_at.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// True ONLY when running inside the Home Assistant Add-on container (`SUPERVISOR_TOKEN` set)
@@ -720,7 +1033,7 @@ impl AuthManager {
     }
 
     /// Complete first-run admin setup by validating the one-time setup token (unless verified HA
-    /// Ingress) and saving the salted PBKDF2-HMAC-SHA256 hash to `.auth.json`.
+    /// Ingress) and saving the salted PBKDF2-HMAC-SHA256 hash to `.auth.json` (`version: 2`).
     pub fn setup_admin(
         &self,
         setup_token: Option<&str>,
@@ -734,15 +1047,7 @@ impl AuthManager {
                 "Config directory is mounted read-only; admin setup is disabled".to_string(),
             ));
         }
-        if new_password.len() < 8 {
-            return Err((
-                400,
-                "Admin password must be at least 8 characters long".to_string(),
-            ));
-        }
-        if new_password.len() > 256 {
-            return Err((400, "Admin password is too long".to_string()));
-        }
+        validate_password_length(new_password, "Admin password")?;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.stored.is_some() {
@@ -764,41 +1069,43 @@ impl AuthManager {
             }
         }
 
-        let salt = random_bytes(16);
-        let mut derived = [0u8; 32];
-        pbkdf2_hmac_sha256(
-            new_password.as_bytes(),
-            &salt,
-            guard.iterations,
-            &mut derived,
-        );
-
-        let record = StoredAuthFile {
-            version: 1,
+        let user = hash_new_user_record("admin", Role::Admin, new_password, true, guard.iterations);
+        let record = StoredAuthFileV2 {
+            version: 2,
             kdf: "pbkdf2-hmac-sha256".to_string(),
             iterations: guard.iterations,
-            salt_hex: hex_encode(&salt),
-            hash_hex: hex_encode(&derived),
+            users: vec![user],
         };
-        let bytes = serde_json::to_vec_pretty(&record)
-            .map_err(|e| (500, format!("failed serializing auth file: {e}")))?;
-        atomic_write_file(&guard.auth_file_path, &bytes, 0o600).map_err(|e| (500, e))?;
+        persist_auth_file_locked(&guard.auth_file_path, &record)?;
 
         guard.stored = Some(record);
         guard.setup_token = None;
         guard.sessions.clear();
 
-        let session_token = issue_session_locked(&mut guard, now_epoch);
+        let session_token = issue_session_locked(&mut guard, "admin", now_epoch);
         Ok(session_token)
     }
 
-    /// Authenticate with Admin password, enforcing per-IP sliding-window rate limiting.
+    /// Authenticate with the default `admin` account (single-admin compatibility helper).
     pub fn login(
         &self,
         client_ip: &str,
         password: &str,
         now_epoch: f64,
     ) -> Result<String, (u16, String)> {
+        self.login_user(client_ip, None, password, now_epoch)
+            .map(|(tok, _)| tok)
+    }
+
+    /// Authenticate a named RBAC user (defaults to `"admin"` when `username` is omitted/empty),
+    /// enforcing per-IP sliding-window rate limiting.
+    pub fn login_user(
+        &self,
+        client_ip: &str,
+        username: Option<&str>,
+        password: &str,
+        now_epoch: f64,
+    ) -> Result<(String, ResolvedIdentity), (u16, String)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // Prune expired failure timestamps for this IP.
@@ -822,25 +1129,69 @@ impl AuthManager {
             ));
         };
 
-        let ok = verify_stored_password(stored, password);
-        if !ok {
+        let multi_user = stored.users.len() > 1;
+        let target_name = match username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => u.to_ascii_lowercase(),
+            None => {
+                if stored.users.len() == 1 {
+                    stored.users[0].username.clone()
+                } else {
+                    "admin".to_string()
+                }
+            }
+        };
+
+        let matched = stored
+            .users
+            .iter()
+            .find(|u| u.username.eq_ignore_ascii_case(&target_name))
+            .cloned();
+
+        let valid_user = match matched {
+            Some(user) if user.enabled && verify_user_password(&user, password) => Some(user),
+            _ => None,
+        };
+
+        let Some(user) = valid_user else {
             guard
                 .failed_logins
                 .entry(client_ip.to_string())
                 .or_default()
                 .push(now_epoch);
-            return Err((401, "Invalid admin password".to_string()));
-        }
+            let msg = if multi_user {
+                "Invalid username or password".to_string()
+            } else {
+                "Invalid admin password".to_string()
+            };
+            return Err((401, msg));
+        };
 
         guard.failed_logins.remove(client_ip);
-        let session_token = issue_session_locked(&mut guard, now_epoch);
-        Ok(session_token)
+        let session_token = issue_session_locked(&mut guard, &user.username, now_epoch);
+        let identity = ResolvedIdentity {
+            username: user.username,
+            role: user.role,
+            auth_method: "session".to_string(),
+            via_ha_ingress: false,
+        };
+        Ok((session_token, identity))
     }
 
     /// Verify an active session cookie token and slide its idle timestamp.
     pub fn validate_session(&self, raw_token: &str, now_epoch: f64) -> bool {
+        self.validate_session_identity(raw_token, now_epoch)
+            .is_some()
+    }
+
+    /// Verify an active session cookie token, slide its idle timestamp, and resolve the user's
+    /// current enabled status and RBAC role.
+    pub fn validate_session_identity(
+        &self,
+        raw_token: &str,
+        now_epoch: f64,
+    ) -> Option<ResolvedIdentity> {
         if raw_token.trim().is_empty() {
-            return false;
+            return None;
         }
         let hash = sha256(raw_token.trim().as_bytes());
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -848,11 +1199,27 @@ impl AuthManager {
             (now_epoch - s.created_epoch) < SESSION_MAX_AGE_SECS
                 && (now_epoch - s.last_seen_epoch) < SESSION_IDLE_TIMEOUT_SECS
         });
-        if let Some(entry) = guard.sessions.get_mut(&hash) {
+        let username = {
+            let entry = guard.sessions.get_mut(&hash)?;
             entry.last_seen_epoch = now_epoch;
-            true
-        } else {
-            false
+            entry.username.clone()
+        };
+        let user = guard.stored.as_ref().and_then(|s| {
+            s.users
+                .iter()
+                .find(|u| u.username.eq_ignore_ascii_case(&username))
+        });
+        match user {
+            Some(u) if u.enabled => Some(ResolvedIdentity {
+                username: u.username.clone(),
+                role: u.role,
+                auth_method: "session".to_string(),
+                via_ha_ingress: false,
+            }),
+            _ => {
+                guard.sessions.remove(&hash);
+                None
+            }
         }
     }
 
@@ -867,9 +1234,20 @@ impl AuthManager {
         }
     }
 
-    /// Change the Admin password, invalidating all existing sessions and issuing a fresh session.
+    /// Change the default `admin` password, invalidating existing sessions and issuing a fresh session.
     pub fn change_password(
         &self,
+        current_password: &str,
+        new_password: &str,
+        now_epoch: f64,
+    ) -> Result<String, (u16, String)> {
+        self.change_password_for_user("admin", current_password, new_password, now_epoch)
+    }
+
+    /// Change the password for `username`, invalidating their prior sessions and issuing a fresh session.
+    pub fn change_password_for_user(
+        &self,
+        username: &str,
         current_password: &str,
         new_password: &str,
         now_epoch: f64,
@@ -877,48 +1255,211 @@ impl AuthManager {
         if !self.writable {
             return Err((405, "Config directory is mounted read-only".to_string()));
         }
-        if new_password.len() < 8 {
-            return Err((
-                400,
-                "New admin password must be at least 8 characters long".to_string(),
-            ));
-        }
-        if new_password.len() > 256 {
-            return Err((400, "New admin password is too long".to_string()));
-        }
+        validate_password_length(new_password, "New password")?;
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ref stored) = guard.stored else {
+        let iterations = guard.iterations;
+        let auth_path = guard.auth_file_path.clone();
+        let Some(ref mut stored) = guard.stored else {
             return Err((409, "Admin account is not configured".to_string()));
         };
-        if !verify_stored_password(stored, current_password) {
-            return Err((401, "Current admin password is incorrect".to_string()));
+        let Some(idx) = stored
+            .users
+            .iter()
+            .position(|u| u.username.eq_ignore_ascii_case(username))
+        else {
+            return Err((404, format!("User '{username}' not found")));
+        };
+        if !verify_user_password(&stored.users[idx], current_password) {
+            return Err((401, "Current password is incorrect".to_string()));
         }
 
-        let salt = random_bytes(16);
-        let mut derived = [0u8; 32];
-        pbkdf2_hmac_sha256(
-            new_password.as_bytes(),
-            &salt,
-            guard.iterations,
-            &mut derived,
-        );
+        let canonical_name = stored.users[idx].username.clone();
+        let role = stored.users[idx].role;
+        let enabled = stored.users[idx].enabled;
+        let created_at = stored.users[idx].created_at.clone();
+        let mut updated =
+            hash_new_user_record(&canonical_name, role, new_password, enabled, iterations);
+        updated.created_at = created_at;
+        stored.users[idx] = updated;
+        stored.version = 2;
+        persist_auth_file_locked(&auth_path, stored)?;
 
-        let record = StoredAuthFile {
-            version: 1,
-            kdf: "pbkdf2-hmac-sha256".to_string(),
-            iterations: guard.iterations,
-            salt_hex: hex_encode(&salt),
-            hash_hex: hex_encode(&derived),
-        };
-        let bytes = serde_json::to_vec_pretty(&record)
-            .map_err(|e| (500, format!("failed serializing auth file: {e}")))?;
-        atomic_write_file(&guard.auth_file_path, &bytes, 0o600).map_err(|e| (500, e))?;
-
-        guard.stored = Some(record);
-        guard.sessions.clear();
-        let session_token = issue_session_locked(&mut guard, now_epoch);
+        guard
+            .sessions
+            .retain(|_, s| !s.username.eq_ignore_ascii_case(&canonical_name));
+        let session_token = issue_session_locked(&mut guard, &canonical_name, now_epoch);
         Ok(session_token)
+    }
+
+    /// Create a new local RBAC user (`version: 2` `.auth.json`).
+    pub fn create_user(
+        &self,
+        username: &str,
+        role: Role,
+        password: &str,
+        enabled: bool,
+    ) -> Result<UserSummary, (u16, String)> {
+        if !self.writable {
+            return Err((405, "Config directory is mounted read-only".to_string()));
+        }
+        let clean_name = validate_username(username).map_err(|e| (400, e))?;
+        validate_password_length(password, "Password")?;
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let iterations = guard.iterations;
+        let auth_path = guard.auth_file_path.clone();
+        let Some(ref mut stored) = guard.stored else {
+            return Err((
+                409,
+                "Complete initial admin setup before adding additional users".to_string(),
+            ));
+        };
+        if stored
+            .users
+            .iter()
+            .any(|u| u.username.eq_ignore_ascii_case(&clean_name))
+        {
+            return Err((409, format!("User '{clean_name}' already exists")));
+        }
+
+        let rec = hash_new_user_record(&clean_name, role, password, enabled, iterations);
+        let summary = UserSummary {
+            username: rec.username.clone(),
+            role: rec.role,
+            enabled: rec.enabled,
+            created_at: rec.created_at.clone(),
+        };
+        stored.users.push(rec);
+        stored.version = 2;
+        persist_auth_file_locked(&auth_path, stored)?;
+        Ok(summary)
+    }
+
+    /// Update a local RBAC user's role, enabled state, or password (enforces last-enabled-Admin guard).
+    pub fn update_user(
+        &self,
+        username: &str,
+        new_role: Option<Role>,
+        new_enabled: Option<bool>,
+        new_password: Option<&str>,
+    ) -> Result<UserSummary, (u16, String)> {
+        if !self.writable {
+            return Err((405, "Config directory is mounted read-only".to_string()));
+        }
+        if let Some(pw) = new_password {
+            validate_password_length(pw, "Password")?;
+        }
+        let clean_name = username.trim().to_ascii_lowercase();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let iterations = guard.iterations;
+        let auth_path = guard.auth_file_path.clone();
+        let Some(ref mut stored) = guard.stored else {
+            return Err((409, "Admin account is not configured".to_string()));
+        };
+        let Some(idx) = stored
+            .users
+            .iter()
+            .position(|u| u.username.eq_ignore_ascii_case(&clean_name))
+        else {
+            return Err((404, format!("User '{clean_name}' not found")));
+        };
+
+        let target_role = new_role.unwrap_or(stored.users[idx].role);
+        let target_enabled = new_enabled.unwrap_or(stored.users[idx].enabled);
+
+        // Last-Admin Guard: ensure at least one enabled Admin remains after this update.
+        let enabled_admins_after = stored
+            .users
+            .iter()
+            .enumerate()
+            .filter(|&(i, u)| {
+                let (r, en) = if i == idx {
+                    (target_role, target_enabled)
+                } else {
+                    (u.role, u.enabled)
+                };
+                en && r == Role::Admin
+            })
+            .count();
+        if enabled_admins_after == 0 {
+            return Err((
+                400,
+                "Cannot demote or disable the last enabled Admin account".to_string(),
+            ));
+        }
+
+        let invalidate_sessions = new_password.is_some()
+            || target_enabled != stored.users[idx].enabled
+            || target_role != stored.users[idx].role;
+
+        let canonical_name = stored.users[idx].username.clone();
+        if let Some(pw) = new_password {
+            let created_at = stored.users[idx].created_at.clone();
+            let mut updated =
+                hash_new_user_record(&canonical_name, target_role, pw, target_enabled, iterations);
+            updated.created_at = created_at;
+            stored.users[idx] = updated;
+        } else {
+            stored.users[idx].role = target_role;
+            stored.users[idx].enabled = target_enabled;
+        }
+        stored.version = 2;
+        let summary = UserSummary {
+            username: stored.users[idx].username.clone(),
+            role: stored.users[idx].role,
+            enabled: stored.users[idx].enabled,
+            created_at: stored.users[idx].created_at.clone(),
+        };
+        persist_auth_file_locked(&auth_path, stored)?;
+
+        if invalidate_sessions {
+            guard
+                .sessions
+                .retain(|_, s| !s.username.eq_ignore_ascii_case(&canonical_name));
+        }
+        Ok(summary)
+    }
+
+    /// Delete a local RBAC user (enforces last-enabled-Admin guard).
+    pub fn delete_user(&self, username: &str) -> Result<(), (u16, String)> {
+        if !self.writable {
+            return Err((405, "Config directory is mounted read-only".to_string()));
+        }
+        let clean_name = username.trim().to_ascii_lowercase();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let auth_path = guard.auth_file_path.clone();
+        let Some(ref mut stored) = guard.stored else {
+            return Err((409, "Admin account is not configured".to_string()));
+        };
+        let Some(idx) = stored
+            .users
+            .iter()
+            .position(|u| u.username.eq_ignore_ascii_case(&clean_name))
+        else {
+            return Err((404, format!("User '{clean_name}' not found")));
+        };
+
+        let enabled_admins_after = stored
+            .users
+            .iter()
+            .enumerate()
+            .filter(|&(i, u)| i != idx && u.enabled && u.role == Role::Admin)
+            .count();
+        if enabled_admins_after == 0 {
+            return Err((
+                400,
+                "Cannot delete the last enabled Admin account".to_string(),
+            ));
+        }
+
+        let removed_name = stored.users.remove(idx).username;
+        stored.version = 2;
+        persist_auth_file_locked(&auth_path, stored)?;
+        guard
+            .sessions
+            .retain(|_, s| !s.username.eq_ignore_ascii_case(&removed_name));
+        Ok(())
     }
 
     /// Measure how long PBKDF2 hashing takes (unused outside diagnostics; avoids dead-code warning).
@@ -927,28 +1468,71 @@ impl AuthManager {
     }
 }
 
-fn verify_stored_password(stored: &StoredAuthFile, password: &str) -> bool {
-    let Ok(salt) = hex_decode(&stored.salt_hex) else {
+fn validate_password_length(pw: &str, label: &str) -> Result<(), (u16, String)> {
+    if pw.len() < 8 {
+        return Err((400, format!("{label} must be at least 8 characters long")));
+    }
+    if pw.len() > 256 {
+        return Err((400, format!("{label} is too long")));
+    }
+    Ok(())
+}
+
+fn hash_new_user_record(
+    username: &str,
+    role: Role,
+    password: &str,
+    enabled: bool,
+    iterations: u32,
+) -> StoredUserRecord {
+    let salt = random_bytes(16);
+    let mut derived = [0u8; 32];
+    pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, &mut derived);
+    StoredUserRecord {
+        username: username.to_string(),
+        role,
+        iterations,
+        salt_hex: hex_encode(&salt),
+        hash_hex: hex_encode(&derived),
+        enabled,
+        created_at: timestamp_rfc3339_now(),
+    }
+}
+
+fn persist_auth_file_locked(path: &Path, record: &StoredAuthFileV2) -> Result<(), (u16, String)> {
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|e| (500, format!("failed serializing auth file: {e}")))?;
+    atomic_write_file(path, &bytes, 0o600).map_err(|e| (500, e))
+}
+
+fn verify_user_password(user: &StoredUserRecord, password: &str) -> bool {
+    let Ok(salt) = hex_decode(&user.salt_hex) else {
         return false;
     };
-    let Ok(expected) = hex_decode(&stored.hash_hex) else {
+    let Ok(expected) = hex_decode(&user.hash_hex) else {
         return false;
     };
     if expected.len() != 32 {
         return false;
     }
     let mut derived = [0u8; 32];
-    pbkdf2_hmac_sha256(password.as_bytes(), &salt, stored.iterations, &mut derived);
+    pbkdf2_hmac_sha256(
+        password.as_bytes(),
+        &salt,
+        user.iterations.max(1),
+        &mut derived,
+    );
     constant_time_eq(&derived, &expected)
 }
 
-fn issue_session_locked(guard: &mut AuthInner, now_epoch: f64) -> String {
+fn issue_session_locked(guard: &mut AuthInner, username: &str, now_epoch: f64) -> String {
     let raw_bytes = random_bytes(32);
     let token = hex_encode(&raw_bytes);
     let hash = sha256(token.as_bytes());
     guard.sessions.insert(
         hash,
         SessionEntry {
+            username: username.to_string(),
             created_epoch: now_epoch,
             last_seen_epoch: now_epoch,
         },

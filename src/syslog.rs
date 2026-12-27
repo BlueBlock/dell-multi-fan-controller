@@ -187,8 +187,12 @@ pub fn format_rfc5424_audit(cfg: &SyslogConfig, entry: &AuditEntry, hostname: &s
     let procid = std::process::id();
     let msgid = sanitize_header_token(&entry.action, 32, "audit");
 
+    let role_sd = match entry.role.as_deref() {
+        Some(r) if !r.trim().is_empty() => format!(" role=\"{}\"", escape_sd_param_value(r)),
+        _ => String::new(),
+    };
     let sd = format!(
-        "[dmfc@32473 kind=\"audit\" actor=\"{}\" client_ip=\"{}\" action=\"{}\" target=\"{}\" result=\"{}\"]",
+        "[dmfc@32473 kind=\"audit\" actor=\"{}\"{role_sd} client_ip=\"{}\" action=\"{}\" target=\"{}\" result=\"{}\"]",
         escape_sd_param_value(&entry.actor),
         escape_sd_param_value(&entry.client_ip),
         escape_sd_param_value(&entry.action),

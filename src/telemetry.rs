@@ -564,6 +564,8 @@ pub struct TelemetryState {
     pub ui_profile_from_env: bool,
     pub active_enterprise_features: Vec<String>,
     pub syslog_warning: Option<String>,
+    pub forward_auth_spoof_warning: Option<String>,
+    pub forward_auth_spoof_count: u64,
     pub pending_confirm: Option<PendingConfirmView>,
     pub override_ttl_minutes: u64,
     pub ha_role: String,
@@ -620,6 +622,8 @@ impl TelemetryState {
             ui_profile_from_env: controller_config.ui_profile_from_env,
             active_enterprise_features: controller_config.active_enterprise_features(),
             syslog_warning: None,
+            forward_auth_spoof_warning: None,
+            forward_auth_spoof_count: 0,
             pending_confirm: None,
             override_ttl_minutes: controller_config.override_ttl_minutes,
             ha_role: controller_config.ha.role.as_str().to_string(),
@@ -662,6 +666,8 @@ impl TelemetryState {
             ui_profile_from_env: env_ui_profile.is_some(),
             active_enterprise_features: Vec::new(),
             syslog_warning: None,
+            forward_auth_spoof_warning: None,
+            forward_auth_spoof_count: 0,
             pending_confirm: None,
             override_ttl_minutes: 120,
             ha_role: HaRole::Standalone.as_str().to_string(),
@@ -686,6 +692,25 @@ impl TelemetryState {
         self.active_enterprise_features = controller_config.active_enterprise_features();
         self.loop_interval_seconds = controller_config.loop_interval_seconds;
         self.max_runtime_minutes = controller_config.max_runtime_minutes;
+    }
+
+    /// Record a rejected spoofed Forward-Auth header from an untrusted TCP peer so the Web UI
+    /// surfaces an actionable security warning (with a 1-click View Audit Log link) even in
+    /// `standard` mode.
+    pub fn record_forward_auth_spoof(&mut self, peer_ip: &str, header_name: &str) {
+        self.forward_auth_spoof_count = self.forward_auth_spoof_count.saturating_add(1);
+        self.forward_auth_spoof_warning = Some(format!(
+            "Security alert: rejected spoofed Forward-Auth header '{header_name}' from untrusted peer {peer_ip} ({} attempt(s)). Verify forward_auth.trusted_proxy_cidrs.",
+            self.forward_auth_spoof_count
+        ));
+    }
+
+    /// Merge active multi-user RBAC (`> 1` user) into an `active_enterprise_features` list.
+    pub fn merge_rbac_enterprise_features(features: &mut Vec<String>, user_count: usize) {
+        features.retain(|f| !f.starts_with("RBAC ("));
+        if user_count > 1 {
+            features.insert(0, format!("RBAC ({user_count} users)"));
+        }
     }
 
     /// Collect `(server_name, in_thermal_emergency, consecutive_errors)` health tuples for
@@ -1954,6 +1979,13 @@ impl TelemetryState {
                 level: "warn".to_string(),
                 code: "syslog-delivery-error".to_string(),
                 message: syslog_msg.clone(),
+            });
+        }
+        if let Some(ref spoof_msg) = self.forward_auth_spoof_warning {
+            fleet_warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "forward-auth-spoof".to_string(),
+                message: spoof_msg.clone(),
             });
         }
         for host in &self.servers {

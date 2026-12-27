@@ -535,9 +535,16 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `debug_log_max_mb` | integer | `10` | Max JSONL file size in MiB before rotating (`0` = unlimited for external `logrotate`) |
 | `debug_log_max_files` | integer | `3` | Number of rotated backups to keep (`.1`, `.2`, ...; `0` = truncate in place) |
 | `debug_log_mode` | string | `"all"` | `"all"` logs every loop tick; `"changes"` logs startup, transitions (step/predictive/PID/linear), emergencies, failed fans, reasserts, mode changes, and errors |
+| `audit_log_path` | string / null | `null` | Optional path to append structured JSONL admin/RBAC audit logs (defaults to sibling `audit.jsonl` alongside `debug_log_path`, else `/logs/audit.jsonl`) |
+| `audit_log_max_mb` | integer | `10` | Max `audit.jsonl` size in MiB before rotating (`0` = unlimited) |
+| `ui_profile` | string | `"standard"` | Non-destructive Web UI display mode: `"standard"` (clean homelab default) or `"enterprise"` (unlocks RBAC, Forward-Auth SSO, Syslog, Audit/History, and Commit-Confirmed UI controls; overridable via `UI_PROFILE`) |
 | `web_ui_enabled` | boolean | `true` | Enable/disable the built-in Web UI (also overridable via `WEB_UI_ENABLED=false` or `--no-web-ui`) |
 | `web_ui_bind` | string | `"0.0.0.0:8080"` | Bind `host:port` for the built-in Web UI (also overridable via `WEB_UI_BIND` or `--web-ui-bind`) |
-| `web_ui_control_token_env` / `_file` / `_token` | string / null | `null` | Optional opt-in Bearer token unlocking `POST /api/override` timed fan profile overrides in the Web UI (strictly read-only `405` when unset) |
+| `web_ui_control_token_env` / `_file` / `_token` | string / null | `null` | Optional opt-in Bearer token unlocking `POST /api/override` timed fan profile overrides in the Web UI (`Operator` actor `control-token`) |
+| `web_ui_require_auth` | boolean | `false` | Require at least `Viewer` authentication (local session, Forward-Auth SSO, or HA Ingress) for dashboard telemetry APIs (`/api/status`, `/api/history`, `/api/events`, `/api/summary`) |
+| `web_ui_public_metrics_health` | boolean | `true` | Keep `/metrics` and `/healthz` publicly scrapeable even when `web_ui_require_auth: true`; set `false` to require authentication on them too |
+| `forward_auth` | object / null | `null` | Optional CIDR-verified Reverse-Proxy Forward-Auth SSO config (see below) |
+| `syslog` | object / null | `null` | Optional non-blocking RFC 5424 Syslog forwarding (`enabled`, `host`, `port`, `protocol`: `"udp"` \| `"tcp"`, `facility`, `app_name`, `include_audit`, `include_alerts`) |
 | `override_ttl_minutes` | integer | `120` | Default auto-expiration TTL (`1..1440` minutes) for temporary Web UI / MQTT profile overrides |
 | `config_watch_seconds` | integer | `15` | Auto-reload validated `servers.json` curve, loop interval, `monitor_only`, and webhook edits in-place (`0` = disabled) |
 | `defaults` | object / null | `null` | Optional fleet-wide server defaults inherited by every entry in `servers[]` (per-server fields win) |
@@ -573,6 +580,76 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `failover_after_seconds` | integer | `90` | Continuous primary failure seconds before standby promotes to Active (`>= 5`) |
 | `failback_delay_seconds` | integer | `60` | Continuous primary recovery seconds before promoted standby yields back (`>= 5`) |
 | `primary_timeout_seconds` | integer | `5` | Per-probe HTTP connect/read timeout in seconds (`>= 1`) |
+
+### Multi-User RBAC & Reverse-Proxy Forward-Auth SSO
+
+Single-admin home installs continue to use a single-password login modal with zero role clutter. For shared teams or enterprise ops, switch **Interface Mode** to `Enterprise` in **Settings → Global & Security** (or set `"ui_profile": "enterprise"`) to manage local **Users & Roles (RBAC)** and **Reverse-Proxy Forward-Auth SSO**:
+
+- **Roles:**
+  - `Viewer` (and anonymous by default unless `web_ui_require_auth: true`): read-only dashboard, `/api/status`, `/api/events`, `/api/history`, `/api/summary`, and `/metrics` / `/healthz` (controlled by `web_ui_public_metrics_health`, default `true`).
+  - `Operator`: `Viewer` + temporary fan overrides (`POST /api/override`), thermal hint acknowledgements (`POST /api/hints/ack`), and read-only hardware probes (`POST /api/probe`). Returns `403 Forbidden` on Settings, raw JSON, Audit Log, Config History/Rollback/Commit-Confirmed, UI profile, Users, and secret provisioning routes.
+  - `Admin`: full control including Settings, Audit Log, Config History/Rollback, and `GET/POST/PUT/DELETE /api/auth/users` (the last enabled Admin cannot be deleted or demoted).
+- **Forward-Auth Security Invariant:** Identity headers are **only** trusted when the actual TCP socket peer IP matches `forward_auth.trusted_proxy_cidrs` (IPv4 or IPv6 CIDR — `X-Forwarded-For` is **never** trusted). Headers arriving from untrusted peers are ignored, audit-logged (`auth.forward_auth_spoof`), and surfaced as a dashboard security warning with a 1-click **View Audit Log** link even in `standard` mode. `default_role` defaults to `"none"` so unmapped users never gain unintended privileges, and `X-DMFC-CSRF: 1` + `Origin`/`Host` checks stay enforced on all mutating routes.
+
+#### Authelia (Traefik / nginx / Caddy)
+
+```json
+"web_ui_require_auth": true,
+"forward_auth": {
+  "enabled": true,
+  "trusted_proxy_cidrs": ["192.0.2.10/32", "2001:db8:1::/64"],
+  "user_header": "Remote-User",
+  "groups_header": "Remote-Groups",
+  "admin_groups": ["dmfc-admins"],
+  "operator_groups": ["dmfc-operators"],
+  "viewer_groups": ["dmfc-viewers"],
+  "default_role": "none"
+}
+```
+
+#### Authentik Proxy Outpost
+
+```json
+"forward_auth": {
+  "enabled": true,
+  "trusted_proxy_cidrs": ["198.51.100.20/32"],
+  "user_header": "X-authentik-username",
+  "groups_header": "X-authentik-groups",
+  "admin_groups": ["authentik Admins", "infra-admins"],
+  "operator_groups": ["sre-operators"],
+  "viewer_groups": ["noc-viewers"],
+  "default_role": "none"
+}
+```
+
+#### Cloudflare Access (via local `cloudflared` / reverse proxy)
+
+```json
+"web_ui_require_auth": true,
+"forward_auth": {
+  "enabled": true,
+  "trusted_proxy_cidrs": ["192.0.2.25/32"],
+  "user_header": "Cf-Access-Authenticated-User-Email",
+  "groups_header": "X-Access-Groups",
+  "admin_groups": ["infra-admins"],
+  "operator_groups": ["ops"],
+  "default_role": "viewer"
+}
+```
+
+#### Tailscale Serve (`tailscale serve`)
+
+```json
+"web_ui_require_auth": true,
+"forward_auth": {
+  "enabled": true,
+  "trusted_proxy_cidrs": ["127.0.0.1/32", "::1/128"],
+  "user_header": "Tailscale-User-Login",
+  "groups_header": "Tailscale-User-Groups",
+  "admin_groups": ["tag:infra-admin"],
+  "default_role": "viewer"
+}
+```
 
 ### Per-Server Settings
 

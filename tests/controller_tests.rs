@@ -5056,6 +5056,9 @@ fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
         web_ui_enabled: false,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         web_ui_control_token: None,
+        web_ui_require_auth: false,
+        web_ui_public_metrics_health: true,
+        forward_auth: None,
         override_ttl_minutes: 120,
         config_watch_seconds: 0,
         mqtt: None,
@@ -8579,7 +8582,7 @@ fn ui_profile_round_trip_preserves_enterprise_syslog_across_standard_saves() {
                 include_audit: true,
                 include_alerts: true,
             }),
-            confirm_timeout_seconds: None,
+            ..GlobalSettingsUpdate::default()
         })
         .unwrap();
     assert_eq!(view_ent.ui_profile, "enterprise");
@@ -8610,7 +8613,7 @@ fn ui_profile_round_trip_preserves_enterprise_syslog_across_standard_saves() {
             audit_log_path: None,
             audit_log_max_mb: None,
             syslog: None,
-            confirm_timeout_seconds: None,
+            ..GlobalSettingsUpdate::default()
         })
         .unwrap();
     assert_eq!(view_after_global.ui_profile, "standard");
@@ -8726,7 +8729,7 @@ fn config_history_retention_cap_redacted_diff_and_rollback() {
                 audit_log_path: None,
                 audit_log_max_mb: None,
                 syslog: None,
-                confirm_timeout_seconds: None,
+                ..GlobalSettingsUpdate::default()
             })
             .unwrap();
     }
@@ -8984,6 +8987,7 @@ fn syslog_rfc5424_framing_udp_tcp_delivery_and_failure_warning() {
     let audit_entry = AuditEntry {
         ts: "2026-12-26T20:00:00Z".to_string(),
         actor: "admin".to_string(),
+        role: None,
         client_ip: "192.0.2.50".to_string(),
         action: "settings.rollback".to_string(),
         target: "snap-01".to_string(),
@@ -9323,4 +9327,877 @@ fn web_api_history_diff_rollback_confirm_and_audit_endpoints() {
         .collect();
     assert!(actions.contains(&"settings.global_save"));
     assert!(actions.contains(&"settings.cancel_confirm"));
+}
+
+// =========================================================================
+// Wave B Enterprise Roadmap Tests: Multi-User RBAC + CIDR Forward-Auth SSO
+// =========================================================================
+
+#[test]
+fn rbac_auth_json_v1_to_v2_upgrade_and_last_admin_guard() {
+    use dell_multi_fan_controller::auth::{hex_encode, pbkdf2_hmac_sha256, Role, AUTH_FILENAME};
+
+    let dir = TempDir::new().unwrap();
+    let auth_path = dir.path().join(AUTH_FILENAME);
+
+    // 1. Write a legacy v1 .auth.json file (exact pre-Wave-B format).
+    let salt = b"0123456789abcdef";
+    let mut derived = [0u8; 32];
+    pbkdf2_hmac_sha256(b"LegacyAdminPass!", salt, 1_000, &mut derived);
+    let v1_json = json!({
+        "version": 1,
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": 1_000,
+        "salt_hex": hex_encode(salt),
+        "hash_hex": hex_encode(&derived),
+    });
+    fs::write(&auth_path, serde_json::to_string_pretty(&v1_json).unwrap()).unwrap();
+
+    // Load v1 seamlessly as single 'admin' Admin account.
+    let auth = AuthManager::with_options(dir.path(), true, 1_000, None, false, false);
+    assert!(auth.is_configured());
+    assert!(!auth.needs_setup());
+    assert_eq!(auth.user_count(), 1);
+    assert!(!auth.multi_user_enabled());
+    assert_eq!(auth.rbac_enterprise_feature_label(), None);
+
+    // Legacy single-password login works with no username supplied.
+    let (tok, id) = auth
+        .login_user("192.0.2.10", None, "LegacyAdminPass!", 1000.0)
+        .unwrap();
+    assert_eq!(id.username, "admin");
+    assert_eq!(id.role, Role::Admin);
+    assert!(auth.validate_session(&tok, 1010.0));
+
+    // 2. Last-Admin Guard rejects deleting, demoting, or disabling the only enabled Admin.
+    assert!(auth.delete_user("admin").is_err());
+    assert!(auth
+        .update_user("admin", Some(Role::Operator), None, None)
+        .is_err());
+    assert!(auth
+        .update_user("admin", Some(Role::Viewer), None, None)
+        .is_err());
+    assert!(auth.update_user("admin", None, Some(false), None).is_err());
+
+    // 3. Adding a second user upgrades .auth.json cleanly to version 2 while keeping admin hash intact.
+    let op = auth
+        .create_user("ops-jane", Role::Operator, "OperatorPass#1", true)
+        .unwrap();
+    assert_eq!(op.username, "ops-jane");
+    assert_eq!(op.role, Role::Operator);
+    assert!(auth.multi_user_enabled());
+    assert_eq!(
+        auth.rbac_enterprise_feature_label().as_deref(),
+        Some("RBAC (2 users)")
+    );
+
+    let disk_v2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&auth_path).unwrap()).unwrap();
+    assert_eq!(disk_v2["version"], 2);
+    assert_eq!(disk_v2["users"].as_array().unwrap().len(), 2);
+
+    // Reload from disk and verify both original v1 admin and new operator log in cleanly.
+    let reloaded = AuthManager::with_options(dir.path(), true, 1_000, None, false, false);
+    assert_eq!(reloaded.user_count(), 2);
+    let (_, admin_id) = reloaded
+        .login_user("192.0.2.10", Some("admin"), "LegacyAdminPass!", 2000.0)
+        .unwrap();
+    assert_eq!(admin_id.role, Role::Admin);
+    let (op_tok, op_id) = reloaded
+        .login_user("192.0.2.11", Some("ops-jane"), "OperatorPass#1", 2000.0)
+        .unwrap();
+    assert_eq!(op_id.role, Role::Operator);
+    assert!(reloaded
+        .validate_session_identity(&op_tok, 2005.0)
+        .is_some());
+
+    // Adding a second Admin unlocks demoting/deleting the first Admin.
+    reloaded
+        .create_user("admin-2", Role::Admin, "SecondAdmin#2", true)
+        .unwrap();
+    reloaded
+        .update_user("admin", Some(Role::Operator), None, None)
+        .unwrap();
+    // Now admin-2 is the last enabled Admin -> cannot delete or disable admin-2.
+    assert!(reloaded.delete_user("admin-2").is_err());
+    assert!(reloaded
+        .update_user("admin-2", None, Some(false), None)
+        .is_err());
+}
+
+#[test]
+fn rbac_complete_viewer_operator_admin_endpoint_matrix_and_audit_roles() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::Role;
+    use dell_multi_fan_controller::config::parse_config_str_with_env;
+    use dell_multi_fan_controller::schedule::OverrideStore;
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let initial = json!({
+        "loop_interval_seconds": 30,
+        "web_ui_control_token": "legacy-ctrl-secret",
+        "servers": [{
+            "name": "r630-rbac",
+            "enabled": true,
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "secret-password",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    let (ctrl, srvs) = parse_config_str_with_env(
+        &fs::read_to_string(&cfg_path).unwrap(),
+        "servers.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-setup-rbac".to_string()),
+        true,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let admin_tok = auth
+        .setup_admin(Some("dmfc-setup-rbac"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-user", Role::Operator, "OperatorPass#1", true)
+        .unwrap();
+    auth.create_user("view-user", Role::Viewer, "ViewerPass#1", true)
+        .unwrap();
+    let (op_tok, _) = auth
+        .login_user("192.0.2.21", Some("ops-user"), "OperatorPass#1", now)
+        .unwrap();
+    let (view_tok, _) = auth
+        .login_user("192.0.2.22", Some("view-user"), "ViewerPass#1", now)
+        .unwrap();
+
+    let admin_cookie = format!("dmfc_session={admin_tok}");
+    let op_cookie = format!("dmfc_session={op_tok}");
+    let view_cookie = format!("dmfc_session={view_tok}");
+
+    let settings = Arc::new(SettingsStore::new(cfg_path.clone(), true));
+    let audit = Arc::new(AuditLogger::in_memory());
+    let tel = Arc::new(RwLock::new(TelemetryState::new(&ctrl, &srvs, now, false)));
+    let mut ctx = WebContext::read_only(tel, Arc::new(srvs), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::clone(&settings));
+    ctx.audit = Some(Arc::clone(&audit));
+    ctx.control_token = ctrl.web_ui_control_token.clone();
+    ctx.override_store = Some(OverrideStore::new());
+
+    let probe_mock = MockIpmi::from_outputs(&[
+        "Firmware Revision : 2.86\n",
+        "Product Name : PowerEdge R630\n",
+        "Temp | 0Eh | ok | 3.1 | 48 degrees C\n",
+        "Fan1 | 30h | ok | 7.1 | 3600 RPM\n",
+        "16 05 00 00 00 05 00 01 00 00\n",
+    ]);
+
+    fn make_meta(cookie: &str) -> HttpRequestMeta<'_> {
+        HttpRequestMeta {
+            cookie_header: Some(cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        }
+    }
+
+    // 1. /api/auth/status exposes role, username, auth_method, multi_user_enabled.
+    let st_op = route_request_full(
+        "GET",
+        "/api/auth/status",
+        make_meta(&op_cookie),
+        None,
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(st_op.status_code, 200);
+    let st_op_json: serde_json::Value = serde_json::from_slice(&st_op.body).unwrap();
+    assert_eq!(st_op_json["authenticated"], true);
+    assert_eq!(st_op_json["username"], "ops-user");
+    assert_eq!(st_op_json["role"], "operator");
+    assert_eq!(st_op_json["auth_method"], "session");
+    assert_eq!(st_op_json["multi_user_enabled"], true);
+
+    // 2. Viewer tier: read endpoints succeed (200); Operator & Admin endpoints return 403!
+    for read_path in [
+        "/api/status",
+        "/api/events",
+        "/api/history?server=0&minutes=60",
+        "/api/summary",
+    ] {
+        let r = route_request_full(
+            "GET",
+            read_path,
+            make_meta(&view_cookie),
+            None,
+            &ctx,
+            &probe_mock,
+        );
+        assert_eq!(r.status_code, 200, "Viewer should read {read_path}");
+    }
+    assert_eq!(
+        route_request_full(
+            "POST",
+            "/api/override",
+            make_meta(&view_cookie),
+            Some(r#"{"server":"r630-rbac","profile":"Quiet","ttl_minutes":15}"#),
+            &ctx,
+            &probe_mock
+        )
+        .status_code,
+        403
+    );
+    assert_eq!(
+        route_request_full(
+            "POST",
+            "/api/hints/ack",
+            make_meta(&view_cookie),
+            Some(r#"{"server":"r630-rbac","code":"socket-skew"}"#),
+            &ctx,
+            &probe_mock
+        )
+        .status_code,
+        403
+    );
+    assert_eq!(
+        route_request_full(
+            "POST",
+            "/api/probe",
+            make_meta(&view_cookie),
+            Some(r#"{"server":0}"#),
+            &ctx,
+            &probe_mock
+        )
+        .status_code,
+        403
+    );
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/api/probe/0",
+            make_meta(&view_cookie),
+            None,
+            &ctx,
+            &probe_mock
+        )
+        .status_code,
+        403
+    );
+
+    // 3. Operator tier: Viewer + override + hints/ack + probe succeed (200).
+    let op_ov = route_request_full(
+        "POST",
+        "/api/override",
+        make_meta(&op_cookie),
+        Some(r#"{"server":"r630-rbac","profile":"Quiet","ttl_minutes":15}"#),
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(op_ov.status_code, 200);
+    let op_ack = route_request_full(
+        "POST",
+        "/api/hints/ack",
+        make_meta(&op_cookie),
+        Some(r#"{"server":"r630-rbac","code":"socket-skew"}"#),
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(op_ack.status_code, 200);
+    let op_probe = route_request_full(
+        "POST",
+        "/api/probe",
+        make_meta(&op_cookie),
+        Some(r#"{"server_index":0}"#),
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(op_probe.status_code, 200);
+
+    // 4. Operator AND Viewer MUST strictly receive 403 on ALL Admin & Wave A endpoints!
+    let admin_only_routes: &[(&str, &str, Option<&str>)] = &[
+        ("GET", "/api/settings", None),
+        (
+            "PUT",
+            "/api/settings/global",
+            Some(r#"{"loop_interval_seconds":45}"#),
+        ),
+        (
+            "PUT",
+            "/api/settings/server",
+            Some(r#"{"name":"r630-rbac"}"#),
+        ),
+        (
+            "DELETE",
+            "/api/settings/server",
+            Some(r#"{"name":"r630-rbac"}"#),
+        ),
+        ("GET", "/api/settings/raw", None),
+        (
+            "POST",
+            "/api/settings/raw/validate",
+            Some(r#"{"raw_json":"{}"}"#),
+        ),
+        ("PUT", "/api/settings/raw", Some(r#"{"raw_json":"{}"}"#)),
+        ("GET", "/api/audit", None),
+        ("GET", "/api/audit?format=jsonl", None),
+        ("GET", "/api/settings/history", None),
+        ("GET", "/api/settings/history/diff?id=snap-1", None),
+        ("POST", "/api/settings/rollback", Some(r#"{"id":"snap-1"}"#)),
+        ("POST", "/api/settings/confirm", Some("{}")),
+        ("POST", "/api/settings/cancel-confirm", Some("{}")),
+        (
+            "PUT",
+            "/api/settings/ui-profile",
+            Some(r#"{"ui_profile":"enterprise"}"#),
+        ),
+        ("GET", "/api/auth/users", None),
+        (
+            "POST",
+            "/api/auth/users",
+            Some(r#"{"username":"x","role":"admin","password":"Password123!"}"#),
+        ),
+        (
+            "PUT",
+            "/api/auth/users/ops-user",
+            Some(r#"{"role":"admin"}"#),
+        ),
+        (
+            "DELETE",
+            "/api/auth/users/ops-user",
+            Some(r#"{"username":"ops-user"}"#),
+        ),
+        (
+            "POST",
+            "/api/settings/test-server",
+            Some(r#"{"idrac_host":"192.0.2.10"}"#),
+        ),
+        (
+            "POST",
+            "/api/settings/provision-user",
+            Some(r#"{"server_name":"r630-rbac"}"#),
+        ),
+        ("POST", "/api/wizard/complete", Some(r#"{"servers":[]}"#)),
+    ];
+    for (role_label, cookie) in [
+        ("operator", op_cookie.as_str()),
+        ("viewer", view_cookie.as_str()),
+    ] {
+        for &(m, p, b) in admin_only_routes {
+            let resp = route_request_full(m, p, make_meta(cookie), b, &ctx, &probe_mock);
+            assert_eq!(
+                resp.status_code, 403,
+                "Expected 403 Forbidden for {role_label} on {m} {p}, got {}",
+                resp.status_code
+            );
+        }
+    }
+
+    // 5. Legacy web_ui_control_token still works for POST /api/override (actor=control-token, role=operator).
+    let tok_ov = route_request_full(
+        "POST",
+        "/api/override",
+        HttpRequestMeta {
+            auth_header: Some("Bearer legacy-ctrl-secret"),
+            peer_ip: Some("192.0.2.77"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"r630-rbac","profile":"Turbo","ttl_minutes":10}"#),
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(tok_ov.status_code, 200);
+
+    // 6. Admin accesses Users CRUD + Audit log (recording actor + role) + HA Ingress parity.
+    let users_get = route_request_full(
+        "GET",
+        "/api/auth/users",
+        make_meta(&admin_cookie),
+        None,
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(users_get.status_code, 200);
+    let users_json: serde_json::Value = serde_json::from_slice(&users_get.body).unwrap();
+    assert_eq!(users_json["users"].as_array().unwrap().len(), 3);
+    let users_body = String::from_utf8_lossy(&users_get.body);
+    assert!(!users_body.contains("salt_hex"));
+    assert!(!users_body.contains("hash_hex"));
+
+    let audit_get = route_request_full(
+        "GET",
+        "/api/audit?limit=100",
+        make_meta(&admin_cookie),
+        None,
+        &ctx,
+        &probe_mock,
+    );
+    assert_eq!(audit_get.status_code, 200);
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit_get.body).unwrap();
+    let entries = audit_json["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| {
+        e["actor"] == "ops-user"
+            && e["role"] == "operator"
+            && e["action"] == "override.set"
+            && e["result"] == "ok"
+    }));
+    assert!(entries.iter().any(|e| {
+        e["actor"] == "control-token" && e["role"] == "operator" && e["action"] == "override.set"
+    }));
+    assert!(entries.iter().any(|e| {
+        e["actor"] == "ops-user" && e["role"] == "operator" && e["result"] == "denied"
+    }));
+
+    // Verify existing Wave A audit.jsonl line WITHOUT `role` field still deserializes cleanly!
+    let wave_a_line = r#"{"ts":"2026-12-26T18:00:00Z","actor":"admin","client_ip":"192.0.2.50","action":"settings.global_save","target":"global","result":"ok","detail":"Saved global settings"}"#;
+    let parsed_legacy: dell_multi_fan_controller::audit::AuditEntry =
+        serde_json::from_str(wave_a_line).unwrap();
+    assert_eq!(parsed_legacy.actor, "admin");
+    assert_eq!(parsed_legacy.role, None);
+
+    // 7. HA Ingress parity (172.30.32.2 + X-Ingress-Path + SUPERVISOR_TOKEN -> Admin).
+    let ha_status = route_request_full(
+        "GET",
+        "/api/auth/status",
+        HttpRequestMeta {
+            peer_ip: Some("172.30.32.2"),
+            ingress_path: Some("/api/hassio_ingress/demo"),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &probe_mock,
+    );
+    let ha_json: serde_json::Value = serde_json::from_slice(&ha_status.body).unwrap();
+    assert_eq!(ha_json["authenticated"], true);
+    assert_eq!(ha_json["role"], "admin");
+    assert_eq!(ha_json["auth_method"], "ha_ingress");
+    assert_eq!(ha_json["via_ha_ingress"], true);
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/api/auth/users",
+            HttpRequestMeta {
+                peer_ip: Some("172.30.32.2"),
+                ingress_path: Some("/api/hassio_ingress/demo"),
+                ..HttpRequestMeta::default()
+            },
+            None,
+            &ctx,
+            &probe_mock,
+        )
+        .status_code,
+        200
+    );
+}
+
+#[test]
+fn forward_auth_cidr_matching_spoof_rejection_require_auth_and_standard_preservation() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::{ip_matches_any_cidr, parse_cidr_list, IpCidr, Role};
+    use dell_multi_fan_controller::config::{
+        parse_config_str_with_env, ForwardAuthConfig, ForwardAuthDefaultRole,
+    };
+    use dell_multi_fan_controller::settings::{ForwardAuthSettingsInput, GlobalSettingsUpdate};
+
+    // 1. Pure-stdlib IPv4 & IPv6 CIDR matching (including IPv4-mapped IPv6 for dual-stack sockets).
+    let cidrs = parse_cidr_list(&[
+        "192.0.2.10/32".to_string(),
+        "198.51.100.0/24".to_string(),
+        "2001:db8:abcd::/48".to_string(),
+        "::1".to_string(),
+    ])
+    .unwrap();
+    assert!(ip_matches_any_cidr("192.0.2.10", &cidrs));
+    assert!(ip_matches_any_cidr("::ffff:192.0.2.10", &cidrs));
+    assert!(!ip_matches_any_cidr("192.0.2.11", &cidrs));
+    assert!(ip_matches_any_cidr("198.51.100.254", &cidrs));
+    assert!(!ip_matches_any_cidr("198.51.101.1", &cidrs));
+    assert!(ip_matches_any_cidr("2001:db8:abcd:0001::42", &cidrs));
+    assert!(!ip_matches_any_cidr("2001:db8:9999::1", &cidrs));
+    assert!(ip_matches_any_cidr("::1", &cidrs));
+    assert!(IpCidr::parse("192.0.2.1/33").is_err());
+    assert!(IpCidr::parse("2001:db8::/129").is_err());
+    assert!(IpCidr::parse("not-an-ip/24").is_err());
+
+    // 2. Config validation rejects enabled forward_auth with empty CIDRs or default_role='admin'.
+    let bad_empty_cidrs = json!({
+        "forward_auth": { "enabled": true, "trusted_proxy_cidrs": [] },
+        "servers": [{
+            "name": "s1", "idrac_host": "192.0.2.10", "idrac_username": "root",
+            "idrac_password": "pw", "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    assert!(parse_config_str_with_env(&bad_empty_cidrs.to_string(), "t", |_| None, true).is_err());
+
+    let bad_default_admin = json!({
+        "forward_auth": {
+            "enabled": true,
+            "trusted_proxy_cidrs": ["192.0.2.10/32"],
+            "default_role": "admin"
+        },
+        "servers": [{
+            "name": "s1", "idrac_host": "192.0.2.10", "idrac_username": "root",
+            "idrac_password": "pw", "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    assert!(
+        parse_config_str_with_env(&bad_default_admin.to_string(), "t", |_| None, true).is_err()
+    );
+
+    // 3. Full HTTP routing test: trusted peer, untrusted peer spoof rejection (even with X-Forwarded-For),
+    //    CSRF still enforced under Forward-Auth, web_ui_require_auth + /metrics toggle, and standard-mode preservation.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let cfg_json = json!({
+        "loop_interval_seconds": 30,
+        "ui_profile": "enterprise",
+        "web_ui_require_auth": true,
+        "web_ui_public_metrics_health": true,
+        "forward_auth": {
+            "enabled": true,
+            "trusted_proxy_cidrs": ["192.0.2.10/32", "2001:db8:1::/64"],
+            "user_header": "Remote-User",
+            "groups_header": "Remote-Groups",
+            "admin_groups": ["dmfc-admins"],
+            "operator_groups": ["dmfc-ops"],
+            "viewer_groups": ["dmfc-viewers"],
+            "default_role": "none"
+        },
+        "servers": [{
+            "name": "r730-sso",
+            "enabled": true,
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "root",
+            "idrac_password": "pw",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+    let (ctrl, srvs) = parse_config_str_with_env(
+        &fs::read_to_string(&cfg_path).unwrap(),
+        "servers.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+    assert!(ctrl
+        .active_enterprise_features()
+        .contains(&"Forward-Auth SSO".to_string()));
+
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-setup-sso".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    auth.setup_admin(Some("dmfc-setup-sso"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-local", Role::Operator, "LocalOps#1", true)
+        .unwrap();
+
+    let settings = Arc::new(SettingsStore::new(cfg_path.clone(), true));
+    let audit = Arc::new(AuditLogger::in_memory());
+    let tel = Arc::new(RwLock::new(TelemetryState::new(&ctrl, &srvs, now, false)));
+    let mut ctx = WebContext::read_only(tel, Arc::new(srvs), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::clone(&settings));
+    ctx.audit = Some(Arc::clone(&audit));
+    ctx.set_web_auth_config(
+        ctrl.web_ui_require_auth,
+        ctrl.web_ui_public_metrics_health,
+        ctrl.forward_auth.clone(),
+    );
+    let noop = MockIpmi::from_outputs(&[]);
+
+    // 3a. web_ui_require_auth=true & public_metrics_health=true:
+    //     anonymous GET /api/status -> 401, GET /metrics & /healthz -> 200!
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/api/status",
+            HttpRequestMeta::default(),
+            None,
+            &ctx,
+            &noop
+        )
+        .status_code,
+        401
+    );
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/metrics",
+            HttpRequestMeta::default(),
+            None,
+            &ctx,
+            &noop
+        )
+        .status_code,
+        200
+    );
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/healthz",
+            HttpRequestMeta::default(),
+            None,
+            &ctx,
+            &noop
+        )
+        .status_code,
+        200
+    );
+
+    // 3b. Untrusted peer spoofing Remote-User (even with forged X-Forwarded-For matching trusted CIDR!)
+    //     MUST be rejected, audit-logged, and surfaced as a dashboard security warning.
+    let spoof_headers = vec![
+        ("Remote-User".to_string(), "evil-admin".to_string()),
+        ("Remote-Groups".to_string(), "dmfc-admins".to_string()),
+        ("X-Forwarded-For".to_string(), "192.0.2.10".to_string()),
+    ];
+    let spoof_resp = route_request_full(
+        "GET",
+        "/api/settings",
+        HttpRequestMeta {
+            peer_ip: Some("203.0.113.99"),
+            extra_headers: &spoof_headers,
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(spoof_resp.status_code, 401);
+    let recent_audit = audit.recent(10);
+    assert!(recent_audit.iter().any(|e| {
+        e.action == "auth.forward_auth_spoof"
+            && e.result == "denied"
+            && e.client_ip == "203.0.113.99"
+    }));
+
+    // 3c. Trusted proxy IPv4 & IPv6 peers map groups cleanly; unmapped user gets default_role='none' -> 401.
+    let unmapped_hdrs = vec![
+        ("Remote-User".to_string(), "stranger".to_string()),
+        ("Remote-Groups".to_string(), "random-group".to_string()),
+    ];
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/api/status",
+            HttpRequestMeta {
+                peer_ip: Some("192.0.2.10"),
+                extra_headers: &unmapped_hdrs,
+                ..HttpRequestMeta::default()
+            },
+            None,
+            &ctx,
+            &noop,
+        )
+        .status_code,
+        401
+    );
+
+    let sso_admin_hdrs = vec![
+        ("Remote-User".to_string(), "alice".to_string()),
+        ("Remote-Groups".to_string(), "staff|dmfc-admins".to_string()),
+    ];
+    let sso_status = route_request_full(
+        "GET",
+        "/api/status",
+        HttpRequestMeta {
+            peer_ip: Some("2001:db8:1::42"),
+            extra_headers: &sso_admin_hdrs,
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(sso_status.status_code, 200);
+    let status_json: serde_json::Value = serde_json::from_slice(&sso_status.body).unwrap();
+    // Merged active_enterprise_features includes BOTH RBAC (2 users) AND Forward-Auth SSO!
+    let feats: Vec<&str> = status_json["active_enterprise_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        feats.contains(&"RBAC (2 users)"),
+        "expected RBAC feature in {feats:?}"
+    );
+    assert!(
+        feats.contains(&"Forward-Auth SSO"),
+        "expected Forward-Auth SSO feature in {feats:?}"
+    );
+    // Security warning from earlier spoof attempt surfaces in /api/status warnings!
+    let warn_codes: Vec<&str> = status_json["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["code"].as_str())
+        .collect();
+    assert!(warn_codes.contains(&"forward-auth-spoof"));
+
+    // 3d. CSRF & Origin validation stays strictly active on mutating routes even under Forward-Auth!
+    let csrf_missing = route_request_full(
+        "PUT",
+        "/api/settings/ui-profile",
+        HttpRequestMeta {
+            peer_ip: Some("192.0.2.10"),
+            extra_headers: &sso_admin_hdrs,
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"ui_profile":"standard"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(csrf_missing.status_code, 403);
+
+    // 3e. Switch to `standard` mode & save Global Timing -> preserves forward_auth & .auth.json users untouched!
+    let to_std = route_request_full(
+        "PUT",
+        "/api/settings/ui-profile",
+        HttpRequestMeta {
+            peer_ip: Some("192.0.2.10"),
+            csrf_header: Some("1"),
+            extra_headers: &sso_admin_hdrs,
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"ui_profile":"standard"}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(to_std.status_code, 200);
+
+    let save_in_std = route_request_full(
+        "PUT",
+        "/api/settings/global",
+        HttpRequestMeta {
+            peer_ip: Some("192.0.2.10"),
+            csrf_header: Some("1"),
+            extra_headers: &sso_admin_hdrs,
+            ..HttpRequestMeta::default()
+        },
+        Some(
+            r#"{"loop_interval_seconds":45,"command_timeout_seconds":25,"config_watch_seconds":10}"#,
+        ),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(save_in_std.status_code, 200);
+    let save_json: serde_json::Value = serde_json::from_slice(&save_in_std.body).unwrap();
+    assert_eq!(save_json["settings"]["ui_profile"], "standard");
+    assert_eq!(save_json["settings"]["forward_auth"]["enabled"], true);
+    assert_eq!(
+        save_json["settings"]["forward_auth"]["trusted_proxy_cidrs"],
+        json!(["192.0.2.10/32", "2001:db8:1::/64"])
+    );
+    let set_feats: Vec<&str> = save_json["settings"]["active_enterprise_features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(set_feats.contains(&"RBAC (2 users)"));
+    assert!(set_feats.contains(&"Forward-Auth SSO"));
+    // Local multi-user login & Forward-Auth enforcement still active in standard mode!
+    assert_eq!(auth.user_count(), 2);
+    assert!(auth
+        .login_user("192.0.2.99", Some("ops-local"), "LocalOps#1", 1010.0)
+        .is_ok());
+
+    // 3f. Toggle web_ui_public_metrics_health = false -> anonymous /metrics & /healthz now return 401!
+    settings
+        .save_global_settings(&GlobalSettingsUpdate {
+            web_ui_require_auth: Some(true),
+            web_ui_public_metrics_health: Some(false),
+            forward_auth: Some(ForwardAuthSettingsInput {
+                enabled: true,
+                trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+                user_header: Some("Remote-User".to_string()),
+                groups_header: Some("Remote-Groups".to_string()),
+                admin_groups: vec!["dmfc-admins".to_string()],
+                operator_groups: vec!["dmfc-ops".to_string()],
+                viewer_groups: vec!["dmfc-viewers".to_string()],
+                default_role: Some(ForwardAuthDefaultRole::None.as_str().to_string()),
+            }),
+            ..GlobalSettingsUpdate::default()
+        })
+        .unwrap();
+    ctx.set_web_auth_config(
+        true,
+        false,
+        Some(ForwardAuthConfig {
+            enabled: true,
+            trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+            user_header: "Remote-User".to_string(),
+            groups_header: "Remote-Groups".to_string(),
+            admin_groups: vec!["dmfc-admins".to_string()],
+            operator_groups: vec!["dmfc-ops".to_string()],
+            viewer_groups: vec!["dmfc-viewers".to_string()],
+            default_role: ForwardAuthDefaultRole::None,
+        }),
+    );
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/metrics",
+            HttpRequestMeta::default(),
+            None,
+            &ctx,
+            &noop
+        )
+        .status_code,
+        401
+    );
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/healthz",
+            HttpRequestMeta::default(),
+            None,
+            &ctx,
+            &noop
+        )
+        .status_code,
+        401
+    );
+    let viewer_hdrs = vec![
+        ("Remote-User".to_string(), "bob".to_string()),
+        ("Remote-Groups".to_string(), "dmfc-viewers".to_string()),
+    ];
+    assert_eq!(
+        route_request_full(
+            "GET",
+            "/metrics",
+            HttpRequestMeta {
+                peer_ip: Some("192.0.2.10"),
+                extra_headers: &viewer_hdrs,
+                ..HttpRequestMeta::default()
+            },
+            None,
+            &ctx,
+            &noop,
+        )
+        .status_code,
+        200
+    );
 }

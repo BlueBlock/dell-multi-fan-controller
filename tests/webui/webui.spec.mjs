@@ -1031,6 +1031,17 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         }),
       });
     });
+    await page.route("**/api/auth/users**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          users: [{ username: "admin", role: "admin", enabled: true, created_at: "2026-12-26T18:00:00Z" }],
+          multi_user_enabled: false,
+        }),
+      });
+    });
 
     await page.goto("/");
     await waitForDashboardReady(page);
@@ -1192,6 +1203,17 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
         body: JSON.stringify({ ok: true }),
       });
     });
+    await page.route("**/api/auth/users**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          users: [{ username: "admin", role: "admin", enabled: true, created_at: "2026-12-26T18:00:00Z" }],
+          multi_user_enabled: false,
+        }),
+      });
+    });
 
     await page.goto("/");
     await waitForDashboardReady(page);
@@ -1211,6 +1233,313 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
     await expect(page.locator("#settings-modal")).toHaveClass(/open/);
     await expect(page.locator("#gl-syslog-card")).toBeVisible();
+
+    health.assertHealthy();
+  });
+
+  test("preserves single-admin login simplicity (no username field or role pill) with subtle Sign in as another user link", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = "standard";
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: false,
+          via_ha_ingress: false,
+          encryption_at_rest: false,
+          username: null,
+          role: null,
+          auth_method: null,
+          multi_user_enabled: false,
+          user_count: 1,
+          require_auth: false,
+          forward_auth_enabled: false,
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+
+    // Zero role pill in topbar for single-admin home install.
+    await expect(page.locator("#user-role-badge")).toBeHidden();
+    await expect(page.locator("#btn-topbar-signin")).toBeHidden();
+    await expect(page.locator("#btn-settings")).toBeVisible();
+
+    // Open Settings -> single-password login modal (no Username field visible by default).
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#set-auth-gate")).toBeVisible();
+    await expect(page.locator("#set-login-user-row")).toBeHidden();
+    await expect(page.locator("#set-login-pw")).toBeVisible();
+    await expect(page.locator("#btn-set-toggle-user")).toBeVisible();
+
+    // Subtle link reveals username input on click.
+    await page.locator("#btn-set-toggle-user").click();
+    await expect(page.locator("#set-login-user-row")).toBeVisible();
+    await expect(page.locator("#btn-set-toggle-user")).toBeHidden();
+
+    health.assertHealthy();
+  });
+
+  test("enforces multi-user Viewer and Operator role visibility in dashboard topbar and host cards", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let activeRole = "viewer";
+    let activeUser = "view-sara";
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = "standard";
+      body.active_enterprise_features = ["RBAC (3 users)"];
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: false,
+          username: activeUser,
+          role: activeRole,
+          auth_method: "session",
+          multi_user_enabled: true,
+          user_count: 3,
+          require_auth: false,
+          forward_auth_enabled: false,
+        }),
+      });
+    });
+
+    // 1. Viewer session: role badge visible, Settings / Maintenance / Override / Probe hidden.
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("#user-role-badge")).toBeVisible();
+    await expect(page.locator("#user-role-badge")).toContainText("view-sara · Viewer");
+    await expect(page.locator("#btn-topbar-logout")).toBeVisible();
+    await expect(page.locator("#btn-settings")).toBeHidden();
+    await expect(page.locator("#btn-fleet-maint")).toBeHidden();
+    await expect(page.locator('[data-override-srv]')).toHaveCount(0);
+    await expect(page.locator('[data-probe-idx]')).toHaveCount(0);
+
+    // 2. Operator session: Settings still hidden, Maintenance / Override / Probe visible without Bearer token prompt.
+    activeRole = "operator";
+    activeUser = "ops-jane";
+    await page.locator("#btn-refresh").click();
+    await expect(page.locator("#user-role-badge")).toContainText("ops-jane · Operator");
+    await expect(page.locator("#btn-settings")).toBeHidden();
+    await expect(page.locator("#btn-fleet-maint")).toBeVisible();
+    await expect(page.locator('[data-override-srv]').first()).toBeVisible();
+    await expect(page.locator('[data-probe-idx]').first()).toBeVisible();
+
+    await page.locator("#btn-fleet-maint").click();
+    await expect(page.locator("#override-modal")).toHaveClass(/open/);
+    await expect(page.locator("#ov-token-row")).toBeHidden();
+    await page.keyboard.press("Escape");
+
+    health.assertHealthy();
+  });
+
+  test("manages Users & Roles (RBAC), Forward-Auth SSO in Enterprise mode, and surfaces spoof alert deep-link in Standard mode", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let currentProfile = "standard";
+    const users = [
+      { username: "admin", role: "admin", enabled: true, created_at: "2026-12-26T18:00:00Z" },
+      { username: "ops-jane", role: "operator", enabled: true, created_at: "2026-12-26T18:05:00Z" },
+    ];
+    let forwardAuth = {
+      enabled: true,
+      trusted_proxy_cidrs: ["192.0.2.10/32"],
+      user_header: "Remote-User",
+      groups_header: "Remote-Groups",
+      admin_groups: ["dmfc-admins"],
+      operator_groups: ["dmfc-ops"],
+      viewer_groups: ["dmfc-viewers"],
+      default_role: "none",
+    };
+
+    const activeFeatures = () => {
+      const f = [];
+      if (users.length > 1) f.push(`RBAC (${users.length} users)`);
+      if (forwardAuth.enabled) f.push("Forward-Auth SSO");
+      return f;
+    };
+
+    const makeSettingsView = () => ({
+      config_path: "/app/config/servers.json",
+      config_exists: true,
+      config_writable: true,
+      encryption_at_rest: true,
+      ui_profile: currentProfile,
+      ui_profile_from_env: false,
+      active_enterprise_features: activeFeatures(),
+      loop_interval_seconds: 30,
+      command_timeout_seconds: 20,
+      max_runtime_minutes: 0,
+      config_watch_seconds: 15,
+      debug_log_path: null,
+      audit_log_path: null,
+      audit_log_max_mb: 10,
+      syslog: null,
+      web_ui_require_auth: false,
+      web_ui_public_metrics_health: true,
+      forward_auth: forwardAuth,
+      pending_confirm: null,
+      servers: [],
+    });
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = currentProfile;
+      body.active_enterprise_features = activeFeatures();
+      body.warnings = [
+        ...(body.warnings || []),
+        {
+          level: "warn",
+          code: "forward-auth-spoof",
+          message: "Security alert: rejected spoofed Forward-Auth header 'Remote-User' from untrusted peer 203.0.113.99 (1 attempt(s)).",
+        },
+      ];
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+          username: "admin",
+          role: "admin",
+          auth_method: "session",
+          multi_user_enabled: users.length > 1,
+          user_count: users.length,
+          require_auth: false,
+          forward_auth_enabled: forwardAuth.enabled,
+        }),
+      });
+    });
+    await page.route("**/api/settings", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(makeSettingsView()) });
+    });
+    await page.route("**/api/settings/ui-profile", async (route) => {
+      const req = route.request().postDataJSON();
+      currentProfile = req.ui_profile === "enterprise" ? "enterprise" : "standard";
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, settings: makeSettingsView() }) });
+    });
+    await page.route("**/api/settings/global", async (route) => {
+      const req = route.request().postDataJSON();
+      if (req.forward_auth) forwardAuth = req.forward_auth;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, settings: makeSettingsView() }) });
+    });
+    await page.route("**/api/settings/history", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, snapshots: [], pending_confirm: null }) });
+    });
+    await page.route("**/api/audit**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          writable: true,
+          path: "/logs/audit.jsonl",
+          entries: [
+            {
+              ts: "2026-12-26T20:10:00Z",
+              actor: "anonymous",
+              client_ip: "203.0.113.99",
+              action: "auth.forward_auth_spoof",
+              target: "Remote-User",
+              result: "denied",
+              detail: "Ignored spoofed Forward-Auth header 'Remote-User' from untrusted peer IP 203.0.113.99",
+            },
+          ],
+        }),
+      });
+    });
+    await page.route("**/api/auth/users**", async (route) => {
+      if (route.request().method() === "POST") {
+        const req = route.request().postDataJSON();
+        const created = { username: req.username, role: req.role, enabled: true, created_at: "2026-12-26T20:15:00Z" };
+        users.push(created);
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, user: created, users, multi_user_enabled: users.length > 1 }),
+        });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true, users, multi_user_enabled: users.length > 1 }),
+        });
+      }
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+
+    // Spoof security alert surfaces in Standard mode with 1-click View Audit Log button.
+    const auditBtn = page.locator('#warnings-banner [data-open-enterprise="audit"]');
+    await expect(auditBtn).toBeVisible();
+
+    // Open Settings -> Global & Security in Standard mode: RBAC & Forward-Auth cards hidden, quiet notice reflects BOTH.
+    await page.locator("#btn-settings").click();
+    await page.locator("#set-tab-global").click();
+    await expect(page.locator("#gl-users-card")).toBeHidden();
+    await expect(page.locator("#gl-forward-auth-card")).toBeHidden();
+    await expect(page.locator("#bg-enterprise-notice")).toBeVisible();
+    await expect(page.locator("#bg-enterprise-notice")).toContainText("RBAC (2 users)");
+    await expect(page.locator("#bg-enterprise-notice")).toContainText("Forward-Auth SSO");
+
+    // Switch to Enterprise -> Users & Roles + Forward-Auth SSO cards become visible; add a new Viewer user.
+    await page.locator("#btn-switch-enterprise-inline").click();
+    await expect(page.locator("#gl-users-card")).toBeVisible();
+    await expect(page.locator("#gl-forward-auth-card")).toBeVisible();
+    await expect(page.locator("#rbac-users-list")).toContainText("ops-jane");
+
+    await page.locator("#rbac-new-user").fill("view-alex");
+    await page.locator("#rbac-new-role").selectOption("viewer");
+    await page.locator("#rbac-new-pw").fill("ViewerPass#2026");
+    await page.locator("#btn-rbac-add-user").click();
+    await expect(page.locator("#rbac-users-list")).toContainText("view-alex");
+
+    // Close modal, switch back to Standard, and verify 1-click View Audit Log opens Audit tab showing spoof entry.
+    await page.locator("#btn-prof-standard").click();
+    await page.locator("#btn-close-settings").click();
+    await auditBtn.click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#set-pane-audit")).toBeVisible();
+    await expect(page.locator("#audit-log-list")).toContainText("auth.forward_auth_spoof");
 
     health.assertHealthy();
   });

@@ -16,8 +16,9 @@ use crate::auth::{
     random_bytes, set_mode_best_effort,
 };
 use crate::config::{
-    parse_config_str_with_env, BmcVendor, FanBand, IpmiInterface, IpmiPrivilegeLevel, SecretString,
-    ServerConfig, SyslogConfig, SyslogProtocol, UiProfile,
+    parse_config_str_with_env, BmcVendor, FanBand, ForwardAuthConfig, ForwardAuthDefaultRole,
+    IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, SyslogConfig, SyslogProtocol,
+    UiProfile,
 };
 use crate::controller::timestamp_rfc3339_now;
 use crate::telemetry::FanBandDto;
@@ -168,6 +169,53 @@ pub struct SyslogSettingsInput {
     pub include_alerts: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardAuthSettingsDto {
+    pub enabled: bool,
+    pub trusted_proxy_cidrs: Vec<String>,
+    pub user_header: String,
+    pub groups_header: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub viewer_groups: Vec<String>,
+    pub default_role: String,
+}
+
+impl From<&ForwardAuthConfig> for ForwardAuthSettingsDto {
+    fn from(c: &ForwardAuthConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            trusted_proxy_cidrs: c.trusted_proxy_cidrs.clone(),
+            user_header: c.user_header.clone(),
+            groups_header: c.groups_header.clone(),
+            admin_groups: c.admin_groups.clone(),
+            operator_groups: c.operator_groups.clone(),
+            viewer_groups: c.viewer_groups.clone(),
+            default_role: c.default_role.as_str().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForwardAuthSettingsInput {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trusted_proxy_cidrs: Vec<String>,
+    #[serde(default)]
+    pub user_header: Option<String>,
+    #[serde(default)]
+    pub groups_header: Option<String>,
+    #[serde(default)]
+    pub admin_groups: Vec<String>,
+    #[serde(default)]
+    pub operator_groups: Vec<String>,
+    #[serde(default)]
+    pub viewer_groups: Vec<String>,
+    #[serde(default)]
+    pub default_role: Option<String>,
+}
+
 fn default_syslog_port_u16() -> u16 {
     514
 }
@@ -304,6 +352,9 @@ pub struct SettingsView {
     pub audit_log_path: Option<String>,
     pub audit_log_max_mb: u64,
     pub syslog: Option<SyslogSettingsDto>,
+    pub web_ui_require_auth: bool,
+    pub web_ui_public_metrics_health: bool,
+    pub forward_auth: Option<ForwardAuthSettingsDto>,
     pub pending_confirm: Option<PendingConfirmView>,
     pub servers: Vec<ServerSettingsView>,
 }
@@ -386,7 +437,7 @@ pub struct ServerUpsertRequest {
     pub confirm_timeout_seconds: Option<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct GlobalSettingsUpdate {
     #[serde(default)]
     pub loop_interval_seconds: Option<u64>,
@@ -404,6 +455,12 @@ pub struct GlobalSettingsUpdate {
     pub audit_log_max_mb: Option<u64>,
     #[serde(default)]
     pub syslog: Option<SyslogSettingsInput>,
+    #[serde(default)]
+    pub web_ui_require_auth: Option<bool>,
+    #[serde(default)]
+    pub web_ui_public_metrics_health: Option<bool>,
+    #[serde(default)]
+    pub forward_auth: Option<ForwardAuthSettingsInput>,
     /// Opt-in Commit-Confirmed auto-revert timeout (`60..=600` seconds).
     #[serde(default)]
     pub confirm_timeout_seconds: Option<u64>,
@@ -1025,6 +1082,9 @@ impl SettingsStore {
                 audit_log_path: None,
                 audit_log_max_mb: 10,
                 syslog: None,
+                web_ui_require_auth: false,
+                web_ui_public_metrics_health: true,
+                forward_auth: None,
                 pending_confirm: self.pending_confirm_view(now_ep),
                 servers: Vec::new(),
             });
@@ -1127,9 +1187,28 @@ impl SettingsStore {
             audit_log_path: ctrl.audit_log_path,
             audit_log_max_mb: ctrl.audit_log_max_mb,
             syslog: ctrl.syslog.as_ref().map(SyslogSettingsDto::from),
+            web_ui_require_auth: ctrl.web_ui_require_auth,
+            web_ui_public_metrics_health: ctrl.web_ui_public_metrics_health,
+            forward_auth: ctrl.forward_auth.as_ref().map(ForwardAuthSettingsDto::from),
             pending_confirm: self.pending_confirm_view(now_ep),
             servers: views,
         })
+    }
+
+    /// Read the current web authentication runtime configuration (`web_ui_require_auth`,
+    /// `web_ui_public_metrics_health`, `forward_auth`) from disk for live WebContext sync.
+    pub fn load_web_auth_config(&self) -> (bool, bool, Option<ForwardAuthConfig>) {
+        let Ok(raw_text) = fs::read_to_string(&self.config_path) else {
+            return (false, true, None);
+        };
+        match parse_config_str_with_env(&raw_text, "servers.json", |_| None, false) {
+            Ok((ctrl, _)) => (
+                ctrl.web_ui_require_auth,
+                ctrl.web_ui_public_metrics_health,
+                ctrl.forward_auth,
+            ),
+            Err(_) => (false, true, None),
+        }
     }
 
     /// Non-destructively update ONLY top-level `ui_profile` in `servers.json`.
@@ -1547,6 +1626,60 @@ impl SettingsStore {
                 }),
             );
             changed_parts.push("syslog");
+        }
+        if let Some(req_auth) = req.web_ui_require_auth {
+            root.insert("web_ui_require_auth".into(), json!(req_auth));
+            changed_parts.push("web_auth");
+        }
+        if let Some(pub_mh) = req.web_ui_public_metrics_health {
+            root.insert("web_ui_public_metrics_health".into(), json!(pub_mh));
+            if !changed_parts.contains(&"web_auth") {
+                changed_parts.push("web_auth");
+            }
+        }
+        if let Some(ref fa) = req.forward_auth {
+            let def_role = match fa.default_role.as_deref() {
+                Some(r) => ForwardAuthDefaultRole::parse(r)?,
+                None => ForwardAuthDefaultRole::None,
+            };
+            let cidrs: Vec<String> = fa
+                .trusted_proxy_cidrs
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let clean_vec = |v: &[String]| -> Vec<String> {
+                v.iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            let user_hdr = fa
+                .user_header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Remote-User");
+            let groups_hdr = fa
+                .groups_header
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Remote-Groups");
+            root.insert(
+                "forward_auth".into(),
+                json!({
+                    "enabled": fa.enabled,
+                    "trusted_proxy_cidrs": cidrs,
+                    "user_header": user_hdr,
+                    "groups_header": groups_hdr,
+                    "admin_groups": clean_vec(&fa.admin_groups),
+                    "operator_groups": clean_vec(&fa.operator_groups),
+                    "viewer_groups": clean_vec(&fa.viewer_groups),
+                    "default_role": def_role.as_str(),
+                }),
+            );
+            changed_parts.push("forward_auth");
         }
 
         let candidate = serde_json::to_string_pretty(&Value::Object(root))

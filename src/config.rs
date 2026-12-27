@@ -1,4 +1,4 @@
-use crate::auth::decrypt_secret_value;
+use crate::auth::{decrypt_secret_value, parse_cidr_list, Role};
 use crate::schedule::{parse_hhmm, parse_weekday, ScheduleRule};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -750,6 +750,108 @@ impl Default for HaConfig {
     }
 }
 
+/// Fallback role for reverse-proxy Forward-Auth users whose groups do not match any configured
+/// group list (`"none"` by default so unmapped users never receive unintended privileges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForwardAuthDefaultRole {
+    #[default]
+    None,
+    Viewer,
+    Operator,
+}
+
+impl ForwardAuthDefaultRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ForwardAuthDefaultRole::None => "none",
+            ForwardAuthDefaultRole::Viewer => "viewer",
+            ForwardAuthDefaultRole::Operator => "operator",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "deny" => Ok(ForwardAuthDefaultRole::None),
+            "viewer" => Ok(ForwardAuthDefaultRole::Viewer),
+            "operator" => Ok(ForwardAuthDefaultRole::Operator),
+            other => Err(format!(
+                "forward_auth.default_role must be 'none', 'viewer', or 'operator', got '{other}'"
+            )),
+        }
+    }
+
+    pub fn to_role(self) -> Option<Role> {
+        match self {
+            ForwardAuthDefaultRole::None => None,
+            ForwardAuthDefaultRole::Viewer => Some(Role::Viewer),
+            ForwardAuthDefaultRole::Operator => Some(Role::Operator),
+        }
+    }
+}
+
+/// Optional CIDR-verified Reverse-Proxy Forward-Auth SSO configuration (Authelia, Authentik,
+/// Cloudflare Access, Tailscale, nginx/Caddy/Traefik).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardAuthConfig {
+    pub enabled: bool,
+    pub trusted_proxy_cidrs: Vec<String>,
+    pub user_header: String,
+    pub groups_header: String,
+    pub admin_groups: Vec<String>,
+    pub operator_groups: Vec<String>,
+    pub viewer_groups: Vec<String>,
+    pub default_role: ForwardAuthDefaultRole,
+}
+
+impl Default for ForwardAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trusted_proxy_cidrs: Vec::new(),
+            user_header: "Remote-User".to_string(),
+            groups_header: "Remote-Groups".to_string(),
+            admin_groups: Vec::new(),
+            operator_groups: Vec::new(),
+            viewer_groups: Vec::new(),
+            default_role: ForwardAuthDefaultRole::None,
+        }
+    }
+}
+
+impl ForwardAuthConfig {
+    /// Resolve the highest matching RBAC [`Role`] from a raw reverse-proxy groups header value
+    /// (splitting on `,`, `;`, or `|`). Falls back to `default_role` (`None` by default).
+    pub fn resolve_role_for_groups(&self, raw_groups: Option<&str>) -> Option<Role> {
+        let groups: Vec<String> = raw_groups
+            .unwrap_or_default()
+            .split([',', ';', '|'])
+            .map(|g| g.trim().to_ascii_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+
+        if groups
+            .iter()
+            .any(|g| self.admin_groups.iter().any(|a| a.eq_ignore_ascii_case(g)))
+        {
+            return Some(Role::Admin);
+        }
+        if groups.iter().any(|g| {
+            self.operator_groups
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(g))
+        }) {
+            return Some(Role::Operator);
+        }
+        if groups
+            .iter()
+            .any(|g| self.viewer_groups.iter().any(|v| v.eq_ignore_ascii_case(g)))
+        {
+            return Some(Role::Viewer);
+        }
+        self.default_role.to_role()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerConfig {
     pub loop_interval_seconds: u64,
@@ -766,6 +868,9 @@ pub struct ControllerConfig {
     pub web_ui_enabled: bool,
     pub web_ui_bind: String,
     pub web_ui_control_token: Option<SecretString>,
+    pub web_ui_require_auth: bool,
+    pub web_ui_public_metrics_health: bool,
+    pub forward_auth: Option<ForwardAuthConfig>,
     pub override_ttl_minutes: u64,
     pub config_watch_seconds: u64,
     pub mqtt: Option<MqttConfig>,
@@ -791,6 +896,9 @@ impl Default for ControllerConfig {
             web_ui_enabled: true,
             web_ui_bind: "0.0.0.0:8080".to_string(),
             web_ui_control_token: None,
+            web_ui_require_auth: false,
+            web_ui_public_metrics_health: true,
+            forward_auth: None,
             override_ttl_minutes: 120,
             config_watch_seconds: 15,
             mqtt: None,
@@ -830,6 +938,9 @@ impl ControllerConfig {
     /// whether the Web UI is currently displayed in `standard` or `enterprise` mode.
     pub fn active_enterprise_features(&self) -> Vec<String> {
         let mut features = Vec::new();
+        if self.forward_auth.as_ref().is_some_and(|f| f.enabled) {
+            features.push("Forward-Auth SSO".to_string());
+        }
         if self.syslog.as_ref().is_some_and(|s| s.enabled) {
             features.push("Syslog".to_string());
         }
@@ -1171,6 +1282,26 @@ struct RawSyslogConfig {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawForwardAuthConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    trusted_proxy_cidrs: Vec<String>,
+    #[serde(default)]
+    user_header: Option<String>,
+    #[serde(default)]
+    groups_header: Option<String>,
+    #[serde(default)]
+    admin_groups: Vec<String>,
+    #[serde(default)]
+    operator_groups: Vec<String>,
+    #[serde(default)]
+    viewer_groups: Vec<String>,
+    #[serde(default)]
+    default_role: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_loop_interval")]
     loop_interval_seconds: i64,
@@ -1202,6 +1333,12 @@ struct RawConfig {
     web_ui_control_token_file: Option<String>,
     #[serde(default)]
     web_ui_control_token: Option<String>,
+    #[serde(default)]
+    web_ui_require_auth: bool,
+    #[serde(default = "default_true")]
+    web_ui_public_metrics_health: bool,
+    #[serde(default)]
+    forward_auth: Option<RawForwardAuthConfig>,
     #[serde(default = "default_override_ttl_minutes")]
     override_ttl_minutes: i64,
     #[serde(default = "default_config_watch_seconds")]
@@ -1991,6 +2128,86 @@ fn parse_syslog_facility(val: Option<&serde_json::Value>) -> Result<u8, String> 
     ))
 }
 
+fn validate_http_header_name(name: &str, label: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("{label} cannot be empty"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(format!(
+            "{label} contains invalid HTTP header characters: '{trimmed}'"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_forward_auth_config(
+    raw: Option<RawForwardAuthConfig>,
+) -> Result<Option<ForwardAuthConfig>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let cidrs: Vec<String> = raw
+        .trusted_proxy_cidrs
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if raw.enabled && cidrs.is_empty() {
+        return Err(
+            "forward_auth.trusted_proxy_cidrs must contain at least one CIDR when forward_auth.enabled is true"
+                .to_string(),
+        );
+    }
+    parse_cidr_list(&cidrs).map_err(|e| format!("forward_auth.trusted_proxy_cidrs: {e}"))?;
+
+    let user_header = match raw
+        .user_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => validate_http_header_name(h, "forward_auth.user_header")?,
+        None => "Remote-User".to_string(),
+    };
+    let groups_header = match raw
+        .groups_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) => validate_http_header_name(h, "forward_auth.groups_header")?,
+        None => "Remote-Groups".to_string(),
+    };
+
+    let clean_groups = |list: Vec<String>| -> Vec<String> {
+        list.into_iter()
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect()
+    };
+
+    let default_role = match raw.default_role.as_deref() {
+        Some(r) => ForwardAuthDefaultRole::parse(r)?,
+        None => ForwardAuthDefaultRole::None,
+    };
+
+    Ok(Some(ForwardAuthConfig {
+        enabled: raw.enabled,
+        trusted_proxy_cidrs: cidrs,
+        user_header,
+        groups_header,
+        admin_groups: clean_groups(raw.admin_groups),
+        operator_groups: clean_groups(raw.operator_groups),
+        viewer_groups: clean_groups(raw.viewer_groups),
+        default_role,
+    }))
+}
+
 fn resolve_syslog_config(raw: Option<RawSyslogConfig>) -> Result<Option<SyslogConfig>, String> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -2333,6 +2550,7 @@ where
     let mqtt = resolve_mqtt_config(raw.mqtt, &env_lookup, require_credentials)?;
     let ha = resolve_ha_config(raw.ha, &env_lookup)?;
     let syslog = resolve_syslog_config(raw.syslog)?;
+    let forward_auth = resolve_forward_auth_config(raw.forward_auth)?;
     let webhooks = resolve_webhooks(raw.webhooks, &env_lookup, require_credentials)?;
 
     let controller_config = ControllerConfig {
@@ -2350,6 +2568,9 @@ where
         web_ui_enabled: raw.web_ui_enabled,
         web_ui_bind,
         web_ui_control_token,
+        web_ui_require_auth: raw.web_ui_require_auth,
+        web_ui_public_metrics_health: raw.web_ui_public_metrics_health,
+        forward_auth,
         override_ttl_minutes: raw.override_ttl_minutes as u64,
         config_watch_seconds: raw.config_watch_seconds as u64,
         mqtt,

@@ -20,6 +20,21 @@
     "web_ui_bind": { "type": "string", "default": "0.0.0.0:8080" },
     "web_ui_control_token_env": { "type": ["string", "null"] },
     "web_ui_control_token_file": { "type": ["string", "null"] },
+    "web_ui_require_auth": { "type": "boolean", "default": false },
+    "web_ui_public_metrics_health": { "type": "boolean", "default": true },
+    "forward_auth": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "trusted_proxy_cidrs": { "type": "array", "items": { "type": "string" } },
+        "user_header": { "type": "string", "default": "Remote-User" },
+        "groups_header": { "type": "string", "default": "Remote-Groups" },
+        "admin_groups": { "type": "array", "items": { "type": "string" } },
+        "operator_groups": { "type": "array", "items": { "type": "string" } },
+        "viewer_groups": { "type": "array", "items": { "type": "string" } },
+        "default_role": { "type": "string", "enum": ["none", "viewer", "operator"], "default": "none" }
+      }
+    },
     "override_ttl_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 120 },
     "config_watch_seconds": { "type": "integer", "minimum": 0, "default": 15 },
     "defaults": { "$ref": "#/$defs/serverDefaults" },

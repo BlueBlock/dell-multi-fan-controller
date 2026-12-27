@@ -1,12 +1,12 @@
 use crate::audit::{AuditEntry, AuditLogger};
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, constant_time_eq, extract_cookie,
-    verify_csrf_and_origin, AuthManager, CSRF_HEADER_NAME, SESSION_COOKIE_NAME,
-    SESSION_MAX_AGE_SECS,
+    ip_matches_any_cidr, parse_cidr_list, verify_csrf_and_origin, AuthManager, IpCidr,
+    ResolvedIdentity, Role, CSRF_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
 };
 use crate::config::{
-    ControlStrategy, ControllerConfig, DebugLogMode, FanBand, HaConfig, IpmiInterface,
-    IpmiPrivilegeLevel, SecretString, ServerConfig, UiProfile,
+    ControlStrategy, ControllerConfig, DebugLogMode, FanBand, ForwardAuthConfig, HaConfig,
+    IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, UiProfile,
 };
 use crate::controller::log_line;
 use crate::external::ExternalSensorStatus;
@@ -114,6 +114,45 @@ impl HttpResponse {
     }
 }
 
+/// Live runtime Web UI authentication & Forward-Auth SSO configuration (hot-reloadable).
+#[derive(Debug, Clone)]
+pub struct WebAuthRuntimeConfig {
+    pub require_auth: bool,
+    pub public_metrics_health: bool,
+    pub forward_auth: Option<ForwardAuthConfig>,
+    pub parsed_proxy_cidrs: Vec<IpCidr>,
+}
+
+impl Default for WebAuthRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            require_auth: false,
+            public_metrics_health: true,
+            forward_auth: None,
+            parsed_proxy_cidrs: Vec::new(),
+        }
+    }
+}
+
+impl WebAuthRuntimeConfig {
+    pub fn from_parts(
+        require_auth: bool,
+        public_metrics_health: bool,
+        forward_auth: Option<ForwardAuthConfig>,
+    ) -> Self {
+        let parsed_proxy_cidrs = forward_auth
+            .as_ref()
+            .and_then(|fa| parse_cidr_list(&fa.trusted_proxy_cidrs).ok())
+            .unwrap_or_default();
+        Self {
+            require_auth,
+            public_metrics_health,
+            forward_auth,
+            parsed_proxy_cidrs,
+        }
+    }
+}
+
 pub struct WebContext {
     pub telemetry: Arc<RwLock<TelemetryState>>,
     pub servers: Arc<Vec<ServerConfig>>,
@@ -126,7 +165,9 @@ pub struct WebContext {
     pub override_ttl_minutes: u64,
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
+    pub acked_hints: Arc<Mutex<HashMap<String, f64>>>,
     pub auth: Option<Arc<AuthManager>>,
+    pub web_auth_config: Arc<RwLock<WebAuthRuntimeConfig>>,
     pub settings: Option<Arc<SettingsStore>>,
     pub audit: Option<Arc<AuditLogger>>,
     pub reload_requested: Option<Arc<AtomicBool>>,
@@ -152,11 +193,32 @@ impl WebContext {
             override_ttl_minutes: 120,
             stop_flag: None,
             active_probes: Arc::new(Mutex::new(HashMap::new())),
+            acked_hints: Arc::new(Mutex::new(HashMap::new())),
             auth: None,
+            web_auth_config: Arc::new(RwLock::new(WebAuthRuntimeConfig::default())),
             settings: None,
             audit: None,
             reload_requested: None,
             reload_wake: None,
+        }
+    }
+
+    pub fn set_web_auth_config(
+        &self,
+        require_auth: bool,
+        public_metrics_health: bool,
+        forward_auth: Option<ForwardAuthConfig>,
+    ) {
+        if let Ok(mut guard) = self.web_auth_config.write() {
+            *guard =
+                WebAuthRuntimeConfig::from_parts(require_auth, public_metrics_health, forward_auth);
+        }
+    }
+
+    fn sync_web_auth_from_settings(&self) {
+        if let Some(ref settings) = self.settings {
+            let (req_auth, pub_mh, fa) = settings.load_web_auth_config();
+            self.set_web_auth_config(req_auth, pub_mh, fa);
         }
     }
 
@@ -169,9 +231,24 @@ impl WebContext {
         result: &str,
         detail: &str,
     ) {
+        self.record_audit_with_role(actor, None, client_ip, action, target, result, detail);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_audit_with_role(
+        &self,
+        actor: &str,
+        role: Option<&str>,
+        client_ip: Option<&str>,
+        action: &str,
+        target: &str,
+        result: &str,
+        detail: &str,
+    ) {
         if let Some(ref audit) = self.audit {
-            audit.record(
+            audit.record_with_role(
                 actor,
+                role,
                 client_ip.unwrap_or("local"),
                 action,
                 target,
@@ -181,12 +258,35 @@ impl WebContext {
         }
     }
 
+    fn enrich_settings_view(&self, view: &mut crate::settings::SettingsView) {
+        let user_count = self.auth.as_ref().map_or(0, |a| a.user_count());
+        TelemetryState::merge_rbac_enterprise_features(
+            &mut view.active_enterprise_features,
+            user_count,
+        );
+    }
+
     fn sync_telemetry_from_settings_view(&self, view: &crate::settings::SettingsView) {
+        let user_count = self.auth.as_ref().map_or(0, |a| a.user_count());
         if let Ok(mut guard) = self.telemetry.write() {
             guard.ui_profile = view.ui_profile.clone();
             guard.ui_profile_from_env = view.ui_profile_from_env;
             guard.active_enterprise_features = view.active_enterprise_features.clone();
+            TelemetryState::merge_rbac_enterprise_features(
+                &mut guard.active_enterprise_features,
+                user_count,
+            );
             guard.pending_confirm = view.pending_confirm.clone();
+        }
+    }
+
+    fn sync_rbac_enterprise_feature_in_telemetry(&self) {
+        let user_count = self.auth.as_ref().map_or(0, |a| a.user_count());
+        if let Ok(mut guard) = self.telemetry.write() {
+            TelemetryState::merge_rbac_enterprise_features(
+                &mut guard.active_enterprise_features,
+                user_count,
+            );
         }
     }
 
@@ -234,6 +334,18 @@ pub struct HttpRequestMeta<'a> {
     pub host_header: Option<&'a str>,
     pub ingress_path: Option<&'a str>,
     pub peer_ip: Option<&'a str>,
+    /// All parsed request headers (`(name, value)`) for configurable Forward-Auth SSO headers.
+    pub extra_headers: &'a [(String, String)],
+}
+
+impl<'a> HttpRequestMeta<'a> {
+    /// Case-insensitive lookup of an HTTP header in `extra_headers`.
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.extra_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 fn now_epoch_seconds() -> f64 {
@@ -269,19 +381,194 @@ fn status_text_for(code: u16) -> &'static str {
     }
 }
 
-fn is_admin_authorized(ctx: &WebContext, meta: &HttpRequestMeta<'_>, now: f64) -> (bool, bool) {
-    let Some(ref auth) = ctx.auth else {
-        return (false, false);
-    };
-    if auth.is_verified_ha_ingress(meta.peer_ip, meta.ingress_path) {
-        return (true, true);
-    }
-    if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
-        if auth.validate_session(&tok, now) {
-            return (true, false);
+/// Resolve caller identity using strict trust precedence:
+/// 1. Verified Home Assistant Ingress (`172.30.32.2` + `X-Ingress-Path` + `SUPERVISOR_TOKEN`) -> `Admin`
+/// 2. CIDR-verified Reverse-Proxy Forward-Auth SSO (checks TCP socket `peer_ip`, NEVER `X-Forwarded-For`)
+/// 3. Local PBKDF2 session cookie (`dmfc_session`) -> user's current `Role`
+fn resolve_identity(
+    ctx: &WebContext,
+    meta: &HttpRequestMeta<'_>,
+    now: f64,
+) -> Option<ResolvedIdentity> {
+    // 1. Verified HA Ingress proxy
+    if let Some(ref auth) = ctx.auth {
+        if auth.is_verified_ha_ingress(meta.peer_ip, meta.ingress_path) {
+            return Some(ResolvedIdentity {
+                username: "ha-ingress".to_string(),
+                role: Role::Admin,
+                auth_method: "ha_ingress".to_string(),
+                via_ha_ingress: true,
+            });
         }
     }
-    (false, false)
+
+    // 2. CIDR-verified Reverse-Proxy Forward-Auth SSO
+    let web_auth = ctx
+        .web_auth_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    if let Some(ref fa) = web_auth.forward_auth {
+        if fa.enabled {
+            let raw_user = meta
+                .header(&fa.user_header)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_groups = meta
+                .header(&fa.groups_header)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Security invariant: validate ONLY the actual TCP socket peer IP, NEVER X-Forwarded-For.
+            let peer_trusted = meta
+                .peer_ip
+                .is_some_and(|ip| ip_matches_any_cidr(ip, &web_auth.parsed_proxy_cidrs));
+
+            if !peer_trusted {
+                if raw_user.is_some() || raw_groups.is_some() {
+                    let peer = meta.peer_ip.unwrap_or("unknown");
+                    let spoof_hdr = if raw_user.is_some() {
+                        fa.user_header.as_str()
+                    } else {
+                        fa.groups_header.as_str()
+                    };
+                    ctx.record_audit_with_role(
+                        "anonymous",
+                        None,
+                        meta.peer_ip,
+                        "auth.forward_auth_spoof",
+                        spoof_hdr,
+                        "denied",
+                        &format!(
+                            "Ignored spoofed Forward-Auth header '{}' from untrusted peer IP {}",
+                            spoof_hdr, peer
+                        ),
+                    );
+                    if let Ok(mut tel) = ctx.telemetry.write() {
+                        tel.record_forward_auth_spoof(peer, spoof_hdr);
+                    }
+                }
+            } else if let Some(user) = raw_user {
+                if let Some(role) = fa.resolve_role_for_groups(raw_groups) {
+                    return Some(ResolvedIdentity {
+                        username: user.to_string(),
+                        role,
+                        auth_method: "forward_auth".to_string(),
+                        via_ha_ingress: false,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Local session cookie
+    if let Some(ref auth) = ctx.auth {
+        if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
+            if let Some(id) = auth.validate_session_identity(&tok, now) {
+                return Some(id);
+            }
+        }
+    }
+
+    None
+}
+
+fn require_role<'a>(
+    identity: Option<&'a ResolvedIdentity>,
+    required: Role,
+    ctx: &WebContext,
+    meta: &HttpRequestMeta<'_>,
+    action: &str,
+    target: &str,
+) -> Result<&'a ResolvedIdentity, HttpResponse> {
+    let Some(id) = identity else {
+        let label = match required {
+            Role::Admin => "Admin",
+            Role::Operator => "Operator or Admin",
+            Role::Viewer => "Viewer, Operator, or Admin",
+        };
+        return Err(HttpResponse::json(
+            401,
+            "Unauthorized",
+            &json!({"error": format!("{label} authentication required")}),
+        ));
+    };
+    if !id.role.satisfies(required) {
+        ctx.record_audit_with_role(
+            &id.username,
+            Some(id.role.as_str()),
+            meta.peer_ip,
+            action,
+            target,
+            "denied",
+            &format!(
+                "Role '{}' lacks required '{}' privilege",
+                id.role.as_str(),
+                required.as_str()
+            ),
+        );
+        return Err(HttpResponse::json(
+            403,
+            "Forbidden",
+            &json!({"error": format!("Forbidden: '{}' role required", required.as_str())}),
+        ));
+    }
+    Ok(id)
+}
+
+fn execute_probe_for_index<R: IpmiRunner>(
+    idx: usize,
+    ctx: &WebContext,
+    runner: &R,
+) -> HttpResponse {
+    let current = ctx.current_servers();
+    let Some(server) = current.get(idx) else {
+        return HttpResponse::json(404, "Not Found", &json!({"error": "unknown server index"}));
+    };
+
+    // Prevent concurrent duplicate probes against the same iDRAC session pool.
+    {
+        let mut probes = ctx.active_probes.lock().unwrap_or_else(|e| e.into_inner());
+        if probes.contains_key(&idx) {
+            return HttpResponse::json(
+                429,
+                "Too Many Requests",
+                &json!({"error": "A hardware probe is already running for this host"}),
+            );
+        }
+        probes.insert(idx, ());
+    }
+
+    let report = if ctx.demo_mode {
+        demo_probe_report(idx)
+    } else {
+        let timeout = server.effective_timeout(ctx.default_timeout_seconds);
+        run_probe(runner, server, timeout)
+    };
+
+    if let Ok(mut probes) = ctx.active_probes.lock() {
+        probes.remove(&idx);
+    }
+
+    if !report.has_any_data() {
+        return HttpResponse::json(
+            502,
+            "Bad Gateway",
+            &json!({"error": "All read-only IPMI probe commands failed. Check iDRAC reachability and credentials."}),
+        );
+    }
+
+    let label = format!("Host #{}", idx + 1);
+    let (model, idrac) = extract_probe_hints(&report);
+    HttpResponse::json(
+        200,
+        "OK",
+        &json!({
+            "markdown": report.to_markdown(&label),
+            "model": model,
+            "idrac": idrac,
+        }),
+    )
 }
 
 fn recommend_preset_for_model(model: Option<&str>) -> &'static str {
@@ -451,10 +738,15 @@ pub fn route_request_full<R: IpmiRunner>(
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let now = now_epoch_seconds();
     let auth_header = meta.auth_header;
+    let identity = resolve_identity(ctx, &meta, now);
+    let web_auth = ctx
+        .web_auth_config
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
 
     // --- Auth & Setup Status (GET) ---
     if (method == "GET" || method == "HEAD") && path == "/api/auth/status" {
-        let (authenticated, via_ha_ingress) = is_admin_authorized(ctx, &meta, now);
         let config_writable = ctx.settings.as_ref().is_some_and(|s| s.is_writable())
             && ctx.auth.as_ref().is_some_and(|a| a.is_writable());
         let auth_configured = ctx.auth.as_ref().is_some_and(|a| a.is_configured());
@@ -463,6 +755,14 @@ pub fn route_request_full<R: IpmiRunner>(
             .settings
             .as_ref()
             .is_some_and(|s| s.encryption_at_rest());
+        let multi_user_enabled = ctx.auth.as_ref().is_some_and(|a| a.multi_user_enabled());
+        let user_count = ctx.auth.as_ref().map_or(0, |a| a.user_count());
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        let authenticated = identity.is_some();
+        let via_ha_ingress = identity.as_ref().is_some_and(|i| i.via_ha_ingress);
+        let username = identity.as_ref().map(|i| i.username.as_str());
+        let role = identity.as_ref().map(|i| i.role.as_str());
+        let auth_method = identity.as_ref().map(|i| i.auth_method.as_str());
         return HttpResponse::json(
             200,
             "OK",
@@ -473,7 +773,286 @@ pub fn route_request_full<R: IpmiRunner>(
                 "authenticated": authenticated,
                 "via_ha_ingress": via_ha_ingress,
                 "encryption_at_rest": encryption_at_rest,
+                "username": username,
+                "role": role,
+                "auth_method": auth_method,
+                "multi_user_enabled": multi_user_enabled,
+                "user_count": user_count,
+                "require_auth": web_auth.require_auth,
+                "forward_auth_enabled": forward_auth_enabled,
             }),
+        );
+    }
+
+    // --- Admin-Only RBAC User Management (/api/auth/users[/:username]) ---
+    if path == "/api/auth/users" || path.starts_with("/api/auth/users/") {
+        let Some(ref auth) = ctx.auth else {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "User management is disabled in read-only mode"}),
+            );
+        };
+        if method != "GET" && method != "HEAD" {
+            if let Err(err) =
+                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+            {
+                return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+            }
+        }
+        let admin_id = match require_role(
+            identity.as_ref(),
+            Role::Admin,
+            ctx,
+            &meta,
+            "auth.users",
+            path,
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let actor = admin_id.username.as_str();
+        let actor_role = Some(admin_id.role.as_str());
+
+        if (method == "GET" || method == "HEAD") && path == "/api/auth/users" {
+            let users = auth.list_users();
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "users": users,
+                    "multi_user_enabled": auth.multi_user_enabled(),
+                }),
+            );
+        }
+
+        if !auth.is_writable() {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Config directory is mounted read-only; user management is disabled"}),
+            );
+        }
+
+        let path_username = path
+            .strip_prefix("/api/auth/users/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if method == "POST" && path == "/api/auth/users" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let username = parsed
+                .get("username")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let role_raw = parsed
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("viewer");
+            let role = match Role::parse(role_raw) {
+                Ok(r) => r,
+                Err(e) => return HttpResponse::json(400, "Bad Request", &json!({"error": e})),
+            };
+            let password = parsed
+                .get("password")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let enabled = parsed
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            return match auth.create_user(username, role, password, enabled) {
+                Ok(user) => {
+                    ctx.sync_rbac_enterprise_feature_in_telemetry();
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_create",
+                        &user.username,
+                        "ok",
+                        &format!(
+                            "Created user '{}' (role={}, enabled={})",
+                            user.username,
+                            user.role.as_str(),
+                            user.enabled
+                        ),
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "user": user,
+                            "users": auth.list_users(),
+                            "multi_user_enabled": auth.multi_user_enabled(),
+                        }),
+                    )
+                }
+                Err((code, msg)) => {
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_create",
+                        username,
+                        "error",
+                        &msg,
+                    );
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
+                }
+            };
+        }
+
+        if method == "PUT" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let username = path_username
+                .or_else(|| parsed.get("username").and_then(Value::as_str))
+                .map(str::trim)
+                .unwrap_or_default();
+            if username.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Username is required"}),
+                );
+            }
+            let new_role = match parsed.get("role").and_then(Value::as_str) {
+                Some(r) if !r.trim().is_empty() => match Role::parse(r) {
+                    Ok(role) => Some(role),
+                    Err(e) => return HttpResponse::json(400, "Bad Request", &json!({"error": e})),
+                },
+                _ => None,
+            };
+            let new_enabled = parsed.get("enabled").and_then(Value::as_bool);
+            let new_password = parsed
+                .get("password")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+
+            return match auth.update_user(username, new_role, new_enabled, new_password) {
+                Ok(user) => {
+                    ctx.sync_rbac_enterprise_feature_in_telemetry();
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_update",
+                        &user.username,
+                        "ok",
+                        &format!(
+                            "Updated user '{}' (role={}, enabled={}, password_reset={})",
+                            user.username,
+                            user.role.as_str(),
+                            user.enabled,
+                            new_password.is_some()
+                        ),
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "user": user,
+                            "users": auth.list_users(),
+                            "multi_user_enabled": auth.multi_user_enabled(),
+                        }),
+                    )
+                }
+                Err((code, msg)) => {
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_update",
+                        username,
+                        "error",
+                        &msg,
+                    );
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
+                }
+            };
+        }
+
+        if method == "DELETE" {
+            let parsed_body: Option<Value> = body
+                .filter(|b| !b.trim().is_empty())
+                .and_then(|b| serde_json::from_str(b).ok());
+            let username = path_username
+                .or_else(|| {
+                    parsed_body
+                        .as_ref()
+                        .and_then(|v| v.get("username").and_then(Value::as_str))
+                })
+                .map(str::trim)
+                .unwrap_or_default();
+            if username.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Username is required"}),
+                );
+            }
+            return match auth.delete_user(username) {
+                Ok(()) => {
+                    ctx.sync_rbac_enterprise_feature_in_telemetry();
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_delete",
+                        username,
+                        "ok",
+                        &format!("Deleted user '{username}'"),
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "users": auth.list_users(),
+                            "multi_user_enabled": auth.multi_user_enabled(),
+                        }),
+                    )
+                }
+                Err((code, msg)) => {
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "auth.user_delete",
+                        username,
+                        "error",
+                        &msg,
+                    );
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
+                }
+            };
+        }
+
+        return HttpResponse::json(
+            405,
+            "Method Not Allowed",
+            &json!({"error": "Method not allowed"}),
         );
     }
 
@@ -504,13 +1083,19 @@ pub fn route_request_full<R: IpmiRunner>(
             if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
                 auth.logout(&tok);
             }
-            ctx.record_audit(
-                "admin",
+            let actor = identity
+                .as_ref()
+                .map(|i| i.username.as_str())
+                .unwrap_or("admin");
+            let role = identity.as_ref().map(|i| i.role.as_str());
+            ctx.record_audit_with_role(
+                actor,
+                role,
                 meta.peer_ip,
                 "auth.logout",
                 "session",
                 "ok",
-                "Admin signed out",
+                "User signed out",
             );
             return HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": false}))
                 .with_header("Set-Cookie", build_clear_session_cookie());
@@ -540,19 +1125,24 @@ pub fn route_request_full<R: IpmiRunner>(
                     if let Ok(mut guard) = ctx.telemetry.write() {
                         guard.auth_configured = true;
                     }
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        Some("admin"),
                         meta.peer_ip,
                         "auth.setup",
                         "admin",
                         "ok",
                         "Initial admin password claimed",
                     );
-                    HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
-                        .with_header(
-                            "Set-Cookie",
-                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
-                        )
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({"ok": true, "authenticated": true, "username": "admin", "role": "admin"}),
+                    )
+                    .with_header(
+                        "Set-Cookie",
+                        build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                    )
                 }
                 Err((code, msg)) => {
                     let res_kind = if code == 401 || code == 403 {
@@ -560,33 +1150,52 @@ pub fn route_request_full<R: IpmiRunner>(
                     } else {
                         "error"
                     };
-                    ctx.record_audit(actor, meta.peer_ip, "auth.setup", "admin", res_kind, &msg);
+                    ctx.record_audit_with_role(
+                        actor,
+                        None,
+                        meta.peer_ip,
+                        "auth.setup",
+                        "admin",
+                        res_kind,
+                        &msg,
+                    );
                     HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
                 }
             };
         }
 
         if path == "/api/auth/login" {
+            let username = parsed.get("username").and_then(Value::as_str);
             let password = parsed
                 .get("password")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let client_ip = meta.peer_ip.unwrap_or("unknown");
-            return match auth.login(client_ip, password, now) {
-                Ok(session_tok) => {
-                    ctx.record_audit(
-                        "admin",
+            return match auth.login_user(client_ip, username, password, now) {
+                Ok((session_tok, logged_in)) => {
+                    ctx.record_audit_with_role(
+                        &logged_in.username,
+                        Some(logged_in.role.as_str()),
                         meta.peer_ip,
                         "auth.login",
                         "session",
                         "ok",
-                        "Admin sign-in succeeded",
+                        &format!("Sign-in succeeded (role={})", logged_in.role.as_str()),
                     );
-                    HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
-                        .with_header(
-                            "Set-Cookie",
-                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
-                        )
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "authenticated": true,
+                            "username": logged_in.username,
+                            "role": logged_in.role.as_str(),
+                        }),
+                    )
+                    .with_header(
+                        "Set-Cookie",
+                        build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                    )
                 }
                 Err((code, msg)) => {
                     let action = if code == 429 {
@@ -594,7 +1203,19 @@ pub fn route_request_full<R: IpmiRunner>(
                     } else {
                         "auth.login_failed"
                     };
-                    ctx.record_audit("anonymous", meta.peer_ip, action, "session", "denied", &msg);
+                    let attempted = username
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("anonymous");
+                    ctx.record_audit_with_role(
+                        attempted,
+                        None,
+                        meta.peer_ip,
+                        action,
+                        "session",
+                        "denied",
+                        &msg,
+                    );
                     let mut resp =
                         HttpResponse::json(code, status_text_for(code), &json!({"error": msg}));
                     if code == 429 {
@@ -606,23 +1227,36 @@ pub fn route_request_full<R: IpmiRunner>(
         }
 
         if path == "/api/auth/change-password" {
-            let (authorized, via_ha) = is_admin_authorized(ctx, &meta, now);
-            if !authorized {
-                ctx.record_audit(
+            let Some(ref id) = identity else {
+                ctx.record_audit_with_role(
                     "anonymous",
+                    None,
                     meta.peer_ip,
                     "auth.change_password",
-                    "admin",
+                    "account",
                     "denied",
                     "Unauthorized password change attempt",
                 );
                 return HttpResponse::json(
                     401,
                     "Unauthorized",
-                    &json!({"error": "Admin login required"}),
+                    &json!({"error": "Authentication required"}),
+                );
+            };
+            if id.auth_method == "forward_auth" {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Password changes are managed by your external SSO identity provider"}),
                 );
             }
-            let actor = if via_ha { "ha-ingress" } else { "admin" };
+            let target_user = if id.via_ha_ingress {
+                "admin"
+            } else {
+                id.username.as_str()
+            };
+            let actor = id.username.as_str();
+            let actor_role = Some(id.role.as_str());
             let current_pw = parsed
                 .get("current_password")
                 .and_then(Value::as_str)
@@ -631,15 +1265,16 @@ pub fn route_request_full<R: IpmiRunner>(
                 .get("new_password")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            return match auth.change_password(current_pw, new_pw, now) {
+            return match auth.change_password_for_user(target_user, current_pw, new_pw, now) {
                 Ok(session_tok) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "auth.change_password",
-                        "admin",
+                        target_user,
                         "ok",
-                        "Admin password rotated (prior sessions invalidated)",
+                        "Password rotated (prior sessions invalidated)",
                     );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
                         .with_header(
@@ -648,11 +1283,12 @@ pub fn route_request_full<R: IpmiRunner>(
                         )
                 }
                 Err((code, msg)) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "auth.change_password",
-                        "admin",
+                        target_user,
                         if code == 401 { "denied" } else { "error" },
                         &msg,
                     );
@@ -664,13 +1300,15 @@ pub fn route_request_full<R: IpmiRunner>(
 
     // --- Admin-Only Audit Log Endpoint ---
     if (method == "GET" || method == "HEAD") && path == "/api/audit" {
-        let (authorized, _) = is_admin_authorized(ctx, &meta, now);
-        if !authorized {
-            return HttpResponse::json(
-                401,
-                "Unauthorized",
-                &json!({"error": "Admin authentication required"}),
-            );
+        if let Err(resp) = require_role(
+            identity.as_ref(),
+            Role::Admin,
+            ctx,
+            &meta,
+            "audit.read",
+            "/api/audit",
+        ) {
+            return resp;
         }
         let limit = parse_query_param(query, "limit")
             .and_then(|v| v.parse::<usize>().ok())
@@ -705,7 +1343,7 @@ pub fn route_request_full<R: IpmiRunner>(
         );
     }
 
-    // --- Authenticated Settings & Setup Wizard Endpoints ---
+    // --- Authenticated Settings & Setup Wizard Endpoints (Admin-Only) ---
     if path == "/api/settings"
         || path.starts_with("/api/settings/")
         || path == "/api/wizard/complete"
@@ -726,19 +1364,26 @@ pub fn route_request_full<R: IpmiRunner>(
             }
         }
 
-        let (authorized, via_ha) = is_admin_authorized(ctx, &meta, now);
-        if !authorized {
-            return HttpResponse::json(
-                401,
-                "Unauthorized",
-                &json!({"error": "Admin authentication required"}),
-            );
-        }
-        let actor = if via_ha { "ha-ingress" } else { "admin" };
+        let admin_id = match require_role(
+            identity.as_ref(),
+            Role::Admin,
+            ctx,
+            &meta,
+            "settings.access",
+            path,
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let actor = admin_id.username.as_str();
+        let actor_role = Some(admin_id.role.as_str());
 
         if (method == "GET" || method == "HEAD") && path == "/api/settings" {
             return match settings.read_settings_view() {
-                Ok(view) => HttpResponse::json(200, "OK", &json!(view)),
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
+                    HttpResponse::json(200, "OK", &json!(view))
+                }
                 Err(err) => {
                     HttpResponse::json(500, "Internal Server Error", &json!({"error": err}))
                 }
@@ -905,8 +1550,9 @@ pub fn route_request_full<R: IpmiRunner>(
             ) {
                 Ok(acct) => acct,
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.provision_user",
                         server_name,
@@ -921,8 +1567,9 @@ pub fn route_request_full<R: IpmiRunner>(
 
             if let Err(err) = settings.store_provisioned_secret(server_name, &provisioned.password)
             {
-                ctx.record_audit(
+                ctx.record_audit_with_role(
                     actor,
+                    actor_role,
                     meta.peer_ip,
                     "settings.provision_user",
                     server_name,
@@ -931,8 +1578,9 @@ pub fn route_request_full<R: IpmiRunner>(
                 );
                 return HttpResponse::json(500, "Internal Server Error", &json!({"error": err}));
             }
-            ctx.record_audit(
+            ctx.record_audit_with_role(
                 actor,
+                actor_role,
                 meta.peer_ip,
                 "settings.provision_user",
                 server_name,
@@ -1012,11 +1660,13 @@ pub fn route_request_full<R: IpmiRunner>(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             return match settings.set_ui_profile(raw_prof) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.ui_profile",
                         "ui_profile",
@@ -1026,8 +1676,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.ui_profile",
                         "ui_profile",
@@ -1063,11 +1714,14 @@ pub fn route_request_full<R: IpmiRunner>(
                 );
             }
             return match settings.rollback_to_snapshot(id, actor) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.sync_web_auth_from_settings();
                     ctx.notify_reload();
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.rollback",
                         id,
@@ -1077,7 +1731,15 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(actor, meta.peer_ip, "settings.rollback", id, "error", &err);
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "settings.rollback",
+                        id,
+                        "error",
+                        &err,
+                    );
                     HttpResponse::json(400, "Bad Request", &json!({"error": err}))
                 }
             };
@@ -1085,10 +1747,12 @@ pub fn route_request_full<R: IpmiRunner>(
 
         if method == "POST" && path == "/api/settings/confirm" {
             return match settings.confirm_pending() {
-                Ok((pending, view)) => {
+                Ok((pending, mut view)) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.confirm",
                         &pending.rollback_snapshot_id,
@@ -1098,8 +1762,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.confirm",
                         "pending_confirm",
@@ -1113,11 +1778,14 @@ pub fn route_request_full<R: IpmiRunner>(
 
         if method == "POST" && path == "/api/settings/cancel-confirm" {
             return match settings.revert_pending() {
-                Ok((pending, view)) => {
+                Ok((pending, mut view)) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.sync_web_auth_from_settings();
                     ctx.notify_reload();
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.cancel_confirm",
                         &pending.rollback_snapshot_id,
@@ -1130,8 +1798,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.cancel_confirm",
                         "pending_confirm",
@@ -1160,7 +1829,8 @@ pub fn route_request_full<R: IpmiRunner>(
                 .map(|g| g.reachable_server_names())
                 .unwrap_or_default();
             return match settings.save_server_with_options(&req, actor, &baseline_reachable) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
                     let detail = match req.confirm_timeout_seconds {
@@ -1171,8 +1841,9 @@ pub fn route_request_full<R: IpmiRunner>(
                         ),
                         None => format!("Saved server '{}'", req.name.trim()),
                     };
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.server_save",
                         req.name.trim(),
@@ -1182,8 +1853,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.server_save",
                         req.name.trim(),
@@ -1237,11 +1909,13 @@ pub fn route_request_full<R: IpmiRunner>(
                 confirm_timeout,
                 &baseline_reachable,
             ) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.server_delete",
                         name,
@@ -1251,8 +1925,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.server_delete",
                         name,
@@ -1336,15 +2011,18 @@ pub fn route_request_full<R: IpmiRunner>(
                 confirm_timeout,
                 &baseline_reachable,
             ) {
-                Ok((view, redacted)) => {
+                Ok((mut view, redacted)) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.sync_web_auth_from_settings();
                     ctx.notify_reload();
                     let detail = match confirm_timeout {
                         Some(secs) => format!("Saved raw servers.json (commit-confirmed {secs}s)"),
                         None => "Saved raw servers.json".to_string(),
                     };
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.raw_save",
                         "servers.json",
@@ -1358,8 +2036,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     )
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.raw_save",
                         "servers.json",
@@ -1397,12 +2076,17 @@ pub fn route_request_full<R: IpmiRunner>(
                 actor,
                 &baseline_reachable,
             ) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.sync_web_auth_from_settings();
                     ctx.notify_reload();
                     let action = if req.ui_profile.is_some()
                         && req.loop_interval_seconds.is_none()
                         && req.syslog.is_none()
+                        && req.forward_auth.is_none()
+                        && req.web_ui_require_auth.is_none()
+                        && req.web_ui_public_metrics_health.is_none()
                     {
                         "settings.ui_profile"
                     } else {
@@ -1412,12 +2096,21 @@ pub fn route_request_full<R: IpmiRunner>(
                         Some(secs) => format!("Saved global settings (commit-confirmed {secs}s)"),
                         None => "Saved global settings".to_string(),
                     };
-                    ctx.record_audit(actor, meta.peer_ip, action, "global", "ok", &detail);
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        action,
+                        "global",
+                        "ok",
+                        &detail,
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.global_save",
                         "global",
@@ -1446,11 +2139,14 @@ pub fn route_request_full<R: IpmiRunner>(
                 }
             };
             return match settings.save_wizard_config(&req) {
-                Ok(view) => {
+                Ok(mut view) => {
+                    ctx.enrich_settings_view(&mut view);
                     ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.sync_web_auth_from_settings();
                     ctx.notify_reload();
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.wizard_complete",
                         "servers.json",
@@ -1463,8 +2159,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
                 Err(err) => {
-                    ctx.record_audit(
+                    ctx.record_audit_with_role(
                         actor,
+                        actor_role,
                         meta.peer_ip,
                         "settings.wizard_complete",
                         "servers.json",
@@ -1483,35 +2180,228 @@ pub fn route_request_full<R: IpmiRunner>(
         );
     }
 
+    // --- Operator+ Route: POST /api/hints/ack ---
+    if method == "POST" && path == "/api/hints/ack" {
+        if let Err(err) =
+            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+        {
+            return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+        }
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        if ctx.auth.is_none() && !forward_auth_enabled {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Web UI is strictly read-only"}),
+            );
+        }
+        let op_id = match require_role(
+            identity.as_ref(),
+            Role::Operator,
+            ctx,
+            &meta,
+            "hints.ack",
+            "/api/hints/ack",
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("Invalid JSON body: {e}")}),
+                );
+            }
+        };
+        let server_name = parsed
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if server_name.is_empty() || code.is_empty() {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": "'server' and 'code' are required"}),
+            );
+        }
+        let unack = parsed
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| a.eq_ignore_ascii_case("unack"));
+        let key = format!("{server_name}::{code}");
+        if let Ok(mut map) = ctx.acked_hints.lock() {
+            if unack {
+                map.remove(&key);
+            } else {
+                map.insert(key.clone(), now);
+            }
+        }
+        ctx.record_audit_with_role(
+            &op_id.username,
+            Some(op_id.role.as_str()),
+            meta.peer_ip,
+            if unack { "hints.unack" } else { "hints.ack" },
+            &key,
+            "ok",
+            if unack {
+                "Cleared thermal hint acknowledgement"
+            } else {
+                "Acknowledged thermal health hint"
+            },
+        );
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "server": server_name,
+                "code": code,
+                "acked": !unack,
+            }),
+        );
+    }
+
+    // --- Operator+ Route: POST /api/probe (or POST /api/probe/<idx>) ---
+    if method == "POST" && (path == "/api/probe" || path.starts_with("/api/probe/")) {
+        if let Err(err) =
+            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+        {
+            return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+        }
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        if ctx.auth.is_none() && !forward_auth_enabled && !ctx.demo_mode {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Web UI is strictly read-only"}),
+            );
+        }
+        let op_id = match require_role(
+            identity.as_ref(),
+            Role::Operator,
+            ctx,
+            &meta,
+            "probe.run",
+            path,
+        ) {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        let idx = if let Some(idx_str) = path.strip_prefix("/api/probe/") {
+            match idx_str.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": "invalid server index"}),
+                    );
+                }
+            }
+        } else {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or("{}")) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            parsed
+                .get("server_index")
+                .or_else(|| parsed.get("server"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize
+        };
+        ctx.record_audit_with_role(
+            &op_id.username,
+            Some(op_id.role.as_str()),
+            meta.peer_ip,
+            "probe.run",
+            &format!("server:{idx}"),
+            "ok",
+            "Executed read-only hardware probe",
+        );
+        return execute_probe_for_index(idx, ctx, runner);
+    }
+
+    // --- Operator+ Route: POST /api/override (supports RBAC Operator/Admin OR legacy Bearer control token) ---
     if method == "POST" && path == "/api/override" {
-        let Some(ref expected_token) = ctx.control_token else {
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        let (ov_actor, ov_role): (String, Option<&'static str>) = if let Some(ref id) = identity {
+            if !id.role.satisfies(Role::Operator) {
+                ctx.record_audit_with_role(
+                    &id.username,
+                    Some(id.role.as_str()),
+                    meta.peer_ip,
+                    "override.set",
+                    "override",
+                    "denied",
+                    &format!(
+                        "Role '{}' lacks required 'operator' privilege",
+                        id.role.as_str()
+                    ),
+                );
+                return HttpResponse::json(
+                    403,
+                    "Forbidden",
+                    &json!({"error": "Forbidden: 'operator' role required"}),
+                );
+            }
+            if let Err(err) =
+                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+            {
+                return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+            }
+            (id.username.clone(), Some(id.role.as_str()))
+        } else if let Some(ref expected_token) = ctx.control_token {
+            let provided = auth_header
+                .and_then(|h| h.trim().strip_prefix("Bearer "))
+                .map(str::trim)
+                .unwrap_or_default();
+            if provided.is_empty()
+                || !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes())
+            {
+                ctx.record_audit_with_role(
+                    "anonymous",
+                    None,
+                    meta.peer_ip,
+                    "override.set",
+                    "override",
+                    "denied",
+                    "Invalid or missing Bearer token",
+                );
+                return HttpResponse::json(
+                    401,
+                    "Unauthorized",
+                    &json!({"error": "Invalid or missing Bearer token"}),
+                );
+            }
+            ("control-token".to_string(), Some("operator"))
+        } else if ctx.override_store.is_some() && (ctx.auth.is_some() || forward_auth_enabled) {
+            return HttpResponse::json(
+                401,
+                "Unauthorized",
+                &json!({"error": "Operator or Admin authentication required"}),
+            );
+        } else {
             return HttpResponse::json(
                 405,
                 "Method Not Allowed",
                 &json!({"error": "Web UI is strictly read-only (configure web_ui_control_token_env to enable timed overrides)"}),
             );
         };
-        let provided = auth_header
-            .and_then(|h| h.trim().strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or_default();
-        if provided.is_empty()
-            || !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes())
-        {
-            ctx.record_audit(
-                "anonymous",
-                meta.peer_ip,
-                "override.set",
-                "override",
-                "denied",
-                "Invalid or missing Bearer token",
-            );
-            return HttpResponse::json(
-                401,
-                "Unauthorized",
-                &json!({"error": "Invalid or missing Bearer token"}),
-            );
-        }
         let Some(ref ov_store) = ctx.override_store else {
             return HttpResponse::json(
                 503,
@@ -1619,8 +2509,9 @@ pub fn route_request_full<R: IpmiRunner>(
                     }
                 ),
             };
-            ctx.record_audit(
-                "bearer-token",
+            ctx.record_audit_with_role(
+                &ov_actor,
+                ov_role,
                 meta.peer_ip,
                 ov_action,
                 "*",
@@ -1690,8 +2581,9 @@ pub fn route_request_full<R: IpmiRunner>(
                 }
             ),
         };
-        ctx.record_audit(
-            "bearer-token",
+        ctx.record_audit_with_role(
+            &ov_actor,
+            ov_role,
             meta.peer_ip,
             ov_action,
             &target_srv.name,
@@ -1718,9 +2610,21 @@ pub fn route_request_full<R: IpmiRunner>(
         );
     }
 
-    match path {
-        "/" | "/index.html" => HttpResponse::html(EMBEDDED_INDEX_HTML),
-        "/healthz" => {
+    // Always serve the SPA shell so browsers can render the login gate cleanly when require_auth is enabled.
+    if path == "/" || path == "/index.html" {
+        return HttpResponse::html(EMBEDDED_INDEX_HTML);
+    }
+
+    // /healthz and /metrics remain scrapeable by default unless web_ui_public_metrics_health is explicitly false.
+    if path == "/healthz" || path == "/metrics" {
+        if web_auth.require_auth && !web_auth.public_metrics_health && identity.is_none() {
+            return HttpResponse::json(
+                401,
+                "Unauthorized",
+                &json!({"error": "Authentication required"}),
+            );
+        }
+        return if path == "/healthz" {
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             let (healthy, payload) = guard.liveness_check(now);
             if healthy {
@@ -1728,8 +2632,7 @@ pub fn route_request_full<R: IpmiRunner>(
             } else {
                 HttpResponse::json(503, "Service Unavailable", &payload)
             }
-        }
-        "/metrics" => {
+        } else {
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             HttpResponse::text(
                 200,
@@ -1737,7 +2640,19 @@ pub fn route_request_full<R: IpmiRunner>(
                 "text/plain; version=0.0.4; charset=utf-8",
                 guard.prometheus_metrics(now),
             )
-        }
+        };
+    }
+
+    // Viewer-tier authentication gate when web_ui_require_auth is enabled.
+    if web_auth.require_auth && path.starts_with("/api/") && identity.is_none() {
+        return HttpResponse::json(
+            401,
+            "Unauthorized",
+            &json!({"error": "Authentication required"}),
+        );
+    }
+
+    match path {
         "/api/status" => {
             if let Some(ref settings) = ctx.settings {
                 let pending = settings.pending_confirm_view(now);
@@ -1745,6 +2660,7 @@ pub fn route_request_full<R: IpmiRunner>(
                     guard.pending_confirm = pending;
                 }
             }
+            ctx.sync_rbac_enterprise_feature_in_telemetry();
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             HttpResponse::json(200, "OK", &guard.status_json(now))
         }
@@ -1778,6 +2694,25 @@ pub fn route_request_full<R: IpmiRunner>(
             HttpResponse::json(200, "OK", &json!({"markdown": md}))
         }
         _ if path.starts_with("/api/probe/") => {
+            // If authenticated as a Viewer, enforce Operator+ RBAC on hardware probes.
+            if let Some(ref id) = identity {
+                if !id.role.satisfies(Role::Operator) {
+                    ctx.record_audit_with_role(
+                        &id.username,
+                        Some(id.role.as_str()),
+                        meta.peer_ip,
+                        "probe.run",
+                        path,
+                        "denied",
+                        "Role 'viewer' lacks required 'operator' privilege",
+                    );
+                    return HttpResponse::json(
+                        403,
+                        "Forbidden",
+                        &json!({"error": "Forbidden: 'operator' role required"}),
+                    );
+                }
+            }
             let idx_str = path.trim_start_matches("/api/probe/");
             let Ok(idx) = idx_str.parse::<usize>() else {
                 return HttpResponse::json(
@@ -1786,58 +2721,7 @@ pub fn route_request_full<R: IpmiRunner>(
                     &json!({"error": "invalid server index"}),
                 );
             };
-            let current = ctx.current_servers();
-            let Some(server) = current.get(idx) else {
-                return HttpResponse::json(
-                    404,
-                    "Not Found",
-                    &json!({"error": "unknown server index"}),
-                );
-            };
-
-            // Prevent concurrent duplicate probes against the same iDRAC session pool.
-            {
-                let mut probes = ctx.active_probes.lock().unwrap_or_else(|e| e.into_inner());
-                if probes.contains_key(&idx) {
-                    return HttpResponse::json(
-                        429,
-                        "Too Many Requests",
-                        &json!({"error": "A hardware probe is already running for this host"}),
-                    );
-                }
-                probes.insert(idx, ());
-            }
-
-            let report = if ctx.demo_mode {
-                demo_probe_report(idx)
-            } else {
-                let timeout = server.effective_timeout(ctx.default_timeout_seconds);
-                run_probe(runner, server, timeout)
-            };
-
-            if let Ok(mut probes) = ctx.active_probes.lock() {
-                probes.remove(&idx);
-            }
-
-            if !report.has_any_data() {
-                return HttpResponse::json(
-                    502,
-                    "Bad Gateway",
-                    &json!({"error": "All read-only IPMI probe commands failed. Check iDRAC reachability and credentials."}),
-                );
-            }
-
-            let label = format!("Host #{}", idx + 1);
-            let (model, idrac) = extract_probe_hints(&report);
-            HttpResponse::json(
-                200,
-                "OK",
-                &json!({
-                    "markdown": report.to_markdown(&label),
-                    "model": model,
-                    "idrac": idrac,
-                }),
-            )
+            execute_probe_for_index(idx, ctx, runner)
         }
         _ => HttpResponse::json(404, "Not Found", &json!({"error": "not found"})),
     }
@@ -1904,10 +2788,12 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
     let mut origin_header: Option<String> = None;
     let mut host_header: Option<String> = None;
     let mut ingress_path: Option<String> = None;
+    let mut all_headers: Vec<(String, String)> = Vec::new();
     for line in head_text.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
             let val = v.trim();
+            all_headers.push((key.to_string(), val.to_string()));
             if key.eq_ignore_ascii_case("authorization") {
                 auth_header = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("cookie") {
@@ -1945,6 +2831,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
             host_header: host_header.as_deref(),
             ingress_path: ingress_path.as_deref(),
             peer_ip: Some(peer_ip.as_str()),
+            extra_headers: &all_headers,
         },
         body_slice.as_deref(),
         &ctx,
@@ -2045,6 +2932,9 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         web_ui_control_token: None,
+        web_ui_require_auth: false,
+        web_ui_public_metrics_health: true,
+        forward_auth: None,
         override_ttl_minutes: 120,
         config_watch_seconds: 0,
         mqtt: None,
@@ -2337,6 +3227,7 @@ pub fn build_demo_audit_logger() -> Arc<AuditLogger> {
         logger.record_entry(AuditEntry {
             ts: crate::controller::timestamp_rfc3339_now(),
             actor: actor.to_string(),
+            role: Some("admin".to_string()),
             client_ip: ip.to_string(),
             action: action.to_string(),
             target: target.to_string(),

@@ -20,7 +20,7 @@ use dell_multi_fan_controller::syslog::{spawn_syslog_forwarder, SyslogSender};
 use dell_multi_fan_controller::telemetry::{TelemetryState, TimelineEvent};
 use dell_multi_fan_controller::web::{
     build_demo_audit_logger, build_demo_fixture, spawn_web_server, tick_demo_state_with_overrides,
-    WebContext,
+    WebAuthRuntimeConfig, WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
     send_test_webhooks, spawn_webhook_dispatcher_live, AlertEvent, WebhookDispatcher,
@@ -978,6 +978,12 @@ fn main() -> ExitCode {
         );
     }
 
+    let web_auth_config = Arc::new(RwLock::new(WebAuthRuntimeConfig::from_parts(
+        controller_config.web_ui_require_auth,
+        controller_config.web_ui_public_metrics_health,
+        controller_config.forward_auth.clone(),
+    )));
+
     let (telemetry_store, web_handle) = if web_ui_enabled {
         let mut telemetry_state = TelemetryState::new(
             &controller_config,
@@ -988,6 +994,10 @@ fn main() -> ExitCode {
         telemetry_state.settings_writable = settings_store.is_writable();
         telemetry_state.auth_configured = auth_manager.is_configured();
         telemetry_state.encryption_at_rest = settings_store.encryption_at_rest();
+        TelemetryState::merge_rbac_enterprise_features(
+            &mut telemetry_state.active_enterprise_features,
+            auth_manager.user_count(),
+        );
         if let Some(ref log_path) = controller_config.debug_log_path {
             telemetry_state.seed_from_jsonl_path(Path::new(log_path));
         }
@@ -1005,6 +1015,7 @@ fn main() -> ExitCode {
         web_ctx.override_ttl_minutes = controller_config.override_ttl_minutes;
         web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
         web_ctx.auth = Some(Arc::clone(&auth_manager));
+        web_ctx.web_auth_config = Arc::clone(&web_auth_config);
         web_ctx.settings = Some(Arc::clone(&settings_store));
         web_ctx.audit = Some(Arc::clone(&audit_logger));
         web_ctx.reload_requested = Some(Arc::clone(&reload_requested));
@@ -1136,6 +1147,8 @@ fn main() -> ExitCode {
                     &webhook_dispatcher,
                     &syslog_sender,
                     &audit_logger,
+                    &web_auth_config,
+                    &auth_manager,
                     &active_mqtt_config,
                     mqtt_env_override,
                     controller_config.command_timeout_seconds,
@@ -1311,6 +1324,8 @@ fn main() -> ExitCode {
                     &webhook_dispatcher,
                     &syslog_sender,
                     &audit_logger,
+                    &web_auth_config,
+                    &auth_manager,
                     &active_mqtt_config,
                     mqtt_env_override,
                     controller_config.command_timeout_seconds,
@@ -1494,6 +1509,8 @@ fn try_hot_reload_config(
     webhook_dispatcher: &Option<WebhookDispatcher>,
     syslog_sender: &SyslogSender,
     audit_logger: &AuditLogger,
+    web_auth_config: &Arc<RwLock<WebAuthRuntimeConfig>>,
+    auth_manager: &AuthManager,
     current_mqtt_config: &Option<MqttConfig>,
     mqtt_env_override: Option<bool>,
     default_timeout_seconds: u64,
@@ -1524,6 +1541,13 @@ fn try_hot_reload_config(
                 Some(new_ctrl.effective_audit_log_path()),
                 new_ctrl.audit_log_max_bytes(),
             );
+            if let Ok(mut wa) = web_auth_config.write() {
+                *wa = WebAuthRuntimeConfig::from_parts(
+                    new_ctrl.web_ui_require_auth,
+                    new_ctrl.web_ui_public_metrics_health,
+                    new_ctrl.forward_auth.clone(),
+                );
+            }
 
             let new_mqtt_config = resolve_active_mqtt_config(&new_ctrl, mqtt_env_override);
             let mut updated_list = Vec::new();
@@ -1587,6 +1611,10 @@ fn try_hot_reload_config(
                 if let Some(ref store) = telemetry_store {
                     if let Ok(mut guard) = store.write() {
                         guard.sync_controller_metadata(&new_ctrl);
+                        TelemetryState::merge_rbac_enterprise_features(
+                            &mut guard.active_enterprise_features,
+                            auth_manager.user_count(),
+                        );
                         guard.apply_hot_reload_configs(&updated_list, now_epoch_seconds());
                     }
                 }

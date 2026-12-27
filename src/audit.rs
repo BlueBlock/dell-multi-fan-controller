@@ -19,6 +19,8 @@ const MAX_FIELD_LEN: usize = 512;
 pub struct AuditEntry {
     pub ts: String,
     pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub client_ip: String,
     pub action: String,
     pub target: String,
@@ -113,14 +115,33 @@ impl AuditLogger {
         result: &str,
         detail: &str,
     ) -> AuditEntry {
+        self.record_with_role(actor, None, client_ip, action, target, result, detail)
+    }
+
+    /// Append a sanitized audit record carrying an optional RBAC `role` (`viewer`/`operator`/`admin`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_role(
+        &self,
+        actor: &str,
+        role: Option<&str>,
+        client_ip: &str,
+        action: &str,
+        target: &str,
+        result: &str,
+        detail: &str,
+    ) -> AuditEntry {
         let normalized_result = match result.trim().to_ascii_lowercase().as_str() {
             "ok" => "ok",
             "denied" => "denied",
             _ => "error",
         };
+        let sanitized_role = role
+            .map(|r| sanitize_audit_text(r, 32))
+            .filter(|r| !r.is_empty());
         let entry = AuditEntry {
             ts: timestamp_rfc3339_now(),
             actor: sanitize_audit_text(actor, 64),
+            role: sanitized_role,
             client_ip: sanitize_audit_text(client_ip, 64),
             action: sanitize_audit_text(action, 80),
             target: sanitize_audit_text(target, 128),

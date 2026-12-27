@@ -1322,6 +1322,7 @@ html[data-ui-profile="standard"] .enterprise-only {
           <span class="badge badge-purple" id="ha-badge" style="display:none"></span>
           <span class="badge badge-purple" id="demo-badge" style="display:none">DEMO MODE</span>
           <span class="badge badge-warn" id="setup-badge" style="display:none">SETUP MODE</span>
+          <span class="badge badge-muted" id="user-role-badge" style="display:none"></span>
         </div>
         <div class="brand-sub">
           <span class="live-dot" id="live-dot"></span>
@@ -1338,6 +1339,8 @@ html[data-ui-profile="standard"] .enterprise-only {
       <button class="btn" id="btn-view" title="Toggle detailed Cards or compact Fleet Table view">Table View</button>
       <button class="btn" id="btn-fleet-maint" style="display:none" title="Temporarily pause all active servers into BMC Auto (or resume Normal) for maintenance">Maintenance</button>
       <button class="btn" id="btn-settings" style="display:none" title="Manage Dell servers, write-only iDRAC credentials, and admin security">Settings</button>
+      <button class="btn" id="btn-topbar-signin" style="display:none" title="Sign in with a local RBAC account">Sign In</button>
+      <button class="btn" id="btn-topbar-logout" style="display:none" title="Sign out of current session">Sign Out</button>
       <button class="btn" id="btn-contribute" title="Open 24h tuning summary, read-only hardware probe, or copy an AI prompt">Tuning &amp; Diagnostics</button>
       <button class="btn" id="btn-refresh" title="Refresh now">Refresh</button>
       <button class="btn" id="btn-theme" title="Toggle Dark / Light theme">Light Mode</button>
@@ -1356,6 +1359,24 @@ html[data-ui-profile="standard"] .enterprise-only {
   </section>
 
   <section class="warnings-banner" id="warnings-banner" aria-live="polite"></section>
+
+  <section class="setup-panel" id="auth-required-panel" aria-live="polite" style="max-width:460px;margin:24px auto">
+    <h2>Sign In Required</h2>
+    <p style="font-size:0.84rem;color:var(--text-muted);margin:0">This controller requires authentication (<code>web_ui_require_auth</code> is enabled). Sign in with your account to view live telemetry.</p>
+    <div class="alert-row crit" id="gate-error" style="display:none"></div>
+    <div class="field-group" id="gate-user-row" style="display:none">
+      <label for="gate-user">Username</label>
+      <input class="input" id="gate-user" type="text" autocomplete="username" placeholder="admin">
+    </div>
+    <div class="field-group">
+      <label for="gate-pw" id="gate-pw-label">Password</label>
+      <input class="input" id="gate-pw" type="password" autocomplete="current-password" placeholder="Enter password">
+    </div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <button type="button" class="footer-link-btn" id="btn-gate-toggle-user" style="display:none;font-size:0.78rem">Sign in as another user</button>
+      <button type="button" class="btn btn-primary" id="btn-gate-login">Sign In</button>
+    </div>
+  </section>
 
   <section class="setup-panel" id="setup-panel" aria-live="polite">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
@@ -1868,6 +1889,10 @@ html[data-ui-profile="standard"] .enterprise-only {
           <label for="set-setup-token">One-Time Setup Token (from container logs)</label>
           <input class="input" id="set-setup-token" type="text" autocomplete="off" placeholder="dmfc-setup-...">
         </div>
+        <div class="field-group" id="set-login-user-row" style="display:none">
+          <label for="set-login-user">Username</label>
+          <input class="input" id="set-login-user" type="text" autocomplete="username" placeholder="admin">
+        </div>
         <div class="field-group">
           <label for="set-login-pw" id="set-login-pw-label">Admin Password</label>
           <input class="input" id="set-login-pw" type="password" autocomplete="current-password" placeholder="Enter admin password">
@@ -1876,8 +1901,9 @@ html[data-ui-profile="standard"] .enterprise-only {
           <label for="set-setup-pw2">Confirm Admin Password</label>
           <input class="input" id="set-setup-pw2" type="password" autocomplete="new-password" placeholder="Confirm admin password">
         </div>
-        <div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <button type="button" class="btn btn-primary" id="btn-set-auth-submit">Unlock Settings</button>
+          <button type="button" class="footer-link-btn" id="btn-set-toggle-user" style="display:none;font-size:0.78rem">Sign in as another user</button>
         </div>
       </div>
 
@@ -2142,6 +2168,93 @@ html[data-ui-profile="standard"] .enterprise-only {
             </div>
           </div>
 
+          <div class="wizard-card enterprise-only" id="gl-users-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>Users &amp; Roles (RBAC)</strong>
+              <button type="button" class="btn btn-sm" id="btn-rbac-refresh">Refresh Users</button>
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted)">
+              <strong>Viewer:</strong> read-only dashboard &amp; metrics · <strong>Operator:</strong> Viewer + timed overrides, hint acks, &amp; hardware probes · <strong>Admin:</strong> full settings, audit, &amp; user management. The last enabled Admin cannot be deleted or demoted.
+            </div>
+            <div id="rbac-users-list" style="display:flex;flex-direction:column;gap:6px"></div>
+            <div class="form-row-3">
+              <div class="field-group">
+                <label for="rbac-new-user">New Username</label>
+                <input class="input" id="rbac-new-user" autocomplete="off" placeholder="e.g. ops-jane">
+              </div>
+              <div class="field-group">
+                <label for="rbac-new-role">Role</label>
+                <select class="select" id="rbac-new-role">
+                  <option value="viewer">Viewer (Read-Only)</option>
+                  <option value="operator">Operator (Overrides &amp; Probes)</option>
+                  <option value="admin">Admin (Full Control)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="rbac-new-pw">Password (min 8 chars)</label>
+                <input class="input" id="rbac-new-pw" type="password" autocomplete="new-password" placeholder="Enter strong password">
+              </div>
+            </div>
+            <div>
+              <button type="button" class="btn btn-primary" id="btn-rbac-add-user">+ Add User</button>
+            </div>
+          </div>
+
+          <div class="wizard-card enterprise-only" id="gl-forward-auth-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>Reverse-Proxy Forward-Auth SSO &amp; Web Access</strong>
+              <label class="check-row"><input type="checkbox" id="fa-enabled"><span>Enable Forward-Auth SSO</span></label>
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted)">
+              Trusts proxy identity headers <strong>only</strong> when the actual TCP socket peer IP matches <code>trusted_proxy_cidrs</code> (never <code>X-Forwarded-For</code>). Unmapped users default to <code>none</code> (no privileges).
+            </div>
+            <div class="field-group">
+              <label for="fa-cidrs">Trusted Proxy CIDRs (comma-separated, required when enabled)</label>
+              <input class="input" id="fa-cidrs" placeholder="e.g. 192.0.2.10/32, 198.51.100.0/24, 2001:db8::/32">
+            </div>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="fa-user-header">User Header</label>
+                <input class="input" id="fa-user-header" value="Remote-User" placeholder="Remote-User">
+              </div>
+              <div class="field-group">
+                <label for="fa-groups-header">Groups Header</label>
+                <input class="input" id="fa-groups-header" value="Remote-Groups" placeholder="Remote-Groups">
+              </div>
+            </div>
+            <div class="form-row-3">
+              <div class="field-group">
+                <label for="fa-admin-groups">Admin Groups (comma-separated)</label>
+                <input class="input" id="fa-admin-groups" placeholder="e.g. dmfc-admins, infra-admins">
+              </div>
+              <div class="field-group">
+                <label for="fa-operator-groups">Operator Groups (comma-separated)</label>
+                <input class="input" id="fa-operator-groups" placeholder="e.g. dmfc-operators, sre">
+              </div>
+              <div class="field-group">
+                <label for="fa-viewer-groups">Viewer Groups (comma-separated)</label>
+                <input class="input" id="fa-viewer-groups" placeholder="e.g. dmfc-viewers, readonly">
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="fa-default-role">Unmapped User Default Role</label>
+                <select class="select" id="fa-default-role">
+                  <option value="none">none — Deny unmapped users (Recommended)</option>
+                  <option value="viewer">viewer — Read-only dashboard access</option>
+                  <option value="operator">operator — Viewer + overrides &amp; probes</option>
+                </select>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:6px;justify-content:flex-end">
+                <label class="check-row"><input type="checkbox" id="gl-require-auth"><span>Require login for dashboard &amp; API (<code>web_ui_require_auth</code>)</span></label>
+                <label class="check-row"><input type="checkbox" id="gl-public-metrics" checked><span>Keep <code>/metrics</code> &amp; <code>/healthz</code> publicly scrapeable</span></label>
+              </div>
+            </div>
+            <div>
+              <button type="button" class="btn btn-primary" id="btn-forward-auth-save">Save SSO &amp; Access Settings</button>
+            </div>
+          </div>
+
           <div class="wizard-card">
             <strong>Change Admin Password</strong>
             <div class="form-row">
@@ -2241,7 +2354,7 @@ html[data-ui-profile="standard"] .enterprise-only {
       <div class="privacy-note">
         <strong>Thermal Safety Active:</strong> Temporary overrides expire automatically after the TTL, and thermal emergency / failed-fan guards ALWAYS override quiet profiles.
       </div>
-      <div class="field-group">
+      <div class="field-group" id="ov-token-row">
         <label for="ov-token">Control Bearer Token (kept in sessionStorage only)</label>
         <input class="input" id="ov-token" type="password" placeholder="Enter web_ui_control_token">
       </div>
@@ -2348,6 +2461,9 @@ html[data-ui-profile="standard"] .enterprise-only {
       metric: hintMetricValue(hint),
     };
     saveAckedHints(map);
+    if (authState && authState.authenticated && (authState.role === "operator" || authState.role === "admin") && (!latestStatus || !latestStatus.demo_mode)) {
+      apiJson("api/hints/ack", "POST", { server: serverName, code: hint.code, action: "ack" }).catch(() => {});
+    }
     if (latestStatus) renderDashboard(latestStatus);
   }
 
@@ -2355,6 +2471,9 @@ html[data-ui-profile="standard"] .enterprise-only {
     const map = loadAckedHints();
     delete map[hintKey(serverName, code)];
     saveAckedHints(map);
+    if (authState && authState.authenticated && (authState.role === "operator" || authState.role === "admin") && (!latestStatus || !latestStatus.demo_mode)) {
+      apiJson("api/hints/ack", "POST", { server: serverName, code, action: "unack" }).catch(() => {});
+    }
     if (latestStatus) renderDashboard(latestStatus);
   }
 
@@ -2434,6 +2553,12 @@ html[data-ui-profile="standard"] .enterprise-only {
     const countdown = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
     const summary = activePendingConfirm.summary || "Recent configuration change";
     txt.textContent = `UNCONFIRMED CONFIG CHANGE (${summary}) — Auto-reverting in ${countdown} unless confirmed.`;
+    const effRole = effectiveAuthRole();
+    const canAdmin = !effRole || effRole === "admin";
+    const btnConfirm = document.getElementById("btn-confirm-now");
+    const btnRevert = document.getElementById("btn-revert-now");
+    if (btnConfirm) btnConfirm.style.display = canAdmin ? "" : "none";
+    if (btnRevert) btnRevert.style.display = canAdmin ? "" : "none";
     el.classList.add("visible");
   }
 
@@ -3016,7 +3141,7 @@ html[data-ui-profile="standard"] .enterprise-only {
       </svg>`;
   }
 
-  function createServerCardSkeleton(server, controlEnabled) {
+  function createServerCardSkeleton(server, controlEnabled, allowProbe = true) {
     const isMonitorOnly = Boolean(server.monitor_only || server.mode === "monitor-only");
     const article = document.createElement("article");
     article.className = "server-card";
@@ -3030,7 +3155,7 @@ html[data-ui-profile="standard"] .enterprise-only {
         <div class="server-actions">
           ${!isMonitorOnly ? `<button class="btn btn-sm" data-sandbox-idx="${server.index}" title="Open read-only interactive Curve Sandbox">Sandbox</button>` : ""}
           ${!isMonitorOnly && controlEnabled ? `<button class="btn btn-sm" data-override-srv="${esc(server.name)}" title="Apply temporary timed override">Override</button>` : ""}
-          <button class="btn btn-sm" data-probe-idx="${server.index}" title="Run read-only scrubbed hardware probe">Probe</button>
+          ${allowProbe ? `<button class="btn btn-sm" data-probe-idx="${server.index}" title="Run read-only scrubbed hardware probe">Probe</button>` : ""}
         </div>
       </div>
       <div class="host-warnings" data-slot="warnings"></div>
@@ -3554,7 +3679,8 @@ html[data-ui-profile="standard"] .enterprise-only {
   function renderFleetTable(data) {
     const tbody = document.getElementById("fleet-table-body");
     if (!tbody) return;
-    const controlEnabled = Boolean(data.web_ui_control_enabled);
+    const controlEnabled = canOverrideInUi(data);
+    const allowProbe = !isViewerOnlySession();
     tbody.innerHTML = (data.servers || []).map(s => {
       const isMon = Boolean(s.monitor_only || s.mode === "monitor-only");
       const unacked = (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h));
@@ -3572,7 +3698,7 @@ html[data-ui-profile="standard"] .enterprise-only {
         <td>
           ${!isMon ? `<button class="btn btn-sm" data-tbl-sandbox="${s.index}">Sandbox</button>` : ""}
           ${!isMon && controlEnabled ? `<button class="btn btn-sm" data-tbl-override="${esc(s.name)}">Override</button>` : ""}
-          <button class="btn btn-sm" data-tbl-probe="${s.index}">Probe</button>
+          ${allowProbe ? `<button class="btn btn-sm" data-tbl-probe="${s.index}">Probe</button>` : ""}
         </td>
       </tr>`;
     }).join("");
@@ -3615,8 +3741,92 @@ html[data-ui-profile="standard"] .enterprise-only {
     }).join("");
   }
 
+  function effectiveAuthRole() {
+    return (authState && authState.authenticated) ? (authState.role || "admin") : null;
+  }
+
+  function isViewerOnlySession() {
+    return effectiveAuthRole() === "viewer";
+  }
+
+  function isOperatorOrAdminSession() {
+    const r = effectiveAuthRole();
+    return r === "operator" || r === "admin";
+  }
+
+  function canOverrideInUi(data) {
+    if (!data || data.awaiting_config) return false;
+    if (isViewerOnlySession()) return false;
+    if (isOperatorOrAdminSession() && !data.demo_mode) return true;
+    return Boolean(data.web_ui_control_enabled);
+  }
+
+  function updateRoleTopbarUi(data) {
+    const badge = document.getElementById("user-role-badge");
+    const btnSignIn = document.getElementById("btn-topbar-signin");
+    const btnSignOut = document.getElementById("btn-topbar-logout");
+    const btnSettings = document.getElementById("btn-settings");
+    const authed = Boolean(authState && authState.authenticated);
+    const role = authed ? (authState.role || "admin") : null;
+    const multiUser = Boolean(authState && authState.multi_user_enabled);
+    const isSso = Boolean(authState && authState.auth_method === "forward_auth");
+    const showRolePill = authed && (multiUser || isSso || role !== "admin");
+
+    if (badge) {
+      if (showRolePill) {
+        const roleLabel = role ? (role.charAt(0).toUpperCase() + role.slice(1)) : "";
+        const ssoSuffix = isSso ? " · SSO" : "";
+        badge.textContent = `${authState.username || "user"} · ${roleLabel}${ssoSuffix}`;
+        badge.className = role === "admin"
+          ? "badge badge-accent"
+          : (role === "operator" ? "badge badge-ok" : "badge badge-muted");
+        badge.style.display = "inline-flex";
+      } else {
+        badge.style.display = "none";
+      }
+    }
+
+    const demoMode = Boolean(data && data.demo_mode);
+    const settingsWritable = Boolean(data && data.settings_writable);
+    if (btnSettings) {
+      const canSeeSettings = !demoMode && settingsWritable && (!authed || role === "admin");
+      btnSettings.style.display = canSeeSettings ? "inline-flex" : "none";
+    }
+    if (btnSignIn) {
+      const showSignIn = !demoMode && !authed && multiUser && Boolean(authState && authState.auth_configured);
+      btnSignIn.style.display = showSignIn ? "inline-flex" : "none";
+    }
+    if (btnSignOut) {
+      const showSignOut = !demoMode && authed && authState.auth_method === "session" && role !== "admin";
+      btnSignOut.style.display = showSignOut ? "inline-flex" : "none";
+    }
+  }
+
+  function showAuthRequiredGate(visible) {
+    const gate = document.getElementById("auth-required-panel");
+    const kpiGrid = document.getElementById("kpi-grid");
+    const hostsHeader = document.getElementById("hosts-section-header");
+    const gridEl = document.getElementById("servers-grid");
+    const tableWrap = document.getElementById("fleet-table-wrap");
+    const eventsCard = document.getElementById("events-card");
+    if (gate) gate.classList.toggle("visible", visible);
+    if (visible) {
+      if (kpiGrid) kpiGrid.style.display = "none";
+      if (hostsHeader) hostsHeader.style.display = "none";
+      if (gridEl) gridEl.style.display = "none";
+      if (tableWrap) tableWrap.style.display = "none";
+      if (eventsCard) eventsCard.style.display = "none";
+      const multiUser = Boolean(authState && authState.multi_user_enabled);
+      const userRow = document.getElementById("gate-user-row");
+      const toggleBtn = document.getElementById("btn-gate-toggle-user");
+      if (userRow) userRow.style.display = multiUser ? "flex" : "none";
+      if (toggleBtn) toggleBtn.style.display = multiUser ? "none" : "inline-flex";
+    }
+  }
+
   function renderDashboard(data) {
     latestStatus = data;
+    showAuthRequiredGate(false);
     document.getElementById("version-badge").textContent = `v${data.version}`;
     const footerVer = document.getElementById("footer-version");
     if (footerVer) footerVer.textContent = `v${data.version}`;
@@ -3654,10 +3864,9 @@ html[data-ui-profile="standard"] .enterprise-only {
     const eventsCard = document.getElementById("events-card");
     const awaiting = Boolean(data.awaiting_config);
     if (setupPanel) setupPanel.classList.toggle("visible", awaiting);
-    const btnSettings = document.getElementById("btn-settings");
-    if (btnSettings) btnSettings.style.display = (!data.demo_mode && data.settings_writable) ? "inline-flex" : "none";
+    updateRoleTopbarUi(data);
     const btnMaint = document.getElementById("btn-fleet-maint");
-    if (btnMaint) btnMaint.style.display = (!awaiting && data.web_ui_control_enabled) ? "inline-flex" : "none";
+    if (btnMaint) btnMaint.style.display = canOverrideInUi(data) ? "inline-flex" : "none";
     if (kpiGrid) kpiGrid.style.display = awaiting ? "none" : "";
     if (hostsHeader) hostsHeader.style.display = awaiting ? "none" : "";
     if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "table" ? "none" : "");
@@ -3748,13 +3957,24 @@ html[data-ui-profile="standard"] .enterprise-only {
         </div>`);
     }
     (data.warnings || []).forEach(w => {
-      if (w.code === "syslog-delivery-error") {
+      const effRole = effectiveAuthRole();
+      const showAdminDeepLinks = !effRole || effRole === "admin";
+      if (w.code === "syslog-delivery-error" && showAdminDeepLinks) {
         bannerRows.push(`
           <div class="alert-row ${esc(w.level)}" style="justify-content:space-between;align-items:center">
             <div><strong>${w.level === "crit" ? "CRITICAL" : "WARNING"}:</strong> <span>${esc(w.message)}</span></div>
             <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
               <button type="button" class="btn btn-sm" data-open-enterprise="syslog">Open in Enterprise Settings</button>
               <button type="button" class="btn btn-sm" data-open-enterprise="audit">View Audit Log</button>
+            </div>
+          </div>`);
+      } else if (w.code === "forward-auth-spoof" && showAdminDeepLinks) {
+        bannerRows.push(`
+          <div class="alert-row ${esc(w.level)}" style="justify-content:space-between;align-items:center">
+            <div><strong>SECURITY ALERT:</strong> <span>${esc(w.message)}</span></div>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" data-open-enterprise="audit">View Audit Log</button>
+              <button type="button" class="btn btn-sm" data-open-enterprise="forward-auth">Open SSO Settings</button>
             </div>
           </div>`);
       } else {
@@ -3809,10 +4029,12 @@ html[data-ui-profile="standard"] .enterprise-only {
 
     // Keyed non-destructive card patching
     const grid = document.getElementById("servers-grid");
-    const structuralKey = data.servers.map(s => `${s.index}:${s.name}:${s.monitor_only ? 1 : 0}:${data.web_ui_control_enabled ? 1 : 0}`).join("|");
+    const allowOv = canOverrideInUi(data);
+    const allowPr = !isViewerOnlySession();
+    const structuralKey = data.servers.map(s => `${s.index}:${s.name}:${s.monitor_only ? 1 : 0}:${allowOv ? 1 : 0}:${allowPr ? 1 : 0}`).join("|");
     if (renderedServerKey !== structuralKey) {
       grid.innerHTML = "";
-      data.servers.forEach(s => grid.appendChild(createServerCardSkeleton(s, Boolean(data.web_ui_control_enabled))));
+      data.servers.forEach(s => grid.appendChild(createServerCardSkeleton(s, allowOv, allowPr)));
       renderedServerKey = structuralKey;
     }
     data.servers.forEach(s => {
@@ -3825,13 +4047,24 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   async function refreshAll(forceFullHistory = false) {
     try {
-      const [statusRes, eventsRes] = await Promise.all([
-        fetch(apiUrl("api/status"), { cache: "no-store" }),
-        fetch(apiUrl("api/events"), { cache: "no-store" }),
+      const [authRes, statusRes, eventsRes] = await Promise.all([
+        fetch(apiUrl("api/auth/status"), { credentials: "same-origin", cache: "no-store" }).catch(() => null),
+        fetch(apiUrl("api/status"), { credentials: "same-origin", cache: "no-store" }),
+        fetch(apiUrl("api/events"), { credentials: "same-origin", cache: "no-store" }).catch(() => null),
       ]);
+      if (authRes && authRes.ok) {
+        authState = await authRes.json().catch(() => authState);
+      }
+      if (statusRes.status === 401) {
+        document.getElementById("live-dot").classList.remove("offline");
+        document.getElementById("conn-label").textContent = "Authentication required";
+        updateRoleTopbarUi(null);
+        showAuthRequiredGate(true);
+        return;
+      }
       if (!statusRes.ok) throw new Error(`HTTP ${statusRes.status}`);
       const status = await statusRes.json();
-      const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
+      const eventsData = (eventsRes && eventsRes.ok) ? await eventsRes.json() : { events: [] };
       latestEvents = eventsData.events || [];
 
       // Adjust poll interval smoothly to match backend sweep cadence (5s demo, up to 10s prod).
@@ -4154,6 +4387,9 @@ html[data-ui-profile="standard"] .enterprise-only {
       ? "Fleet Maintenance — All Active Servers"
       : `Temporary Override — ${serverName}`;
     document.getElementById("ov-token").value = sessionStorage.getItem("dmfc-ctrl-token") || "";
+    const tokRow = document.getElementById("ov-token-row");
+    const useSessionAuth = isOperatorOrAdminSession() && (!latestStatus || !latestStatus.demo_mode);
+    if (tokRow) tokRow.style.display = useSessionAuth ? "none" : "flex";
     if (isFleet) {
       document.getElementById("ov-profile").value = "Dell Auto";
       document.getElementById("ov-ttl").value = 30;
@@ -4163,7 +4399,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     document.getElementById("ov-status").textContent = "";
     ovModal.classList.add("open");
     const tokenInp = document.getElementById("ov-token");
-    if (tokenInp && !tokenInp.value) tokenInp.focus();
+    if (!useSessionAuth && tokenInp && !tokenInp.value) tokenInp.focus();
   }
   document.getElementById("btn-fleet-maint")?.addEventListener("click", () => openOverrideModal("*"));
   document.querySelectorAll("[data-ov-ttl]").forEach(btn => {
@@ -4180,16 +4416,24 @@ html[data-ui-profile="standard"] .enterprise-only {
   document.getElementById("btn-close-override").addEventListener("click", () => closeModalEl(ovModal));
   ovModal.addEventListener("click", (e) => { if (e.target === ovModal) closeModalEl(ovModal); });
   document.getElementById("btn-apply-override").addEventListener("click", async () => {
+    const useSessionAuth = isOperatorOrAdminSession() && (!latestStatus || !latestStatus.demo_mode);
     const token = document.getElementById("ov-token").value.trim();
     const profile = document.getElementById("ov-profile").value;
     const ttl_minutes = Math.max(1, Math.min(1440, Number(document.getElementById("ov-ttl").value) || 120));
     const statusEl = document.getElementById("ov-status");
-    if (!token) { statusEl.textContent = "Bearer token is required."; return; }
-    sessionStorage.setItem("dmfc-ctrl-token", token);
+    if (!useSessionAuth && !token) { statusEl.textContent = "Bearer token is required."; return; }
+    if (!useSessionAuth) sessionStorage.setItem("dmfc-ctrl-token", token);
     try {
+      const headers = { "Content-Type": "application/json" };
+      if (useSessionAuth) {
+        headers["X-DMFC-CSRF"] = "1";
+      } else {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
       const res = await fetch(apiUrl("api/override"), {
         method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": `Bearer ${token}` },
+        credentials: "same-origin",
+        headers,
         body: JSON.stringify({ server: overrideTargetServer, profile, ttl_minutes }),
       });
       const data = await res.json();
@@ -4227,7 +4471,11 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   function openReportModal(mode = "probe", hostIndex = null) {
     lastFocusedTrigger = document.activeElement;
-    setReportMode(mode);
+    const viewerOnly = isViewerOnlySession();
+    const tabProbe = document.getElementById("tab-probe");
+    if (tabProbe) tabProbe.style.display = viewerOnly ? "none" : "";
+    const effectiveMode = (viewerOnly && mode === "probe") ? "summary" : mode;
+    setReportMode(effectiveMode);
     if (hostIndex != null) document.getElementById("probe-host-select").value = String(hostIndex);
     approveChk.checked = false;
     updateSubmitEnabled();
@@ -4750,6 +4998,136 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (slAudit) slAudit.checked = sl.include_audit !== false;
     const slAlerts = document.getElementById("sl-inc-alerts");
     if (slAlerts) slAlerts.checked = sl.include_alerts !== false;
+
+    const fa = view.forward_auth || {};
+    const faEn = document.getElementById("fa-enabled");
+    if (faEn) faEn.checked = Boolean(fa.enabled);
+    const faCidrs = document.getElementById("fa-cidrs");
+    if (faCidrs) faCidrs.value = Array.isArray(fa.trusted_proxy_cidrs) ? fa.trusted_proxy_cidrs.join(", ") : "";
+    const faUser = document.getElementById("fa-user-header");
+    if (faUser) faUser.value = fa.user_header || "Remote-User";
+    const faGroups = document.getElementById("fa-groups-header");
+    if (faGroups) faGroups.value = fa.groups_header || "Remote-Groups";
+    const faAdm = document.getElementById("fa-admin-groups");
+    if (faAdm) faAdm.value = Array.isArray(fa.admin_groups) ? fa.admin_groups.join(", ") : "";
+    const faOp = document.getElementById("fa-operator-groups");
+    if (faOp) faOp.value = Array.isArray(fa.operator_groups) ? fa.operator_groups.join(", ") : "";
+    const faVw = document.getElementById("fa-viewer-groups");
+    if (faVw) faVw.value = Array.isArray(fa.viewer_groups) ? fa.viewer_groups.join(", ") : "";
+    const faDef = document.getElementById("fa-default-role");
+    if (faDef) faDef.value = fa.default_role || "none";
+    const reqAuth = document.getElementById("gl-require-auth");
+    if (reqAuth) reqAuth.checked = Boolean(view.web_ui_require_auth);
+    const pubMet = document.getElementById("gl-public-metrics");
+    if (pubMet) pubMet.checked = view.web_ui_public_metrics_health !== false;
+  }
+
+  function parseCsvList(raw) {
+    return String(raw || "").split(",").map(s => s.trim()).filter(Boolean);
+  }
+
+  async function loadRbacUsers() {
+    const list = document.getElementById("rbac-users-list");
+    if (!list) return;
+    try {
+      const res = await apiJson("api/auth/users");
+      const users = res.users || [];
+      if (!users.length) {
+        list.innerHTML = `<div class="empty-note">No local users found.</div>`;
+        return;
+      }
+      const enabledAdmins = users.filter(u => u.enabled && u.role === "admin").length;
+      list.innerHTML = users.map(u => {
+        const isLastAdmin = u.enabled && u.role === "admin" && enabledAdmins <= 1;
+        const roleCls = u.role === "admin" ? "badge-accent" : (u.role === "operator" ? "badge-ok" : "badge-muted");
+        const enBadge = u.enabled ? `<span class="badge badge-ok">ENABLED</span>` : `<span class="badge badge-warn">DISABLED</span>`;
+        return `
+          <div class="settings-server-row">
+            <div class="settings-server-meta">
+              <strong>${esc(u.username)} <span class="badge ${roleCls}">${esc(u.role.toUpperCase())}</span> ${enBadge}</strong>
+              <span class="settings-server-sub">${u.created_at ? `Created ${esc(u.created_at.replace("T", " ").slice(0, 19))}` : "Migrated from .auth.json v1"}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <select class="select" style="width:auto;padding:4px 8px;font-size:0.76rem" data-rbac-role="${esc(u.username)}" ${isLastAdmin ? "disabled title='Cannot demote the last enabled Admin'" : ""}>
+                <option value="viewer" ${u.role === "viewer" ? "selected" : ""}>Viewer</option>
+                <option value="operator" ${u.role === "operator" ? "selected" : ""}>Operator</option>
+                <option value="admin" ${u.role === "admin" ? "selected" : ""}>Admin</option>
+              </select>
+              <button type="button" class="btn btn-sm" data-rbac-toggle="${esc(u.username)}" data-rbac-next="${u.enabled ? "false" : "true"}" ${isLastAdmin ? "disabled title='Cannot disable the last enabled Admin'" : ""}>${u.enabled ? "Disable" : "Enable"}</button>
+              <button type="button" class="btn btn-sm" data-rbac-reset="${esc(u.username)}">Reset PW</button>
+              <button type="button" class="btn btn-sm btn-danger" data-rbac-delete="${esc(u.username)}" ${isLastAdmin ? "disabled title='Cannot delete the last enabled Admin'" : ""}>Delete</button>
+            </div>
+          </div>`;
+      }).join("");
+
+      list.querySelectorAll("[data-rbac-role]").forEach(sel => {
+        sel.addEventListener("change", async () => {
+          const username = sel.getAttribute("data-rbac-role");
+          setSettingsError("");
+          try {
+            await apiJson(`api/auth/users/${encodeURIComponent(username)}`, "PUT", { role: sel.value });
+            document.getElementById("set-status").textContent = `Updated role for '${username}' to ${sel.value}.`;
+            await loadRbacUsers();
+            await refreshAuthAndSettingsMeta();
+          } catch (err) {
+            setSettingsError(err.message);
+            loadRbacUsers();
+          }
+        });
+      });
+
+      list.querySelectorAll("[data-rbac-toggle]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const username = btn.getAttribute("data-rbac-toggle");
+          const enabled = btn.getAttribute("data-rbac-next") === "true";
+          setSettingsError("");
+          try {
+            await apiJson(`api/auth/users/${encodeURIComponent(username)}`, "PUT", { enabled });
+            document.getElementById("set-status").textContent = `${enabled ? "Enabled" : "Disabled"} user '${username}'.`;
+            await loadRbacUsers();
+            await refreshAuthAndSettingsMeta();
+          } catch (err) { setSettingsError(err.message); }
+        });
+      });
+
+      list.querySelectorAll("[data-rbac-reset]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const username = btn.getAttribute("data-rbac-reset");
+          const pw = window.prompt(`Enter new password for '${username}' (min 8 chars):`);
+          if (!pw) return;
+          setSettingsError("");
+          try {
+            await apiJson(`api/auth/users/${encodeURIComponent(username)}`, "PUT", { password: pw });
+            document.getElementById("set-status").textContent = `Reset password for '${username}' (existing sessions revoked).`;
+          } catch (err) { setSettingsError(err.message); }
+        });
+      });
+
+      list.querySelectorAll("[data-rbac-delete]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const username = btn.getAttribute("data-rbac-delete");
+          if (!window.confirm(`Delete local user '${username}'?`)) return;
+          setSettingsError("");
+          try {
+            await apiJson(`api/auth/users/${encodeURIComponent(username)}`, "DELETE", { username });
+            document.getElementById("set-status").textContent = `Deleted user '${username}'.`;
+            await loadRbacUsers();
+            await refreshAuthAndSettingsMeta();
+          } catch (err) { setSettingsError(err.message); }
+        });
+      });
+    } catch (err) {
+      list.innerHTML = `<div class="empty-note" style="color:var(--crit)">${esc(err.message)}</div>`;
+    }
+  }
+
+  async function refreshAuthAndSettingsMeta() {
+    try {
+      authState = await apiJson("api/auth/status");
+      updateRoleTopbarUi(latestStatus);
+      settingsCache = await apiJson("api/settings");
+      syncSettingsViewMeta(settingsCache);
+    } catch (_) {}
   }
 
   async function loadSettingsWorkspace() {
@@ -4762,6 +5140,9 @@ html[data-ui-profile="standard"] .enterprise-only {
     document.getElementById("gl-watch").value = settingsCache.config_watch_seconds;
     syncSettingsViewMeta(settingsCache);
     renderSettingsServers();
+    if (uiProfile === "enterprise" && activeSettingsTab === "global") {
+      loadRbacUsers();
+    }
   }
 
   async function openSettingsModal(initialTab = null) {
@@ -4772,10 +5153,13 @@ html[data-ui-profile="standard"] .enterprise-only {
     settingsModal.classList.add("open");
     try {
       authState = await apiJson("api/auth/status");
+      updateRoleTopbarUi(latestStatus);
+      const effRole = effectiveAuthRole();
       document.getElementById("set-http-warn").style.display = (isPlainHttpRemote() && !authState.via_ha_ingress) ? "flex" : "none";
       document.getElementById("set-ingress-badge").style.display = authState.via_ha_ingress ? "inline-flex" : "none";
-      document.getElementById("btn-set-logout").style.display = (authState.authenticated && !authState.via_ha_ingress) ? "inline-flex" : "none";
-      if (authState.authenticated) {
+      const isLocalSession = !authState.via_ha_ingress && authState.auth_method !== "forward_auth";
+      document.getElementById("btn-set-logout").style.display = (authState.authenticated && isLocalSession) ? "inline-flex" : "none";
+      if (authState.authenticated && effRole === "admin") {
         await loadSettingsWorkspace();
         if (initialTab) {
           switchSettingsTab(initialTab);
@@ -4784,19 +5168,32 @@ html[data-ui-profile="standard"] .enterprise-only {
             loadAuditLog();
           } else if (initialTab === "json") {
             loadRawJsonEditor();
+          } else if (initialTab === "global" && uiProfile === "enterprise") {
+            loadRbacUsers();
           }
         }
         document.getElementById("set-status").textContent = "Authenticated (write-only secrets)";
+      } else if (authState.authenticated && effRole !== "admin") {
+        document.getElementById("set-workspace").style.display = "none";
+        document.getElementById("set-auth-gate").style.display = "none";
+        setSettingsError(`Signed in as '${authState.username}' (${authState.role}). Admin role is required to open Settings.`);
+        document.getElementById("set-status").textContent = "Admin role required";
       } else {
         document.getElementById("set-workspace").style.display = "none";
         document.getElementById("set-auth-gate").style.display = "flex";
         const needsSetup = Boolean(authState.needs_setup);
+        const multiUser = Boolean(authState.multi_user_enabled);
         document.getElementById("set-setup-token-row").style.display = needsSetup ? "flex" : "none";
         document.getElementById("set-setup-pw2-row").style.display = needsSetup ? "flex" : "none";
-        document.getElementById("set-login-pw-label").textContent = needsSetup ? "Create Admin Password (min 8 chars)" : "Admin Password";
+        document.getElementById("set-login-user-row").style.display = (!needsSetup && multiUser) ? "flex" : "none";
+        document.getElementById("btn-set-toggle-user").style.display = (!needsSetup && !multiUser) ? "inline-flex" : "none";
+        document.getElementById("set-login-user").value = "";
+        document.getElementById("set-login-pw-label").textContent = needsSetup
+          ? "Create Admin Password (min 8 chars)"
+          : (multiUser ? "Password" : "Admin Password");
         document.getElementById("btn-set-auth-submit").textContent = needsSetup ? "Create Admin & Unlock" : "Unlock Settings";
         document.getElementById("set-login-pw").value = "";
-        document.getElementById("set-status").textContent = needsSetup ? "First-run admin setup required" : "Sign in to edit settings";
+        document.getElementById("set-status").textContent = needsSetup ? "First-run admin setup required" : "Sign in to continue";
       }
     } catch (err) { setSettingsError(err.message); }
   }
@@ -4810,6 +5207,7 @@ html[data-ui-profile="standard"] .enterprise-only {
         const res = await apiJson("api/settings/ui-profile", "PUT", { ui_profile: next });
         settingsCache = res.settings;
         syncSettingsViewMeta(settingsCache);
+        if (next === "enterprise" && activeSettingsTab === "global") loadRbacUsers();
         document.getElementById("set-status").textContent = `Switched Interface Mode to ${next} (non-destructive).`;
       } catch (err) {
         setSettingsError(err.message);
@@ -4838,6 +5236,9 @@ html[data-ui-profile="standard"] .enterprise-only {
     await openSettingsModal(targetTab);
     if (dest === "syslog") {
       const card = document.getElementById("gl-syslog-card");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else if (dest === "forward-auth") {
+      const card = document.getElementById("gl-forward-auth-card");
       if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }
@@ -4879,24 +5280,76 @@ html[data-ui-profile="standard"] .enterprise-only {
   });
 
   document.getElementById("btn-settings")?.addEventListener("click", () => openSettingsModal());
+  document.getElementById("btn-topbar-signin")?.addEventListener("click", () => openSettingsModal());
+  document.getElementById("btn-topbar-logout")?.addEventListener("click", async () => {
+    await apiJson("api/auth/logout", "POST", {}).catch(() => {});
+    authState = await apiJson("api/auth/status").catch(() => null);
+    refreshAll(true);
+  });
   document.getElementById("btn-close-settings")?.addEventListener("click", () => closeModalEl(settingsModal));
   document.getElementById("btn-close-settings-foot")?.addEventListener("click", () => closeModalEl(settingsModal));
   settingsModal?.addEventListener("click", (e) => { if (e.target === settingsModal) closeModalEl(settingsModal); });
+
+  document.getElementById("btn-set-toggle-user")?.addEventListener("click", () => {
+    const row = document.getElementById("set-login-user-row");
+    const btn = document.getElementById("btn-set-toggle-user");
+    const lbl = document.getElementById("set-login-pw-label");
+    if (row) row.style.display = "flex";
+    if (btn) btn.style.display = "none";
+    if (lbl) lbl.textContent = "Password";
+    document.getElementById("set-login-user")?.focus();
+  });
+
+  document.getElementById("btn-gate-toggle-user")?.addEventListener("click", () => {
+    const row = document.getElementById("gate-user-row");
+    const btn = document.getElementById("btn-gate-toggle-user");
+    if (row) row.style.display = "flex";
+    if (btn) btn.style.display = "none";
+    document.getElementById("gate-user")?.focus();
+  });
+
+  document.getElementById("btn-gate-login")?.addEventListener("click", async () => {
+    const errEl = document.getElementById("gate-error");
+    if (errEl) { errEl.style.display = "none"; errEl.textContent = ""; }
+    const userRow = document.getElementById("gate-user-row");
+    const username = (userRow && userRow.style.display !== "none") ? (document.getElementById("gate-user")?.value.trim() || "") : "";
+    const password = document.getElementById("gate-pw")?.value || "";
+    try {
+      const payload = username ? { username, password } : { password };
+      await apiJson("api/auth/login", "POST", payload);
+      document.getElementById("gate-pw").value = "";
+      await refreshAll(true);
+    } catch (err) {
+      if (errEl) { errEl.textContent = err.message; errEl.style.display = "flex"; }
+    }
+  });
 
   document.getElementById("btn-set-auth-submit")?.addEventListener("click", async () => {
     setSettingsError("");
     const pw = document.getElementById("set-login-pw").value || "";
     try {
+      let loginRes = null;
       if (authState && authState.needs_setup) {
         const pw2 = document.getElementById("set-setup-pw2").value || "";
         const tok = document.getElementById("set-setup-token").value.trim() || "";
         if (pw.length < 8) throw new Error("Admin password must be at least 8 characters");
         if (pw !== pw2) throw new Error("Passwords do not match");
-        await apiJson("api/auth/setup", "POST", { setup_token: tok, password: pw });
+        loginRes = await apiJson("api/auth/setup", "POST", { setup_token: tok, password: pw });
       } else {
-        await apiJson("api/auth/login", "POST", { password: pw });
+        const userRow = document.getElementById("set-login-user-row");
+        const username = (userRow && userRow.style.display !== "none") ? (document.getElementById("set-login-user")?.value.trim() || "") : "";
+        const payload = username ? { username, password: pw } : { password: pw };
+        loginRes = await apiJson("api/auth/login", "POST", payload);
       }
       document.getElementById("set-login-pw").value = "";
+      authState = await apiJson("api/auth/status").catch(() => authState);
+      updateRoleTopbarUi(latestStatus);
+      const effectiveRole = (loginRes && loginRes.role) || (authState && authState.role) || "admin";
+      if (effectiveRole !== "admin") {
+        closeModalEl(settingsModal);
+        refreshAll(false);
+        return;
+      }
       document.getElementById("btn-set-logout").style.display = "inline-flex";
       await loadSettingsWorkspace();
       document.getElementById("set-status").textContent = "Unlocked";
@@ -4905,7 +5358,9 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   document.getElementById("btn-set-logout")?.addEventListener("click", async () => {
     await apiJson("api/auth/logout", "POST", {}).catch(() => {});
+    authState = await apiJson("api/auth/status").catch(() => null);
     closeModalEl(settingsModal);
+    refreshAll(false);
   });
 
   function switchSettingsTab(tab) {
@@ -5005,12 +5460,13 @@ html[data-ui-profile="standard"] .enterprise-only {
     }
     list.innerHTML = filtered.map(e => {
       const badgeCls = e.result === "ok" ? "badge-ok" : (e.result === "denied" ? "badge-warn" : "badge-crit");
+      const roleTag = e.role ? ` <span class="badge badge-muted">${esc(e.role)}</span>` : "";
       return `
         <div class="audit-row">
           <span style="font-family:var(--font-mono);color:var(--text-muted)">${esc((e.ts || "").replace("T", " ").slice(0, 19))}</span>
           <span><span class="badge ${badgeCls}">${esc((e.result || "ok").toUpperCase())}</span></span>
           <span><code>${esc(e.action)}</code></span>
-          <span><strong>${esc(e.actor)}</strong> (${esc(e.client_ip)}) → <code>${esc(e.target)}</code>: ${esc(e.detail)}</span>
+          <span><strong>${esc(e.actor)}</strong>${roleTag} (${esc(e.client_ip)}) → <code>${esc(e.target)}</code>: ${esc(e.detail)}</span>
         </div>`;
     }).join("");
   }
@@ -5083,7 +5539,10 @@ html[data-ui-profile="standard"] .enterprise-only {
   }
 
   document.getElementById("set-tab-servers")?.addEventListener("click", () => switchSettingsTab("servers"));
-  document.getElementById("set-tab-global")?.addEventListener("click", () => switchSettingsTab("global"));
+  document.getElementById("set-tab-global")?.addEventListener("click", () => {
+    switchSettingsTab("global");
+    if (uiProfile === "enterprise") loadRbacUsers();
+  });
   document.getElementById("set-tab-json")?.addEventListener("click", () => {
     switchSettingsTab("json");
     loadRawJsonEditor();
@@ -5344,6 +5803,49 @@ html[data-ui-profile="standard"] .enterprise-only {
       settingsCache = res.settings;
       syncSettingsViewMeta(settingsCache);
       document.getElementById("set-status").textContent = "Syslog settings saved — forwarder reloaded live.";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-rbac-refresh")?.addEventListener("click", loadRbacUsers);
+  document.getElementById("btn-rbac-add-user")?.addEventListener("click", async () => {
+    setSettingsError("");
+    const username = (document.getElementById("rbac-new-user")?.value || "").trim();
+    const role = document.getElementById("rbac-new-role")?.value || "viewer";
+    const password = document.getElementById("rbac-new-pw")?.value || "";
+    try {
+      if (!username) throw new Error("Username is required");
+      if (password.length < 8) throw new Error("Password must be at least 8 characters");
+      await apiJson("api/auth/users", "POST", { username, role, password, enabled: true });
+      document.getElementById("rbac-new-user").value = "";
+      document.getElementById("rbac-new-pw").value = "";
+      document.getElementById("set-status").textContent = `Created user '${username}' (${role}).`;
+      await loadRbacUsers();
+      await refreshAuthAndSettingsMeta();
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-forward-auth-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const res = await apiJson("api/settings/global", "PUT", {
+        web_ui_require_auth: Boolean(document.getElementById("gl-require-auth")?.checked),
+        web_ui_public_metrics_health: Boolean(document.getElementById("gl-public-metrics")?.checked),
+        forward_auth: {
+          enabled: Boolean(document.getElementById("fa-enabled")?.checked),
+          trusted_proxy_cidrs: parseCsvList(document.getElementById("fa-cidrs")?.value),
+          user_header: (document.getElementById("fa-user-header")?.value || "Remote-User").trim(),
+          groups_header: (document.getElementById("fa-groups-header")?.value || "Remote-Groups").trim(),
+          admin_groups: parseCsvList(document.getElementById("fa-admin-groups")?.value),
+          operator_groups: parseCsvList(document.getElementById("fa-operator-groups")?.value),
+          viewer_groups: parseCsvList(document.getElementById("fa-viewer-groups")?.value),
+          default_role: document.getElementById("fa-default-role")?.value || "none",
+        },
+      });
+      settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
+      authState = await apiJson("api/auth/status").catch(() => authState);
+      updateRoleTopbarUi(latestStatus);
+      document.getElementById("set-status").textContent = "Forward-Auth SSO & Web Access settings saved live.";
     } catch (err) { setSettingsError(err.message); }
   });
 
