@@ -1791,4 +1791,267 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("Wave D: Automated Fan Calibration modal in --demo-ui, Dell Redfish profile visibility, and zero new dashboard card buttons", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+
+    // Zero new buttons on dashboard server cards (Sandbox + Probe only on demo card).
+    await expect(page.locator("#server-0 .server-actions button")).toHaveCount(2);
+
+    // Open Settings -> Managed Servers -> Edit compute-1u-01 in Standard mode.
+    await expect(page.locator("#btn-settings")).toBeVisible();
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await page.locator('#set-servers-list [data-ed-idx="0"]').click();
+    await expect(page.locator("#set-server-editor")).toBeVisible();
+
+    // Dell Redfish Thermal Profile is hidden for lanplus, visible ONLY when Connection Mode == redfish && BMC Vendor == dell (in BOTH Standard and Enterprise).
+    await expect(page.locator("#ed-redfish-profile-box")).toBeHidden();
+    await page.locator("#ed-iface").selectOption("redfish");
+    await expect(page.locator("#ed-redfish-profile-box")).toBeVisible();
+    await page.locator("#ed-vendor").selectOption("supermicro");
+    await expect(page.locator("#ed-redfish-profile-box")).toBeHidden();
+    await page.locator("#ed-vendor").selectOption("dell");
+    await page.locator("#ed-iface").selectOption("lanplus");
+
+    // Rotate IPMI Password & credential-age badges stay hidden in Standard mode.
+    await expect(page.locator("#ed-rotate-box")).toBeHidden();
+    await expect(page.locator('#set-servers-list [data-cred-age="compute-1u-01"]')).toBeHidden();
+
+    // Advanced drawer starts collapsed; expanding reveals Calibrate Fans in Standard mode.
+    const advDrawer = page.locator("#ed-advanced-drawer");
+    await expect(advDrawer).not.toHaveAttribute("open", "");
+    await advDrawer.locator("summary").click();
+    await expect(advDrawer).toHaveAttribute("open", "");
+    await expect(page.locator("#btn-ed-calibrate")).toBeEnabled();
+
+    // Stub clipboard for Copy JSON verification.
+    await page.evaluate(() => {
+      window.__calCopied = [];
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async (text) => window.__calCopied.push(text) },
+      });
+    });
+
+    // Launch Calibration modal and run fast simulated sweep in --demo-ui.
+    await page.locator("#btn-ed-calibrate").click();
+    const calModal = page.locator("#calibrate-modal");
+    await expect(calModal).toHaveClass(/open/);
+    await expect(page.locator("#cal-title")).toContainText("compute-1u-01");
+
+    await page.locator("#btn-cal-start").click();
+    await expect(page.locator("#cal-state-badge")).toHaveText(/COMPLETED/, { timeout: 10000 });
+    await expect(page.locator("#cal-knee-box")).toBeVisible();
+    await expect(page.locator("#cal-knee-box")).toContainText("Efficiency Knee");
+    await expect(page.locator("#cal-chart-svg svg.chart-svg")).toBeVisible();
+    await expect(page.locator('#cal-table-body tr')).toHaveCount(5);
+    await expect(page.locator('#cal-table-body tr.is-knee')).toHaveCount(1);
+
+    // Offline SVG must never distort with preserveAspectRatio="none".
+    expect(await page.locator('svg[preserveAspectRatio="none"]').count()).toBe(0);
+
+    // Copy JSON & Apply Suggested Guards & Curve actions work cleanly.
+    await expect(page.locator("#btn-cal-copy-json")).toBeEnabled();
+    await page.locator("#btn-cal-copy-json").click();
+    const copied = await page.evaluate(() => window.__calCopied.at(-1) || "");
+    const parsed = JSON.parse(copied);
+    expect(parsed.min_fan_rpm_guard).toBeGreaterThanOrEqual(400);
+    expect(parsed.max_fan_rpm_guard).toBeGreaterThan(parsed.min_fan_rpm_guard);
+    expect(parsed.fan_curve.length).toBeGreaterThanOrEqual(3);
+
+    await page.locator("#btn-cal-apply").click();
+    await expect(page.locator("#cal-foot-status")).toContainText("Demo Mode");
+
+    // Escape closes Calibration modal cleanly without closing underlying Settings modal.
+    await page.keyboard.press("Escape");
+    await expect(calModal).not.toHaveClass(/open/);
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+
+    health.assertHealthy();
+  });
+
+  test("Wave D: Enterprise-only Rotate IPMI Password and credential-age badges inside Edit Server", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let currentProfile = "standard";
+    let ageDays = 95;
+    let rotatedAt = "2026-09-22T10:00:00Z";
+    const rotateCalls = [];
+
+    const makeSettings = () => ({
+      config_path: "/app/config/servers.json",
+      config_exists: true,
+      config_writable: true,
+      encryption_at_rest: true,
+      ui_profile: currentProfile,
+      ui_profile_from_env: false,
+      active_enterprise_features: [],
+      loop_interval_seconds: 30,
+      command_timeout_seconds: 20,
+      max_runtime_minutes: 0,
+      config_watch_seconds: 15,
+      debug_log_path: null,
+      audit_log_path: null,
+      audit_log_max_mb: 10,
+      syslog: null,
+      web_ui_require_auth: false,
+      web_ui_public_metrics_health: true,
+      forward_auth: null,
+      thermal_groups: { neighbor_emergency_boost_pct: 0, groups: {} },
+      electricity_cost_per_kwh: null,
+      pending_confirm: null,
+      servers: [
+        {
+          name: "compute-1u-01",
+          enabled: true,
+          monitor_only: false,
+          bmc_vendor: "dell",
+          supermicro_zones: [],
+          supermicro_auto_mode: null,
+          inlet_sensor: null,
+          exhaust_sensor: null,
+          preset: "balanced-1u",
+          ipmi_interface: "lanplus",
+          redfish_insecure_tls: false,
+          redfish_chassis_id: null,
+          redfish_control_mode: "read_only",
+          redfish_profile_dwell_seconds: 120,
+          idrac_host: "192.0.2.10",
+          idrac_username: "dmfc-fanctrl",
+          ipmi_port: null,
+          ipmi_cipher_suite: null,
+          ipmi_privilege_level: "administrator",
+          ipmi_batch_mode: false,
+          password_configured: true,
+          password_source: "secret_file",
+          idrac_password_env: null,
+          secret_rotated_at: rotatedAt,
+          password_age_days: ageDays,
+          emergency_threshold_c: 74,
+          hysteresis_down_c: 2,
+          min_step_hold_seconds: 180,
+          force_static_mode: true,
+          shutdown_fan_pct: 25,
+          min_fan_rpm_guard: 1200,
+          max_fan_rpm_guard: 9000,
+          poll_power_watts: true,
+          detect_failed_fans: true,
+          auto_damp_hunting: true,
+          disable_pcie_response: false,
+          rack: "Rack-A",
+          u_position: 10,
+          u_height: 1,
+          thermal_group: null,
+          tags: ["prod"],
+          fan_curve: [{ temp_gte_c: 0, fan_pct: 15 }, { temp_gte_c: 60, fan_pct: 30 }],
+        },
+      ],
+    });
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = currentProfile;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+          username: "admin",
+          role: "admin",
+          auth_method: "session",
+          multi_user_enabled: false,
+          user_count: 1,
+          require_auth: false,
+          forward_auth_enabled: false,
+        }),
+      });
+    });
+    await page.route("**/api/settings", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(makeSettings()) });
+    });
+    await page.route("**/api/settings/ui-profile", async (route) => {
+      const req = route.request().postDataJSON();
+      currentProfile = req.ui_profile === "enterprise" ? "enterprise" : "standard";
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, settings: makeSettings() }) });
+    });
+    await page.route("**/api/settings/servers/rotate-password", async (route) => {
+      const req = route.request().postDataJSON();
+      rotateCalls.push(req);
+      ageDays = 0;
+      rotatedAt = "2026-12-26T22:55:00Z";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          rotation: {
+            server: req.server,
+            username: "dmfc-fanctrl",
+            slot: 3,
+            verified: true,
+            used_root_credentials: false,
+            secret_rotated_at: rotatedAt,
+            password_age_days: 0,
+          },
+          settings: makeSettings(),
+        }),
+      });
+    });
+    await page.route("**/api/auth/users**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, users: [{ username: "admin", role: "admin", enabled: true }], multi_user_enabled: false }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+
+    // Standard mode: credential-age badge and Rotate IPMI Password box are hidden.
+    await expect(page.locator('[data-cred-age="compute-1u-01"]')).toBeHidden();
+    await page.locator('#set-servers-list [data-ed-idx="0"]').click();
+    await expect(page.locator("#ed-rotate-box")).toBeHidden();
+
+    // Switch to Enterprise mode -> credential-age badge (Rotated 95d ago) & Rotate IPMI Password appear!
+    await page.locator("#set-tab-global").click();
+    await page.locator("#btn-prof-enterprise").click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
+    await page.locator("#set-tab-servers").click();
+
+    await expect(page.locator('[data-cred-age="compute-1u-01"]')).toBeVisible();
+    await expect(page.locator('[data-cred-age="compute-1u-01"]')).toHaveText("Rotated 95d ago");
+    await page.locator('#set-servers-list [data-ed-idx="0"]').click();
+    await expect(page.locator("#ed-rotate-box")).toBeVisible();
+    await expect(page.locator("#ed-cred-age-badge")).toHaveText("Rotated 95d ago");
+    await expect(page.locator("#btn-ed-rotate-pw")).toBeVisible();
+
+    // Rotate IPMI Password -> verifies request & live badge update to "Rotated today".
+    await page.locator("#btn-ed-rotate-pw").click();
+    await expect(page.locator("#ed-rotate-status")).toBeVisible();
+    await expect(page.locator("#ed-rotate-status")).toContainText("Rotated & Verified!");
+    await expect(page.locator("#ed-cred-age-badge")).toHaveText("Rotated today");
+    await expect(page.locator('[data-cred-age="compute-1u-01"]')).toHaveText("Rotated today");
+    expect(rotateCalls).toEqual([{ server: "compute-1u-01" }]);
+
+    health.assertHealthy();
+  });
 });

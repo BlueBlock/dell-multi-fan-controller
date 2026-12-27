@@ -96,6 +96,36 @@ impl IpmiInterface {
     }
 }
 
+/// Optional Redfish control policy (`"read_only"` default vs. `"dell_thermal_profile"` for
+/// Dell iDRAC9 >= 3.34 / iDRAC10 active thermal-profile control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedfishControlMode {
+    #[default]
+    ReadOnly,
+    DellThermalProfile,
+}
+
+impl RedfishControlMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RedfishControlMode::ReadOnly => "read_only",
+            RedfishControlMode::DellThermalProfile => "dell_thermal_profile",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "read_only" | "read-only" | "readonly" => Ok(RedfishControlMode::ReadOnly),
+            "dell_thermal_profile" | "dell-thermal-profile" => {
+                Ok(RedfishControlMode::DellThermalProfile)
+            }
+            other => Err(format!(
+                "redfish_control_mode must be 'read_only' or 'dell_thermal_profile', got '{other}'"
+            )),
+        }
+    }
+}
+
 /// Optional IPMI LAN privilege level passed to `ipmitool -L <LEVEL>` so least-privilege
 /// iDRAC accounts (`USER` for monitor-only, `OPERATOR` for fan control) authenticate cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +552,12 @@ pub struct ServerConfig {
     pub redfish_insecure_tls: bool,
     /// Optional explicit Redfish Chassis ID or `@odata.id` path (auto-discovered when omitted).
     pub redfish_chassis_id: Option<String>,
+    /// Optional Redfish control mode (`read_only` default; `dell_thermal_profile` allowed only for
+    /// Dell Redfish hosts with `monitor_only: false`).
+    pub redfish_control_mode: RedfishControlMode,
+    /// Minimum dwell seconds between non-emergency Dell Redfish thermal-profile PATCH writes
+    /// (default `120`, minimum `60`) to avoid iDRAC flash/audit log wear.
+    pub redfish_profile_dwell_seconds: u64,
     pub idrac_host: String,
     pub idrac_username: String,
     pub idrac_password: SecretString,
@@ -589,6 +625,8 @@ impl Default for ServerConfig {
             ipmi_interface: IpmiInterface::Lanplus,
             redfish_insecure_tls: false,
             redfish_chassis_id: None,
+            redfish_control_mode: RedfishControlMode::ReadOnly,
+            redfish_profile_dwell_seconds: 120,
             idrac_host: String::new(),
             idrac_username: String::new(),
             idrac_password: SecretString::default(),
@@ -693,6 +731,14 @@ impl ServerConfig {
             Some(t) if t > 0 => t,
             _ => default_timeout_seconds,
         }
+    }
+
+    /// True when this server actively manages Dell iDRAC9/10 via Redfish Thermal Profiles.
+    pub fn is_dell_redfish_profile_control(&self) -> bool {
+        !self.monitor_only
+            && self.ipmi_interface == IpmiInterface::Redfish
+            && self.bmc_vendor == BmcVendor::Dell
+            && self.redfish_control_mode == RedfishControlMode::DellThermalProfile
     }
 }
 
@@ -1259,6 +1305,10 @@ struct RawServerDefaults {
     #[serde(default)]
     redfish_chassis_id: Option<String>,
     #[serde(default)]
+    redfish_control_mode: Option<String>,
+    #[serde(default)]
+    redfish_profile_dwell_seconds: Option<i64>,
+    #[serde(default)]
     bmc_vendor: Option<String>,
     #[serde(default)]
     supermicro_zones: Option<Vec<i64>>,
@@ -1467,6 +1517,10 @@ struct RawServer {
     redfish_insecure_tls: Option<bool>,
     #[serde(default)]
     redfish_chassis_id: Option<String>,
+    #[serde(default)]
+    redfish_control_mode: Option<String>,
+    #[serde(default)]
+    redfish_profile_dwell_seconds: Option<i64>,
     #[serde(default)]
     idrac_host: String,
     #[serde(default)]
@@ -2834,19 +2888,68 @@ where
             None => BmcVendor::Dell,
         };
 
-        let monitor_only = match (bmc_vendor, ipmi_interface, item.monitor_only) {
-            (BmcVendor::Generic, _, Some(false)) => {
+        let redfish_control_mode = match item
+            .redfish_control_mode
+            .as_deref()
+            .or(defs.redfish_control_mode.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_mode) => {
+                RedfishControlMode::parse(raw_mode).map_err(|e| format!("{name}: {e}"))?
+            }
+            None => RedfishControlMode::ReadOnly,
+        };
+
+        let redfish_profile_dwell_raw = item
+            .redfish_profile_dwell_seconds
+            .or(defs.redfish_profile_dwell_seconds)
+            .unwrap_or(120);
+        if redfish_profile_dwell_raw < 60 {
+            return Err(format!(
+                "{name}: redfish_profile_dwell_seconds must be >= 60, got {redfish_profile_dwell_raw}"
+            ));
+        }
+        let redfish_profile_dwell_seconds = redfish_profile_dwell_raw as u64;
+
+        if redfish_control_mode == RedfishControlMode::DellThermalProfile {
+            if ipmi_interface != IpmiInterface::Redfish {
+                return Err(format!(
+                    "{name}: redfish_control_mode 'dell_thermal_profile' requires ipmi_interface 'redfish'"
+                ));
+            }
+            if bmc_vendor != BmcVendor::Dell {
+                return Err(format!(
+                    "{name}: redfish_control_mode 'dell_thermal_profile' is only supported when bmc_vendor is 'dell'"
+                ));
+            }
+            if item.monitor_only == Some(true) {
+                return Err(format!(
+                    "{name}: redfish_control_mode 'dell_thermal_profile' requires monitor_only: false"
+                ));
+            }
+        }
+
+        let monitor_only = match (
+            bmc_vendor,
+            ipmi_interface,
+            redfish_control_mode,
+            item.monitor_only,
+        ) {
+            (BmcVendor::Generic, _, _, Some(false)) => {
                 return Err(format!(
                     "{name}: bmc_vendor 'generic' is strictly read-only telemetry (omit monitor_only or set \"monitor_only\": true)"
                 ));
             }
-            (_, IpmiInterface::Redfish, Some(false)) => {
+            (_, IpmiInterface::Redfish, RedfishControlMode::ReadOnly, Some(false)) => {
                 return Err(format!(
-                    "{name}: ipmi_interface 'redfish' is strictly read-only telemetry (omit monitor_only or set \"monitor_only\": true)"
+                    "{name}: ipmi_interface 'redfish' is strictly read-only telemetry by default (omit monitor_only, set \"monitor_only\": true, or opt into \"redfish_control_mode\": \"dell_thermal_profile\" for Dell iDRAC9/10)"
                 ));
             }
-            (BmcVendor::Generic, _, _) | (_, IpmiInterface::Redfish, _) => true,
-            (_, _, explicit) => explicit.unwrap_or(false),
+            (BmcVendor::Generic, _, _, _)
+            | (_, IpmiInterface::Redfish, RedfishControlMode::ReadOnly, _) => true,
+            (_, IpmiInterface::Redfish, RedfishControlMode::DellThermalProfile, _) => false,
+            (_, _, _, explicit) => explicit.unwrap_or(false),
         };
         let redfish_insecure_tls = item
             .redfish_insecure_tls
@@ -3282,6 +3385,33 @@ where
                 raw_bands = first_zone.fan_curve.clone();
             }
         }
+        // When Dell Redfish thermal-profile control is active and fan_curve is omitted,
+        // synthesize a safe 4-band curve for mapping temperatures to discrete Dell Thermal Profiles.
+        if raw_bands.is_empty()
+            && !monitor_only
+            && ipmi_interface == IpmiInterface::Redfish
+            && bmc_vendor == BmcVendor::Dell
+            && redfish_control_mode == RedfishControlMode::DellThermalProfile
+        {
+            raw_bands = vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 15,
+                },
+                FanBand {
+                    temp_gte_c: (emergency_threshold_c - 22).max(40),
+                    fan_pct: 30,
+                },
+                FanBand {
+                    temp_gte_c: (emergency_threshold_c - 12).max(50),
+                    fan_pct: 50,
+                },
+                FanBand {
+                    temp_gte_c: (emergency_threshold_c - 5).max(58),
+                    fan_pct: 70,
+                },
+            ];
+        }
         // In monitor_only mode, fan_curve is optional (0 IPMI writes will ever be sent).
         let fan_curve = if monitor_only && raw_bands.is_empty() {
             Vec::new()
@@ -3716,6 +3846,8 @@ where
             ipmi_interface,
             redfish_insecure_tls,
             redfish_chassis_id,
+            redfish_control_mode,
+            redfish_profile_dwell_seconds,
             idrac_host: item.idrac_host,
             idrac_username: item.idrac_username,
             idrac_password,

@@ -14,7 +14,7 @@ This page tracks community-tested Dell PowerEdge servers, iDRAC firmware revisio
 | **12th-gen PowerEdge** (e.g. R420, R620, R720, R720xd, T620) | iDRAC7 | Supported | Enable **IPMI Over LAN** in iDRAC network settings. |
 | **13th-gen PowerEdge** (e.g. R430, R630, R730, R730xd, T430, T630) | iDRAC8 | Supported | Enable **IPMI Over LAN**. Common sweet spot for mixed OEM and third-party PCIe/NVMe hardware. |
 | **14th-gen PowerEdge** (e.g. R640, R740, R740xd, T640) | iDRAC9 `<= 3.30.30.30` | Supported | Works on older iDRAC9 firmware prior to Dell removing raw manual fan overrides. |
-| **14th-gen+ PowerEdge** | iDRAC9 `>= 3.34.34.34` / iDRAC10 | Not supported *(read-only telemetry via `monitor_only: true`)* | Firmware rejects raw `0x30 0x30` manual fan control; set `"monitor_only": true` for read-only Web UI / Prometheus / MQTT telemetry and see [Alternatives for Newer iDRAC9 and iDRAC10 Servers](#alternatives-for-newer-idrac9-and-idrac10-servers) below. |
+| **14th-gen+ PowerEdge** | iDRAC9 `>= 3.34.34.34` / iDRAC10 | Not supported *(Redfish Thermal Profiles or `monitor_only: true`)* | Firmware rejects raw `0x30 0x30` manual fan control; use `"ipmi_interface": "redfish"` with `"redfish_control_mode": "dell_thermal_profile"` for discrete Dell Thermal Profile control (dwell-protected), or `"monitor_only": true` for read-only telemetry. See [Options for Newer iDRAC9 and iDRAC10 Servers](#alternatives-for-newer-idrac9-and-idrac10-servers) below. |
 
 ---
 
@@ -77,9 +77,33 @@ Because `dell-multi-fan-controller` reads **CPU-zone temperature sensors** from 
 
 ## Alternatives for Newer iDRAC9 and iDRAC10 Servers
 
-Newer iDRAC9 firmware (`>= 3.34.34.34`) and iDRAC10 reject raw IPMI `0x30 0x30` manual fan commands, so `dell-multi-fan-controller` cannot directly override fan speeds on those platforms.
+Newer iDRAC9 firmware (`>= 3.34.34.34`) and iDRAC10 reject raw IPMI `0x30 0x30` manual fan commands, so arbitrary per-percent PWM overrides are unavailable over IPMI. However, `dell-multi-fan-controller` supports **two built-in options** for iDRAC9/10 hosts:
 
-### Read-Only Fleet Monitoring in `dell-multi-fan-controller` (`monitor_only: true`)
+### Built-In Option 1: Active Dell Redfish Thermal Profile Control (`redfish_control_mode: "dell_thermal_profile"`)
+
+For Dell iDRAC9 (`>= 3.34`) and iDRAC10 servers, you can opt into discrete Dell Thermal Profile automation over Redfish HTTPS (`PATCH /redfish/v1/Managers/iDRAC.Embedded.1/Attributes` with `ThermalSettings.1.ThermalProfile`: `MinimumPower`, `Default`, `SoundCap`, `MaximumPerformance`, plus optional `ThermalSettings.1.FanSpeedOffset` — credentials passed strictly via `curl --config -` stdin, never `argv`):
+
+```json
+{
+  "name": "compute-14g-idrac9",
+  "enabled": true,
+  "bmc_vendor": "dell",
+  "ipmi_interface": "redfish",
+  "redfish_control_mode": "dell_thermal_profile",
+  "redfish_profile_dwell_seconds": 120,
+  "redfish_insecure_tls": false,
+  "idrac_host": "192.0.2.12",
+  "idrac_username": "dmfc-fanctrl",
+  "idrac_password_env": "IDRAC_PW_14G_01",
+  "emergency_threshold_c": 76
+}
+```
+
+- **Read-only by default:** All non-Dell or unspecified Redfish hosts remain strictly `"read_only"` (`monitor_only: true`). `"dell_thermal_profile"` is only accepted when `ipmi_interface == "redfish" && bmc_vendor == "dell" && !monitor_only`.
+- **Flash/audit wear protection:** Non-emergency profile switches enforce `redfish_profile_dwell_seconds` (default `120s`, minimum `60s`), while thermal emergencies and failed fans immediately switch to `MaximumPerformance`.
+- **Model-safe fallback & clean shutdown:** If a PowerEdge model rejects `SoundCap`, the controller automatically falls back to `Default`. On startup it captures the existing iDRAC profile and restores it on graceful shutdown.
+
+### Built-In Option 2: Read-Only Fleet Monitoring (`monitor_only: true`)
 
 If you run a mixed fleet (e.g. 12G/13G hosts with active fan curves alongside 14G/15G+ hosts on newer iDRAC9/iDRAC10), add `"monitor_only": true` to those newer servers in `servers.json` (no `fan_curve` required):
 

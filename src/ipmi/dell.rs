@@ -4,7 +4,7 @@ use super::{
     compute_zone_fan_pct, is_raw_fan_control_rejected, run_pre_static_raw_commands, IpmiRunner,
 };
 use crate::auth::random_bytes;
-use crate::config::{BmcVendor, IpmiPrivilegeLevel, SecretString, ServerConfig};
+use crate::config::{BmcVendor, IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig};
 
 fn annotate_manual_fan_write_error(err: String) -> String {
     if is_raw_fan_control_rejected(&err) {
@@ -284,5 +284,152 @@ pub fn provision_dedicated_idrac_user<R: IpmiRunner>(
         password: SecretString::new(password_plain),
         privilege_level,
         verified,
+    })
+}
+
+/// Result of rotating a dedicated Dell iDRAC IPMI user password with live verify-before-swap.
+#[derive(Debug, Clone)]
+pub struct RotatedIpmiPassword {
+    pub slot: u8,
+    pub username: String,
+    pub new_password: SecretString,
+    pub verified: bool,
+    pub used_root_credentials: bool,
+}
+
+/// Rotate the configured dedicated Dell iDRAC IPMI user's password to a fresh random 20-char
+/// password via `ipmitool shell` over stdin (never `argv`), then run a live
+/// `sdr type temperature` verification poll using the NEW password BEFORE returning so callers
+/// can atomically swap `<config_dir>/.secrets/<slug>` only after verification succeeds.
+///
+/// Security invariants:
+/// - Strictly refuses `root`, slot `1`, and slot `2`.
+/// - Supports zero-`root` self-rotation for `ADMINISTRATOR`-privilege dedicated accounts, and
+///   optional transient `root_credentials: Option<(&str, &str)>` (immediately discarded) for
+///   `USER`-privilege `monitor_only` accounts that cannot self-rotate on iDRAC.
+pub fn rotate_dedicated_idrac_password<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    root_credentials: Option<(&str, &str)>,
+    timeout_seconds: u64,
+) -> Result<RotatedIpmiPassword, String> {
+    if server.bmc_vendor != BmcVendor::Dell {
+        return Err(
+            "Automated IPMI password rotation is currently only supported for Dell iDRAC targets"
+                .to_string(),
+        );
+    }
+    if server.ipmi_interface != IpmiInterface::Lanplus {
+        return Err(
+            "Automated IPMI password rotation requires a remote 'lanplus' IPMI interface"
+                .to_string(),
+        );
+    }
+
+    let username = validate_ipmi_username(&server.idrac_username)?;
+
+    let transient_root = root_credentials.and_then(|(u, pw)| {
+        if pw.is_empty() {
+            None
+        } else {
+            let clean_u = u.trim();
+            Some((if clean_u.is_empty() { "root" } else { clean_u }, pw))
+        }
+    });
+    let used_root_credentials = transient_root.is_some();
+
+    if !used_root_credentials && server.ipmi_privilege_level == Some(IpmiPrivilegeLevel::User) {
+        return Err(format!(
+            "Dedicated iDRAC account '{username}' has USER (read-only) privilege and cannot self-rotate — provide a one-time root password (used over stdin and immediately discarded)"
+        ));
+    }
+
+    let auth_server = if let Some((root_user, root_pw)) = transient_root {
+        let mut s = server.clone();
+        s.idrac_username = root_user.to_string();
+        s.idrac_password = SecretString::new(root_pw.to_string());
+        s.ipmi_privilege_level = Some(IpmiPrivilegeLevel::Administrator);
+        s
+    } else {
+        server.clone()
+    };
+
+    let list_out = runner
+        .run(&auth_server, &["user", "list", "1"], timeout_seconds)
+        .map_err(|e| {
+            if !used_root_credentials {
+                format!(
+                    "Failed listing iDRAC user slots for self-rotation ({e}) — if '{username}' lacks ADMINISTRATOR privilege (e.g. monitor_only USER account), provide a one-time root password"
+                )
+            } else {
+                format!("Failed listing iDRAC user slots with one-time admin credentials ({e})")
+            }
+        })?;
+
+    let slots = parse_ipmi_user_list(&list_out);
+    if slots.is_empty() {
+        return Err(
+            "Unable to parse iDRAC user list — check that credentials have ADMINISTRATOR privilege"
+                .to_string(),
+        );
+    }
+
+    let Some(slot_entry) = slots
+        .iter()
+        .find(|s| !s.name.is_empty() && s.name.eq_ignore_ascii_case(&username))
+    else {
+        return Err(format!(
+            "Dedicated iDRAC user '{username}' was not found in 'ipmitool user list 1'"
+        ));
+    };
+
+    if slot_entry.id <= 2 {
+        return Err(format!(
+            "Refusing to rotate reserved iDRAC user slot {} ('{username}') — slots 1 and 2 cannot be rotated automatically",
+            slot_entry.id
+        ));
+    }
+
+    let new_password_plain = generate_ipmi_password();
+    let script = vec![format!(
+        "user set password {} {}",
+        slot_entry.id, new_password_plain
+    )];
+    let set_res = runner.run_stdin_script(&auth_server, &script, timeout_seconds);
+    // Immediately discard transient root credentials before verification or returning.
+    drop(auth_server);
+
+    set_res.map_err(|e| {
+        if !used_root_credentials {
+            format!(
+                "Failed setting rotated password for '{username}' in slot {} ({e}) — if this is a USER-privilege monitor_only account, provide a one-time root password",
+                slot_entry.id
+            )
+        } else {
+            format!(
+                "Failed setting rotated password for '{username}' in slot {} ({e})",
+                slot_entry.id
+            )
+        }
+    })?;
+
+    // Verify-before-swap: confirm the NEW password authenticates and polls live temperature SDR.
+    let mut verify_server = server.clone();
+    verify_server.idrac_password = SecretString::new(new_password_plain.clone());
+    runner
+        .run(&verify_server, &["sdr", "type", "temperature"], timeout_seconds)
+        .map_err(|e| {
+            format!(
+                "Password set on iDRAC slot {} for '{username}', but live verification poll ('sdr type temperature') with the new password failed ({e}) — local secret file was NOT overwritten",
+                slot_entry.id
+            )
+        })?;
+
+    Ok(RotatedIpmiPassword {
+        slot: slot_entry.id,
+        username,
+        new_password: SecretString::new(new_password_plain),
+        verified: true,
+        used_root_credentials,
     })
 }

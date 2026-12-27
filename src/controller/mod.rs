@@ -27,7 +27,12 @@ use crate::ipmi::{
     supermicro_mode_name, ChassisPowerState, IpmiRunner,
 };
 use crate::probe::sanitize_command_error;
-use crate::redfish::poll_redfish_telemetry;
+use crate::redfish::{
+    apply_dell_redfish_thermal_profile_with_fallback, get_dell_redfish_thermal_profile,
+    map_desired_dell_redfish_profile, patch_dell_redfish_thermal_profile,
+    poll_redfish_telemetry_with_runner, CurlRedfishRunner, DellFanSpeedOffset, DellThermalProfile,
+    RedfishRunner,
+};
 use crate::schedule::{
     active_schedule_at, apply_override_to_fan_pct, current_local_day_minute, OverrideMode,
     OverrideStore,
@@ -49,6 +54,7 @@ pub enum ControlMode {
     #[default]
     Static,
     DellDynamic,
+    RedfishProfile,
     MonitorOnly,
 }
 
@@ -57,6 +63,7 @@ impl ControlMode {
         match self {
             ControlMode::Static => "static",
             ControlMode::DellDynamic => "dell-dynamic",
+            ControlMode::RedfishProfile => "redfish-profile",
             ControlMode::MonitorOnly => "monitor-only",
         }
     }
@@ -173,6 +180,18 @@ pub struct ServerState {
     pub group_precool_active: bool,
     /// Per-zone runtime state for independent `fan_zones` curves keyed by `fan_id`.
     pub zone_states: BTreeMap<u8, ZoneState>,
+    /// Dell Redfish thermal profile captured on startup so graceful shutdown restores it cleanly.
+    pub redfish_initial_profile: Option<DellThermalProfile>,
+    /// Dell Redfish fan-speed offset captured on startup.
+    pub redfish_initial_offset: Option<DellFanSpeedOffset>,
+    /// Currently active Dell Redfish thermal profile.
+    pub redfish_current_profile: Option<DellThermalProfile>,
+    /// Currently active Dell Redfish fan-speed offset.
+    pub redfish_current_offset: Option<DellFanSpeedOffset>,
+    /// Epoch timestamp of the last Dell Redfish thermal-profile PATCH write (for dwell gating).
+    pub redfish_last_patch_epoch: f64,
+    /// Set to true if the iDRAC model rejected `SoundCap` so subsequent ticks map straight to `Default`.
+    pub redfish_soundcap_unsupported: bool,
 }
 
 pub fn timestamp_now() -> String {
@@ -400,6 +419,8 @@ impl DebugLogger {
 pub fn initial_state(server: &ServerConfig) -> ServerState {
     let mode = if server.monitor_only {
         ControlMode::MonitorOnly
+    } else if server.is_dell_redfish_profile_control() {
+        ControlMode::RedfishProfile
     } else {
         ControlMode::Static
     };
@@ -427,6 +448,12 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         saved_supermicro_mode: None,
         group_precool_active: false,
         zone_states: BTreeMap::new(),
+        redfish_initial_profile: None,
+        redfish_initial_offset: None,
+        redfish_current_profile: None,
+        redfish_current_offset: None,
+        redfish_last_patch_epoch: 0.0,
+        redfish_soundcap_unsupported: false,
     }
 }
 
@@ -582,12 +609,41 @@ pub fn control_server_coordinated<R: IpmiRunner>(
     local_day_min: Option<(u8, u16)>,
     peer_precool: Option<&GroupPrecoolRequest>,
 ) -> Result<(ServerState, HostTickSnapshot), String> {
-    // Poll thermal & fan telemetry via Redfish REST (strictly read-only) or IPMI SDR.
+    control_server_coordinated_with_redfish(
+        runner,
+        &CurlRedfishRunner,
+        server,
+        state,
+        timeout_seconds,
+        debug_logger,
+        now_epoch,
+        external_store,
+        override_store,
+        local_day_min,
+        peer_precool,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>(
+    runner: &R,
+    redfish_runner: &RF,
+    server: &ServerConfig,
+    state: &ServerState,
+    timeout_seconds: u64,
+    debug_logger: &mut DebugLogger,
+    now_epoch: f64,
+    external_store: Option<&ExternalTempStore>,
+    override_store: Option<&OverrideStore>,
+    local_day_min: Option<(u8, u16)>,
+    peer_precool: Option<&GroupPrecoolRequest>,
+) -> Result<(ServerState, HostTickSnapshot), String> {
+    // Poll thermal & fan telemetry via Redfish REST or IPMI SDR.
     let (cpu_sensors, all_temps, parsed_fans, power_watts, pre_chassis_power) = if server
         .ipmi_interface
         == IpmiInterface::Redfish
     {
-        let rf = poll_redfish_telemetry(server, timeout_seconds)?;
+        let rf = poll_redfish_telemetry_with_runner(redfish_runner, server, timeout_seconds)?;
         (
             rf.cpu_sensors,
             rf.all_temps,
@@ -888,6 +944,12 @@ pub fn control_server_coordinated<R: IpmiRunner>(
             saved_supermicro_mode: state.saved_supermicro_mode,
             group_precool_active: false,
             zone_states: state.zone_states.clone(),
+            redfish_initial_profile: state.redfish_initial_profile,
+            redfish_initial_offset: state.redfish_initial_offset,
+            redfish_current_profile: state.redfish_current_profile,
+            redfish_current_offset: state.redfish_current_offset,
+            redfish_last_patch_epoch: state.redfish_last_patch_epoch,
+            redfish_soundcap_unsupported: state.redfish_soundcap_unsupported,
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -910,6 +972,263 @@ pub fn control_server_coordinated<R: IpmiRunner>(
             extra_sdr_temps_c,
             external_sensors: ext_statuses,
             zones: build_all_zone_dtos(server, 0, &zone_eval.dtos),
+            ..HostTickSnapshot::default()
+        };
+        return Ok((next, snap));
+    }
+
+    // Dell iDRAC9 (>= 3.34) & iDRAC10 active control via Redfish Thermal Profiles.
+    if server.is_dell_redfish_profile_control() {
+        let any_emergency = max_cpu >= server.emergency_threshold_c
+            || exhaust_emergency
+            || extra_sdr_emergency
+            || ext_emergency
+            || zone_eval.any_emergency;
+        let is_emerg = any_emergency || !failed_fans.is_empty();
+
+        let mut rf_initial_profile = state.redfish_initial_profile;
+        let mut rf_initial_offset = state.redfish_initial_offset;
+        let mut rf_current_profile = state.redfish_current_profile;
+        let mut rf_current_offset = state.redfish_current_offset;
+        let mut rf_last_patch_epoch = state.redfish_last_patch_epoch;
+        let mut rf_soundcap_unsupported = state.redfish_soundcap_unsupported;
+
+        // Capture initial Dell iDRAC profile on startup so graceful shutdown restores it cleanly.
+        if rf_initial_profile.is_none() {
+            match get_dell_redfish_thermal_profile(redfish_runner, server, timeout_seconds) {
+                Ok(initial) => {
+                    log_line(&format!(
+                        "[{}] captured initial Dell Redfish thermal profile={} offset={}",
+                        server.name,
+                        initial.profile.as_str(),
+                        initial.fan_speed_offset.map_or("unknown", |o| o.as_str())
+                    ));
+                    rf_initial_profile = Some(initial.profile);
+                    rf_initial_offset = initial.fan_speed_offset;
+                    if rf_current_profile.is_none() {
+                        rf_current_profile = Some(initial.profile);
+                        rf_current_offset = initial.fan_speed_offset;
+                    }
+                }
+                Err(err) => {
+                    log_line(&format!(
+                        "[{}] warning: unable to read initial Dell Redfish thermal profile ({err}); will restore Default on shutdown",
+                        server.name
+                    ));
+                    rf_initial_profile = Some(DellThermalProfile::Default);
+                }
+            }
+        }
+
+        let desired_idx = band_for_temp(max_cpu, &server.fan_curve);
+        let raw_fan_pct = server.fan_curve.get(desired_idx).map_or(25, |b| b.fan_pct);
+        let (after_inlet, inlet_boost_active) = apply_inlet_boost_with_hysteresis(
+            server,
+            raw_fan_pct,
+            inlet_temp,
+            state.inlet_boost_active,
+        );
+        let (mut desired_fan, exhaust_boost_active) = apply_exhaust_boost(
+            server,
+            after_inlet,
+            exhaust_temp,
+            inlet_temp,
+            state.exhaust_boost_active,
+        );
+        if extra_sdr_fan_pct > desired_fan {
+            desired_fan = extra_sdr_fan_pct;
+        }
+        if ext_fan_pct > desired_fan {
+            desired_fan = ext_fan_pct;
+        }
+
+        let mut active_schedule_name: Option<String> = None;
+        let mut quiet_schedule_active = false;
+        if !server.schedules.is_empty() && !is_emerg {
+            let (day, min) = local_day_min.unwrap_or_else(current_local_day_minute);
+            if let Some(rule) = active_schedule_at(&server.schedules, day, min) {
+                active_schedule_name = Some(rule.name.clone());
+                let floor = server.fan_curve.first().map_or(10, |b| b.fan_pct);
+                desired_fan = rule.apply_to_fan_pct(desired_fan, floor);
+                quiet_schedule_active =
+                    rule.fan_offset_pct < 0 || rule.max_fan_pct.is_some_and(|m| m <= 25);
+            }
+        }
+
+        let active_override = override_store.and_then(|s| s.get_active(&server.name, now_epoch));
+        let mut active_override_label: Option<String> = None;
+        let mut override_rem_secs: Option<u64> = None;
+        if let Some(ref ov) = active_override {
+            active_override_label = Some(ov.mode.as_label());
+            override_rem_secs = Some(ov.remaining_seconds(now_epoch));
+            if !is_emerg {
+                let floor = server.fan_curve.first().map_or(10, |b| b.fan_pct);
+                let top = server.fan_curve.last().map_or(70, |b| b.fan_pct);
+                let (ov_pct, _) = apply_override_to_fan_pct(ov.mode, desired_fan, floor, top);
+                desired_fan = ov_pct;
+            }
+        }
+
+        let mut group_precool_active_next = false;
+        let mut group_precool_group_snap: Option<String> = None;
+        let mut group_precool_peer_snap: Option<String> = None;
+        if let Some(pc) = peer_precool.filter(|p| p.boost_pct > 0) {
+            if pc.boost_pct > desired_fan {
+                desired_fan = pc.boost_pct.min(100);
+                group_precool_active_next = true;
+                group_precool_group_snap = Some(pc.group.clone());
+                group_precool_peer_snap = Some(pc.peer_host.clone());
+            }
+        }
+
+        let (desired_profile, desired_offset) = map_desired_dell_redfish_profile(
+            desired_fan,
+            any_emergency,
+            !failed_fans.is_empty(),
+            active_override.as_ref().map(|o| o.mode),
+            quiet_schedule_active,
+            rf_soundcap_unsupported,
+        );
+
+        let same_profile =
+            rf_current_profile == Some(desired_profile) && rf_current_offset == desired_offset;
+        let dwell_elapsed = rf_last_patch_epoch <= 0.0
+            || (now_epoch - rf_last_patch_epoch) >= server.redfish_profile_dwell_seconds as f64;
+
+        let mut last_change_epoch = state.last_change_epoch;
+        let reason = if same_profile {
+            if is_emerg {
+                "redfish-emergency-hold".to_string()
+            } else {
+                "redfish-profile-hold".to_string()
+            }
+        } else if !is_emerg && !dwell_elapsed {
+            "redfish-profile-dwell-hold".to_string()
+        } else {
+            let (applied, soundcap_rejected) = apply_dell_redfish_thermal_profile_with_fallback(
+                redfish_runner,
+                server,
+                desired_profile,
+                desired_offset,
+                timeout_seconds,
+            )?;
+            if soundcap_rejected {
+                rf_soundcap_unsupported = true;
+                log_line(&format!(
+                    "[{}] iDRAC rejected SoundCap thermal profile; gracefully fell back to Default",
+                    server.name
+                ));
+            }
+            rf_current_profile = Some(applied);
+            rf_current_offset = desired_offset;
+            rf_last_patch_epoch = now_epoch;
+            last_change_epoch = now_epoch;
+            if is_emerg {
+                format!("redfish-emergency:{}", applied.as_str())
+            } else if soundcap_rejected {
+                "redfish-profile:Default+soundcap-fallback".to_string()
+            } else {
+                format!("redfish-profile:{}", applied.as_str())
+            }
+        };
+
+        let active_prof_str = rf_current_profile
+            .unwrap_or(desired_profile)
+            .as_str()
+            .to_string();
+        let active_off_str = rf_current_offset.map(|o| o.as_str().to_string());
+        log_line(&format!(
+            "[{}] temp={}C mode=redfish-profile profile={} offset={} reason={}",
+            server.name,
+            max_cpu,
+            active_prof_str,
+            active_off_str.as_deref().unwrap_or("Off"),
+            reason
+        ));
+
+        let mut payload = Map::new();
+        payload.insert("server".into(), Value::from(server.name.clone()));
+        payload.insert("mode".into(), Value::from("redfish-profile"));
+        payload.insert("temp_c".into(), Value::from(max_cpu));
+        payload.insert("reason".into(), Value::from(reason.clone()));
+        payload.insert("fan_pct".into(), Value::from(desired_fan));
+        payload.insert("band_index".into(), Value::from(desired_idx));
+        payload.insert(
+            "redfish_profile".into(),
+            Value::from(active_prof_str.clone()),
+        );
+        if let Some(ref off) = active_off_str {
+            payload.insert("redfish_fan_speed_offset".into(), Value::from(off.clone()));
+        }
+        payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
+        if let Some(w) = power_watts {
+            payload.insert("power_watts".into(), Value::from(w));
+        }
+        insert_cpu_temps(&mut payload, &cpu_temps_c);
+        insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+        debug_logger.write_event(payload);
+
+        let next = ServerState {
+            mode: ControlMode::RedfishProfile,
+            band_index: desired_idx,
+            fan_pct: desired_fan,
+            last_change_epoch,
+            loops_since_reassert: 0,
+            initialized: true,
+            last_step_direction: 0,
+            recent_reversals: reversals,
+            adaptive_damping_level: damping_level,
+            last_cpu_temp_c: Some(max_cpu),
+            last_sample_epoch: now_epoch,
+            temp_slope_c_per_min: slope_c_per_min,
+            pid_integral: 0.0,
+            inlet_boost_active,
+            exhaust_boost_active,
+            saved_supermicro_mode: state.saved_supermicro_mode,
+            group_precool_active: group_precool_active_next,
+            zone_states: state.zone_states.clone(),
+            redfish_initial_profile: rf_initial_profile,
+            redfish_initial_offset: rf_initial_offset,
+            redfish_current_profile: rf_current_profile,
+            redfish_current_offset: rf_current_offset,
+            redfish_last_patch_epoch: rf_last_patch_epoch,
+            redfish_soundcap_unsupported: rf_soundcap_unsupported,
+        };
+        let snap = HostTickSnapshot {
+            mode: "redfish-profile".to_string(),
+            reason,
+            idrac_reachable: Some(true),
+            chassis_power: Some("on".to_string()),
+            cpu_temp_c: Some(max_cpu),
+            cpu_temps,
+            cpu_temps_c,
+            inlet_temp_c: inlet_temp,
+            exhaust_temp_c: exhaust_temp,
+            fan_pct: desired_fan,
+            band_index: desired_idx,
+            band_floor_c: server
+                .fan_curve
+                .get(desired_idx)
+                .map_or(0, |b| b.temp_gte_c),
+            fans: fan_readings,
+            failed_fans,
+            max_fan_rpm,
+            power_watts,
+            last_change_epoch,
+            effective_hysteresis_c: server.hysteresis_down_c,
+            effective_dwell_seconds: server.redfish_profile_dwell_seconds,
+            temp_slope_c_per_min: slope_c_per_min,
+            inlet_boost_active,
+            exhaust_boost_active,
+            extra_sdr_temps_c,
+            external_sensors: ext_statuses,
+            active_schedule: active_schedule_name,
+            active_override: active_override_label,
+            override_remaining_seconds: override_rem_secs,
+            group_precool_group: group_precool_group_snap,
+            group_precool_peer: group_precool_peer_snap,
+            redfish_profile: Some(active_prof_str),
+            redfish_fan_speed_offset: active_off_str,
             ..HostTickSnapshot::default()
         };
         return Ok((next, snap));
@@ -1006,6 +1325,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
                 saved_supermicro_mode,
                 group_precool_active: false,
                 zone_states: state.zone_states.clone(),
+                ..ServerState::default()
             };
             let snap = HostTickSnapshot {
                 mode: "static".to_string(),
@@ -1093,6 +1413,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
                 saved_supermicro_mode,
                 group_precool_active: false,
                 zone_states: state.zone_states.clone(),
+                ..ServerState::default()
             };
             let snap = HostTickSnapshot {
                 mode: "dell-dynamic".to_string(),
@@ -1322,6 +1643,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
                 saved_supermicro_mode,
                 group_precool_active: false,
                 zone_states: zone_eval.next_states.clone(),
+                ..ServerState::default()
             };
             let zone_dtos = build_all_zone_dtos(server, desired_fan, &zone_eval.dtos);
             let snap = HostTickSnapshot {
@@ -1770,6 +2092,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
             saved_supermicro_mode,
             group_precool_active: group_precool_active_next,
             zone_states: zone_eval.next_states,
+            ..ServerState::default()
         };
         let snap = HostTickSnapshot {
             mode: "static".to_string(),
@@ -1806,6 +2129,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
             override_remaining_seconds: override_rem_secs,
             group_precool_group: group_precool_group_snap,
             group_precool_peer: group_precool_peer_snap,
+            ..HostTickSnapshot::default()
         };
         return Ok((next, snap));
     }
@@ -1892,6 +2216,7 @@ pub fn control_server_coordinated<R: IpmiRunner>(
         saved_supermicro_mode,
         group_precool_active: group_precool_active_next,
         zone_states: zone_eval.next_states,
+        ..ServerState::default()
     };
     let snap = HostTickSnapshot {
         mode: state.mode.as_str().to_string(),
@@ -1928,12 +2253,14 @@ pub fn control_server_coordinated<R: IpmiRunner>(
         override_remaining_seconds: override_rem_secs,
         group_precool_group: group_precool_group_snap,
         group_precool_peer: group_precool_peer_snap,
+        ..HostTickSnapshot::default()
     };
     Ok((next, snap))
 }
 
-fn apply_shutdown_for_one<R: IpmiRunner>(
+fn apply_shutdown_for_one_with_redfish<R: IpmiRunner, RF: RedfishRunner>(
     runner: &R,
+    redfish_runner: &RF,
     server: &ServerConfig,
     live_state: Option<&ServerState>,
     default_timeout_seconds: u64,
@@ -1946,6 +2273,30 @@ fn apply_shutdown_for_one<R: IpmiRunner>(
         return;
     }
     let host_timeout = server.effective_timeout(default_timeout_seconds);
+    if server.is_dell_redfish_profile_control() {
+        let restore_profile = live_state
+            .and_then(|st| st.redfish_initial_profile)
+            .unwrap_or(DellThermalProfile::Default);
+        let restore_offset = live_state
+            .and_then(|st| st.redfish_initial_offset)
+            .or(Some(DellFanSpeedOffset::Off));
+        match patch_dell_redfish_thermal_profile(
+            redfish_runner,
+            server,
+            restore_profile,
+            restore_offset,
+            host_timeout,
+        ) {
+            Ok(()) => log_line(&format!(
+                "[{}] mode=redfish-profile profile={} offset={} reason=shutdown-restore",
+                server.name,
+                restore_profile.as_str(),
+                restore_offset.map_or("Off", |o| o.as_str())
+            )),
+            Err(err) => log_line(&format!("[{}] shutdown-error={err}", server.name)),
+        }
+        return;
+    }
     let result = if server.force_static_mode {
         let floor = server.fan_curve[0].fan_pct;
         let (safety_fan, reason) = match server.shutdown_fan_pct {
@@ -2011,12 +2362,34 @@ pub fn apply_shutdown_safety_with_states<R: IpmiRunner>(
     live_states: Option<&HashMap<String, ServerState>>,
     default_timeout_seconds: u64,
 ) {
+    apply_shutdown_safety_with_states_and_redfish(
+        runner,
+        &CurlRedfishRunner,
+        enabled_servers,
+        live_states,
+        default_timeout_seconds,
+    );
+}
+
+pub fn apply_shutdown_safety_with_states_and_redfish<R: IpmiRunner, RF: RedfishRunner>(
+    runner: &R,
+    redfish_runner: &RF,
+    enabled_servers: &[ServerConfig],
+    live_states: Option<&HashMap<String, ServerState>>,
+    default_timeout_seconds: u64,
+) {
     log_line(
         "Stop or time limit reached. Applying shutdown safety profile for all enabled servers.",
     );
     for server in enabled_servers {
         let st = live_states.and_then(|m| m.get(&server.name));
-        apply_shutdown_for_one(runner, server, st, default_timeout_seconds);
+        apply_shutdown_for_one_with_redfish(
+            runner,
+            redfish_runner,
+            server,
+            st,
+            default_timeout_seconds,
+        );
     }
 }
 
@@ -2028,6 +2401,27 @@ pub fn apply_shutdown_safety_parallel<R: IpmiRunner + Sync>(
     live_states: &HashMap<String, ServerState>,
     default_timeout_seconds: u64,
 ) {
+    apply_shutdown_safety_parallel_with_redfish(
+        runner,
+        &CurlRedfishRunner,
+        enabled_servers,
+        live_states,
+        default_timeout_seconds,
+    );
+}
+
+/// Apply shutdown safety profiles concurrently across all enabled hosts with an explicit
+/// [`RedfishRunner`] (for mockable Dell Redfish shutdown restore tests).
+pub fn apply_shutdown_safety_parallel_with_redfish<
+    R: IpmiRunner + Sync,
+    RF: RedfishRunner + Sync,
+>(
+    runner: &R,
+    redfish_runner: &RF,
+    enabled_servers: &[ServerConfig],
+    live_states: &HashMap<String, ServerState>,
+    default_timeout_seconds: u64,
+) {
     log_line(
         "Stop or time limit reached. Applying shutdown safety profile for all enabled servers (parallel).",
     );
@@ -2035,7 +2429,13 @@ pub fn apply_shutdown_safety_parallel<R: IpmiRunner + Sync>(
         for server in enabled_servers {
             let st = live_states.get(&server.name);
             scope.spawn(move || {
-                apply_shutdown_for_one(runner, server, st, default_timeout_seconds);
+                apply_shutdown_for_one_with_redfish(
+                    runner,
+                    redfish_runner,
+                    server,
+                    st,
+                    default_timeout_seconds,
+                );
             });
         }
     });

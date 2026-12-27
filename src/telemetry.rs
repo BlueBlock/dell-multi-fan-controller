@@ -10,7 +10,7 @@ use crate::probe::{sanitize_command_error, scrub_text};
 use crate::settings::PendingConfirmView;
 use crate::summary::{discover_log_files, LogSummary};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
@@ -29,7 +29,7 @@ pub fn compute_socket_skew_c(cpu_temps_c: &BTreeMap<String, i32>) -> Option<i32>
     Some(max_t - min_t)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FanReading {
     pub name: String,
     pub rpm: u32,
@@ -64,7 +64,7 @@ pub struct ZoneStatusDto {
     pub fans: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FanBandDto {
     pub temp_gte_c: i32,
     pub fan_pct: u8,
@@ -150,6 +150,8 @@ pub struct HostTickSnapshot {
     pub override_remaining_seconds: Option<u64>,
     pub group_precool_group: Option<String>,
     pub group_precool_peer: Option<String>,
+    pub redfish_profile: Option<String>,
+    pub redfish_fan_speed_offset: Option<String>,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -204,6 +206,10 @@ pub struct LiveHostSnapshot {
     pub tags: Vec<String>,
     pub group_precool_group: Option<String>,
     pub group_precool_peer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redfish_profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redfish_fan_speed_offset: Option<String>,
     pub curve_interpolation: String,
     pub control_strategy: String,
     pub pid_target_temp_c: Option<i32>,
@@ -322,6 +328,8 @@ impl LiveHostSnapshot {
             tags: server.tags.clone(),
             group_precool_group: None,
             group_precool_peer: None,
+            redfish_profile: None,
+            redfish_fan_speed_offset: None,
             curve_interpolation: server.curve_interpolation.as_str().to_string(),
             control_strategy: server.control_strategy.as_str().to_string(),
             pid_target_temp_c: pid_target,
@@ -1039,6 +1047,8 @@ impl TelemetryState {
             host.override_remaining_seconds = tick.override_remaining_seconds;
             host.group_precool_group = tick.group_precool_group;
             host.group_precool_peer = tick.group_precool_peer;
+            host.redfish_profile = tick.redfish_profile;
+            host.redfish_fan_speed_offset = tick.redfish_fan_speed_offset;
             host.last_error = None;
             host.consecutive_errors = 0;
 
@@ -1106,6 +1116,18 @@ impl TelemetryState {
                     "CPU {}C · monitor-only (max {} RPM, 0 IPMI writes)",
                     tick.cpu_temp_c
                         .map_or_else(|| "?".to_string(), |t| t.to_string()),
+                    tick.max_fan_rpm
+                        .map_or_else(|| "?".to_string(), |r| r.to_string())
+                )
+            } else if tick.mode == "redfish-profile" {
+                format!(
+                    "CPU {}C · Redfish profile={} (max {} RPM)",
+                    tick.cpu_temp_c
+                        .map_or_else(|| "?".to_string(), |t| t.to_string()),
+                    self.servers[idx]
+                        .redfish_profile
+                        .as_deref()
+                        .unwrap_or("Default"),
                     tick.max_fan_rpm
                         .map_or_else(|| "?".to_string(), |r| r.to_string())
                 )
@@ -1862,6 +1884,7 @@ impl TelemetryState {
                 "initializing",
                 "static",
                 "dell-dynamic",
+                "redfish-profile",
                 "monitor-only",
                 "skip",
                 "standby",
@@ -2097,7 +2120,12 @@ impl TelemetryState {
         let active_count = self
             .servers
             .iter()
-            .filter(|s| s.mode == "static" || s.mode == "dell-dynamic" || s.mode == "monitor-only")
+            .filter(|s| {
+                s.mode == "static"
+                    || s.mode == "dell-dynamic"
+                    || s.mode == "redfish-profile"
+                    || s.mode == "monitor-only"
+            })
             .count();
         let monitor_only_count = self
             .servers

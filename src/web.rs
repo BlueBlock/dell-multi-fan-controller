@@ -5,20 +5,28 @@ use crate::auth::{
     ResolvedIdentity, Role, CSRF_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
 };
 use crate::baseline::{BaselineStore, FAN_BEARING_DRIFT_CODE, THERMAL_DRIFT_CODE};
+use crate::calibrate::{
+    parse_steps_csv, run_fan_calibration, run_simulated_demo_calibration,
+    validate_calibration_target, CalibrationManager, CalibrationOptions, CalibrationState,
+    CalibrationStatus, DEFAULT_CALIBRATION_STEPS, DEFAULT_SETTLE_SECONDS, HARD_MIN_DUTY_PCT,
+};
 use crate::config::{
     ControlStrategy, ControllerConfig, DebugLogMode, FanBand, ForwardAuthConfig, HaConfig,
     IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, ThermalGroupsConfig, UiProfile,
 };
-use crate::controller::log_line;
+use crate::controller::{log_line, timestamp_rfc3339_now};
 use crate::external::ExternalSensorStatus;
 use crate::ipmi::{provision_dedicated_idrac_user, IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
 use crate::schedule::{apply_override_to_fan_pct, OverrideMode, OverrideStore};
 use crate::settings::{
-    GlobalSettingsUpdate, ProvisionUserRequest, ServerUpsertRequest, SettingsStore,
-    TestServerRequest, WizardCompleteRequest,
+    GlobalSettingsUpdate, ProvisionUserRequest, ServerSettingsView, ServerUpsertRequest,
+    SettingsStore, SettingsView, TestServerRequest, ThermalGroupsSettingsDto,
+    WizardCompleteRequest,
 };
-use crate::telemetry::{FanReading, HistoryPoint, HostTickSnapshot, TelemetryState, ZoneStatusDto};
+use crate::telemetry::{
+    FanBandDto, FanReading, HistoryPoint, HostTickSnapshot, TelemetryState, ZoneStatusDto,
+};
 use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -162,9 +170,11 @@ pub struct WebContext {
     pub default_timeout_seconds: u64,
     pub demo_mode: bool,
     pub control_token: Option<SecretString>,
+    pub live_control_token: Option<Arc<RwLock<Option<SecretString>>>>,
     pub override_store: Option<OverrideStore>,
     pub override_ttl_minutes: u64,
     pub baseline_store: Option<BaselineStore>,
+    pub calibration: Arc<CalibrationManager>,
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
     pub acked_hints: Arc<Mutex<HashMap<String, f64>>>,
@@ -191,9 +201,11 @@ impl WebContext {
             default_timeout_seconds,
             demo_mode,
             control_token: None,
+            live_control_token: None,
             override_store: None,
             override_ttl_minutes: 120,
             baseline_store: None,
+            calibration: Arc::new(CalibrationManager::new()),
             stop_flag: None,
             active_probes: Arc::new(Mutex::new(HashMap::new())),
             acked_hints: Arc::new(Mutex::new(HashMap::new())),
@@ -325,6 +337,124 @@ impl WebContext {
                 cvar.notify_all();
             }
         }
+    }
+
+    fn effective_control_token(&self) -> Option<SecretString> {
+        if let Some(ref live) = self.live_control_token {
+            if let Ok(guard) = live.read() {
+                return guard.clone();
+            }
+        }
+        self.control_token.clone()
+    }
+}
+
+fn build_demo_settings_view(ctx: &WebContext) -> SettingsView {
+    let tel = ctx.telemetry.read().ok();
+    let ui_profile = tel
+        .as_ref()
+        .map(|g| g.ui_profile.clone())
+        .unwrap_or_else(|| "standard".to_string());
+    let ui_profile_from_env = tel.as_ref().is_some_and(|g| g.ui_profile_from_env);
+    let active_enterprise_features = tel
+        .as_ref()
+        .map(|g| g.active_enterprise_features.clone())
+        .unwrap_or_default();
+    let servers = ctx.current_servers();
+    let views: Vec<ServerSettingsView> = servers
+        .iter()
+        .enumerate()
+        .map(|(idx, srv)| {
+            let demo_age = match idx {
+                0 => Some(42),
+                1 => Some(110),
+                2 => Some(18),
+                _ => Some(65),
+            };
+            ServerSettingsView {
+                name: srv.name.clone(),
+                enabled: srv.enabled,
+                monitor_only: srv.monitor_only,
+                bmc_vendor: srv.bmc_vendor.as_str().to_string(),
+                supermicro_zones: srv.supermicro_zones.clone(),
+                supermicro_auto_mode: srv.supermicro_auto_mode,
+                inlet_sensor: srv.inlet_sensor.clone(),
+                exhaust_sensor: srv.exhaust_sensor.clone(),
+                preset: None,
+                ipmi_interface: srv.ipmi_interface.as_str().to_string(),
+                redfish_insecure_tls: srv.redfish_insecure_tls,
+                redfish_chassis_id: srv.redfish_chassis_id.clone(),
+                redfish_control_mode: srv.redfish_control_mode.as_str().to_string(),
+                redfish_profile_dwell_seconds: srv.redfish_profile_dwell_seconds,
+                idrac_host: srv.idrac_host.clone(),
+                idrac_username: if idx < 2 {
+                    "dmfc-fanctrl".to_string()
+                } else {
+                    srv.idrac_username.clone()
+                },
+                ipmi_port: srv.ipmi_port,
+                ipmi_cipher_suite: srv.ipmi_cipher_suite,
+                ipmi_privilege_level: srv.ipmi_privilege_level.map(|p| p.as_str().to_string()),
+                ipmi_batch_mode: srv.ipmi_batch_mode,
+                password_configured: true,
+                password_source: "secret_file".to_string(),
+                idrac_password_env: None,
+                secret_rotated_at: Some("2026-11-14T12:00:00Z".to_string()),
+                password_age_days: demo_age,
+                emergency_threshold_c: srv.emergency_threshold_c,
+                hysteresis_down_c: srv.hysteresis_down_c,
+                min_step_hold_seconds: srv.min_step_hold_seconds,
+                force_static_mode: srv.force_static_mode,
+                shutdown_fan_pct: srv.shutdown_fan_pct,
+                min_fan_rpm_guard: srv.min_fan_rpm_guard,
+                max_fan_rpm_guard: srv.max_fan_rpm_guard,
+                poll_power_watts: srv.poll_power_watts,
+                detect_failed_fans: srv.detect_failed_fans,
+                auto_damp_hunting: srv.auto_damp_hunting,
+                disable_pcie_response: !srv.pre_static_raw_commands.is_empty(),
+                rack: srv.rack.clone(),
+                u_position: srv.u_position,
+                u_height: srv.u_height,
+                thermal_group: srv.thermal_group.clone(),
+                tags: srv.tags.clone(),
+                fan_curve: srv
+                    .fan_curve
+                    .iter()
+                    .map(|b| FanBandDto {
+                        temp_gte_c: b.temp_gte_c,
+                        fan_pct: b.fan_pct,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    SettingsView {
+        config_path: "demo-mode (in-memory)".to_string(),
+        config_exists: true,
+        config_writable: false,
+        encryption_at_rest: true,
+        ui_profile,
+        ui_profile_from_env,
+        active_enterprise_features,
+        loop_interval_seconds: 5,
+        command_timeout_seconds: 20,
+        max_runtime_minutes: 0,
+        config_watch_seconds: 0,
+        debug_log_path: None,
+        audit_log_path: None,
+        audit_log_max_mb: 10,
+        syslog: None,
+        web_ui_require_auth: false,
+        web_ui_public_metrics_health: true,
+        forward_auth: None,
+        thermal_groups: ThermalGroupsSettingsDto {
+            neighbor_emergency_boost_pct: 50,
+            groups: BTreeMap::new(),
+        },
+        electricity_cost_per_kwh: None,
+        pending_confirm: None,
+        servers: views,
     }
 }
 
@@ -1347,11 +1477,392 @@ pub fn route_request_full<R: IpmiRunner>(
         );
     }
 
+    // --- Admin-Only Automated Fan Calibration Endpoints (/api/calibrate/*) ---
+    if path == "/api/calibrate/start"
+        || path == "/api/calibrate/status"
+        || path == "/api/calibrate/cancel"
+    {
+        if method != "GET" && method != "HEAD" {
+            if let Err(err) =
+                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+            {
+                return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+            }
+        }
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        let demo_open = ctx.demo_mode && ctx.auth.is_none() && !forward_auth_enabled;
+        if !demo_open && ctx.auth.is_none() && !forward_auth_enabled {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Fan calibration requires Admin authentication (disabled in read-only mode)"}),
+            );
+        }
+        let (actor, actor_role): (String, Option<&'static str>) = if demo_open {
+            ("demo-admin".to_string(), Some("admin"))
+        } else {
+            let admin_id = match require_role(
+                identity.as_ref(),
+                Role::Admin,
+                ctx,
+                &meta,
+                "calibrate.access",
+                path,
+            ) {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+            (admin_id.username.clone(), Some(admin_id.role.as_str()))
+        };
+
+        if (method == "GET" || method == "HEAD") && path == "/api/calibrate/status" {
+            let srv_param = parse_query_param(query, "server");
+            let status = ctx.calibration.get_status(srv_param.as_deref());
+            let active_servers = ctx.calibration.list_active_servers();
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "status": status,
+                    "active_servers": active_servers,
+                }),
+            );
+        }
+
+        if method == "POST" && path == "/api/calibrate/cancel" {
+            let parsed: Value = body
+                .filter(|b| !b.trim().is_empty())
+                .and_then(|b| serde_json::from_str(b).ok())
+                .unwrap_or_else(|| json!({}));
+            let srv_name = parsed
+                .get("server")
+                .or_else(|| parsed.get("server_name"))
+                .and_then(Value::as_str);
+            return match ctx.calibration.request_cancel(srv_name) {
+                Ok(cancelled_srv) => {
+                    ctx.record_audit_with_role(
+                        &actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "calibrate.cancel",
+                        &cancelled_srv,
+                        "ok",
+                        "Requested abort of active fan calibration sweep",
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({"ok": true, "server": cancelled_srv, "cancelling": true}),
+                    )
+                }
+                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+            };
+        }
+
+        if method == "POST" && path == "/api/calibrate/start" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let server_name = parsed
+                .get("server")
+                .or_else(|| parsed.get("server_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if server_name.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Server 'server' name is required"}),
+                );
+            }
+            let current = ctx.current_servers();
+            let Some(target_srv) = current.into_iter().find(|s| s.name == server_name) else {
+                return HttpResponse::json(
+                    404,
+                    "Not Found",
+                    &json!({"error": format!("Unknown server '{server_name}'")}),
+                );
+            };
+            if let Err(err) = validate_calibration_target(&target_srv) {
+                ctx.record_audit_with_role(
+                    &actor,
+                    actor_role,
+                    meta.peer_ip,
+                    "calibrate.start",
+                    server_name,
+                    "error",
+                    &err,
+                );
+                return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
+            }
+
+            let steps: Vec<u8> = match parsed.get("steps") {
+                None | Some(Value::Null) => DEFAULT_CALIBRATION_STEPS.to_vec(),
+                Some(Value::String(csv)) => match parse_steps_csv(csv, HARD_MIN_DUTY_PCT) {
+                    Ok(v) => v,
+                    Err(e) => return HttpResponse::json(400, "Bad Request", &json!({"error": e})),
+                },
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(n) = item.as_u64().and_then(|v| u8::try_from(v).ok()) else {
+                            return HttpResponse::json(
+                                400,
+                                "Bad Request",
+                                &json!({"error": "steps array must contain integers 10..=100"}),
+                            );
+                        };
+                        out.push(n);
+                    }
+                    out
+                }
+                Some(_) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": "steps must be an array of integers or comma-separated string"}),
+                    );
+                }
+            };
+            let settle_seconds = parsed
+                .get("settle_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_SETTLE_SECONDS)
+                .clamp(5, 120);
+            let opts = match (CalibrationOptions {
+                steps,
+                settle_seconds,
+                min_duty_floor: HARD_MIN_DUTY_PCT,
+            })
+            .validate()
+            {
+                Ok(o) => o,
+                Err(e) => return HttpResponse::json(400, "Bad Request", &json!({"error": e})),
+            };
+
+            let (slot, initial_status) =
+                match ctx.calibration.start_job(&target_srv, &opts, ctx.demo_mode) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return HttpResponse::json(409, "Conflict", &json!({"error": err}));
+                    }
+                };
+
+            ctx.record_audit_with_role(
+                &actor,
+                actor_role,
+                meta.peer_ip,
+                "calibrate.start",
+                &target_srv.name,
+                "ok",
+                &format!(
+                    "Started fan calibration sweep (steps={:?}, settle={}s, simulated={})",
+                    opts.steps, opts.settle_seconds, ctx.demo_mode
+                ),
+            );
+
+            let mgr = Arc::clone(&ctx.calibration);
+            let audit_opt = ctx.audit.clone();
+            let stop_flag = ctx
+                .stop_flag
+                .clone()
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let peer_ip_owned = meta.peer_ip.unwrap_or("local").to_string();
+            let actor_owned = actor.clone();
+            let role_owned = actor_role;
+
+            if ctx.demo_mode {
+                run_simulated_demo_calibration(
+                    mgr,
+                    slot,
+                    target_srv,
+                    opts,
+                    stop_flag,
+                    Box::new(move |final_st| {
+                        if let Some(ref audit) = audit_opt {
+                            let (act, res_str, det) = match final_st.state {
+                                CalibrationState::Completed => (
+                                    "calibrate.finish",
+                                    "ok",
+                                    format!(
+                                        "Completed simulated calibration ({} steps)",
+                                        final_st.samples.len()
+                                    ),
+                                ),
+                                CalibrationState::Cancelled => (
+                                    "calibrate.abort",
+                                    "ok",
+                                    final_st
+                                        .abort_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "Cancelled".to_string()),
+                                ),
+                                _ => (
+                                    "calibrate.abort",
+                                    "error",
+                                    final_st
+                                        .abort_reason
+                                        .clone()
+                                        .unwrap_or_else(|| "Aborted".to_string()),
+                                ),
+                            };
+                            audit.record_with_role(
+                                &actor_owned,
+                                role_owned,
+                                &peer_ip_owned,
+                                act,
+                                &final_st.server,
+                                res_str,
+                                &det,
+                            );
+                        }
+                    }),
+                );
+            } else {
+                let timeout = target_srv.effective_timeout(ctx.default_timeout_seconds);
+                let live_runner = IpmitoolRunner::with_stop_flag(Arc::clone(&stop_flag));
+                let cancel_flag = slot.cancel_flag();
+                let started_at_owned = initial_status.started_at.clone();
+                thread::spawn(move || {
+                    let _slot_guard = slot;
+                    let mgr_progress = Arc::clone(&mgr);
+                    match run_fan_calibration(
+                        &live_runner,
+                        &target_srv,
+                        &opts,
+                        timeout,
+                        &cancel_flag,
+                        &stop_flag,
+                        |st| mgr_progress.update_status(st.clone()),
+                    ) {
+                        Ok(final_st) => {
+                            if let Some(ref audit) = audit_opt {
+                                let (act, res_str, det) = match final_st.state {
+                                    CalibrationState::Completed => (
+                                        "calibrate.finish",
+                                        "ok",
+                                        format!(
+                                            "Completed fan calibration ({} steps, restored={})",
+                                            final_st.samples.len(),
+                                            final_st.restored_mode.as_deref().unwrap_or("normal")
+                                        ),
+                                    ),
+                                    CalibrationState::Cancelled => (
+                                        "calibrate.abort",
+                                        "ok",
+                                        final_st
+                                            .abort_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "Cancelled".to_string()),
+                                    ),
+                                    _ => (
+                                        "calibrate.abort",
+                                        "error",
+                                        final_st
+                                            .abort_reason
+                                            .clone()
+                                            .unwrap_or_else(|| "Aborted".to_string()),
+                                    ),
+                                };
+                                audit.record_with_role(
+                                    &actor_owned,
+                                    role_owned,
+                                    &peer_ip_owned,
+                                    act,
+                                    &final_st.server,
+                                    res_str,
+                                    &det,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let failed = CalibrationStatus {
+                                server: target_srv.name.clone(),
+                                bmc_vendor: target_srv.bmc_vendor.as_str().to_string(),
+                                state: CalibrationState::Failed,
+                                started_at: started_at_owned,
+                                finished_at: Some(timestamp_rfc3339_now()),
+                                current_step_index: 0,
+                                total_steps: opts.steps.len(),
+                                current_duty_pct: None,
+                                steps_planned: opts.steps.clone(),
+                                settle_seconds: opts.settle_seconds,
+                                thermal_abort_c: target_srv.emergency_threshold_c - 5,
+                                samples: Vec::new(),
+                                recommendations: None,
+                                abort_reason: Some(err.clone()),
+                                restored_mode: Some("unchanged (pre-flight rejected)".to_string()),
+                                simulated: false,
+                            };
+                            mgr.update_status(failed);
+                            if let Some(ref audit) = audit_opt {
+                                audit.record_with_role(
+                                    &actor_owned,
+                                    role_owned,
+                                    &peer_ip_owned,
+                                    "calibrate.abort",
+                                    &target_srv.name,
+                                    "error",
+                                    &err,
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
+            return HttpResponse::json(200, "OK", &json!({"ok": true, "status": initial_status}));
+        }
+
+        return HttpResponse::json(
+            405,
+            "Method Not Allowed",
+            &json!({"error": "Method not allowed"}),
+        );
+    }
+
     // --- Authenticated Settings & Setup Wizard Endpoints (Admin-Only) ---
     if path == "/api/settings"
         || path.starts_with("/api/settings/")
         || path == "/api/wizard/complete"
     {
+        if ctx.demo_mode && ctx.settings.is_none() && ctx.auth.is_none() {
+            if (method == "GET" || method == "HEAD") && path == "/api/settings" {
+                return HttpResponse::json(200, "OK", &json!(build_demo_settings_view(ctx)));
+            }
+            if method == "PUT" && path == "/api/settings/ui-profile" {
+                if let Err(err) =
+                    verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+                {
+                    return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+                }
+                let parsed: Value =
+                    serde_json::from_str(body.unwrap_or_default()).unwrap_or_else(|_| json!({}));
+                let raw_prof = parsed
+                    .get("ui_profile")
+                    .and_then(Value::as_str)
+                    .unwrap_or("standard");
+                if let Ok(prof) = UiProfile::parse(raw_prof) {
+                    if let Ok(mut tel) = ctx.telemetry.write() {
+                        tel.ui_profile = prof.as_str().to_string();
+                    }
+                }
+                return HttpResponse::json(
+                    200,
+                    "OK",
+                    &json!({"ok": true, "settings": build_demo_settings_view(ctx)}),
+                );
+            }
+        }
         let Some(ref settings) = ctx.settings else {
             return HttpResponse::json(
                 405,
@@ -1472,6 +1983,95 @@ pub fn route_request_full<R: IpmiRunner>(
                 "Method Not Allowed",
                 &json!({"error": "Config directory is mounted read-only; mount /app/config as :rw to save settings from the Web UI"}),
             );
+        }
+
+        if method == "POST" && path == "/api/settings/servers/rotate-password" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let server_name = parsed
+                .get("server")
+                .or_else(|| parsed.get("server_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if server_name.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Server 'server' name is required"}),
+                );
+            }
+            let root_user = parsed
+                .get("root_username")
+                .or_else(|| parsed.get("admin_username"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("root");
+            let root_pw = parsed
+                .get("root_password")
+                .or_else(|| parsed.get("admin_password"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let timeout_override = parsed.get("timeout_seconds").and_then(Value::as_u64);
+            let root_creds = root_pw.map(|pw| (root_user, pw));
+
+            return match settings.rotate_server_password(
+                runner,
+                server_name,
+                root_creds,
+                timeout_override,
+            ) {
+                Ok((outcome, mut view)) => {
+                    ctx.enrich_settings_view(&mut view);
+                    ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.notify_reload();
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "settings.rotate_password",
+                        server_name,
+                        "ok",
+                        &format!(
+                            "Rotated dedicated IPMI password for '{}' (slot {}, verified={}, root_assisted={})",
+                            outcome.username,
+                            outcome.slot,
+                            outcome.verified,
+                            outcome.used_root_credentials
+                        ),
+                    );
+                    HttpResponse::json(
+                        200,
+                        "OK",
+                        &json!({
+                            "ok": true,
+                            "rotation": outcome,
+                            "settings": view,
+                        }),
+                    )
+                }
+                Err(err) => {
+                    ctx.record_audit_with_role(
+                        actor,
+                        actor_role,
+                        meta.peer_ip,
+                        "settings.rotate_password",
+                        server_name,
+                        "error",
+                        &err,
+                    );
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
+            };
         }
 
         if method == "POST" && path == "/api/settings/provision-user" {
@@ -2410,7 +3010,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
             }
             (id.username.clone(), Some(id.role.as_str()))
-        } else if let Some(ref expected_token) = ctx.control_token {
+        } else if let Some(ref expected_token) = ctx.effective_control_token() {
             let provided = auth_header
                 .and_then(|h| h.trim().strip_prefix("Bearer "))
                 .map(str::trim)

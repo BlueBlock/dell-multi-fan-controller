@@ -1,6 +1,10 @@
 use dell_multi_fan_controller::audit::AuditLogger;
 use dell_multi_fan_controller::auth::AuthManager;
 use dell_multi_fan_controller::baseline::BaselineStore;
+use dell_multi_fan_controller::calibrate::{
+    parse_steps_csv, run_fan_calibration, CalibrationManager, CalibrationOptions, CalibrationState,
+    DEFAULT_CALIBRATION_STEPS, DEFAULT_SETTLE_SECONDS, HARD_MIN_DUTY_PCT,
+};
 use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, mqtt_config_from_env, BmcVendor, ControllerConfig,
     FanBand, HaRole, MqttConfig, SecretString, ServerConfig, ThermalGroupsConfig,
@@ -15,8 +19,13 @@ use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTran
 use dell_multi_fan_controller::ipmi::{apply_bmc_dynamic, IpmitoolRunner};
 use dell_multi_fan_controller::mqtt::{spawn_mqtt_client_full, MqttPublisher};
 use dell_multi_fan_controller::probe::run_probe;
+use dell_multi_fan_controller::redfish::{
+    patch_dell_redfish_thermal_profile, CurlRedfishRunner, DellFanSpeedOffset, DellThermalProfile,
+};
 use dell_multi_fan_controller::schedule::OverrideStore;
-use dell_multi_fan_controller::settings::{is_config_dir_writable, SettingsStore};
+use dell_multi_fan_controller::settings::{
+    is_config_dir_writable, SecretFileWatchState, SettingsStore,
+};
 use dell_multi_fan_controller::summary::summarize_log_path;
 use dell_multi_fan_controller::syslog::{spawn_syslog_forwarder, SyslogSender};
 use dell_multi_fan_controller::telemetry::{TelemetryState, TimelineEvent};
@@ -91,6 +100,8 @@ Usage:\n  \
   {name} --test-webhooks [--config <path>]\n  \
   {name} --probe [--config <path>] [--server <name>] [--generate-config]\n  \
   IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-vendor dell|supermicro|generic] [--probe-timeout <sec>] [--generate-config]\n  \
+  {name} --calibrate <server_name> [--config <path>] [--steps 15,25,40,60,80] [--settle-seconds 20] [--min-pct 10]\n  \
+  {name} --rotate-credentials <server_name> [--config <path>]\n  \
   {name} --summarize-log <path> [--config <path>]\n  \
   {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
@@ -108,6 +119,11 @@ Options:\n  \
   --probe-vendor <vendor>  BMC vendor for --probe-host: dell (default), supermicro, or generic\n  \
   --probe-timeout <sec>    Per-command IPMI timeout in seconds for --probe-host (default: 20)\n  \
   --generate-config        Emit a starter servers.json server snippet alongside --probe / --probe-host\n  \
+  --calibrate <server>     Sweep fan duty steps on one active Dell/Supermicro IPMI server to discover RPM/Watts knee & guards\n  \
+  --steps <csv>            Comma-separated duty % steps for --calibrate (default: 15,25,40,60,80)\n  \
+  --settle-seconds <sec>   Seconds to settle at each calibration step (default: 20)\n  \
+  --min-pct <pct>          Explicit minimum duty % floor for CLI --calibrate (default: 10)\n  \
+  --rotate-credentials <s> Rotate dedicated Dell iDRAC IPMI user password with verify-before-swap (optional $IDRAC_ROOT_PASSWORD for USER accounts)\n  \
   --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
   -V, --version            Print version and exit\n  \
   -h, --help               Print this help message"
@@ -616,6 +632,215 @@ fn run_log_summary(log_path: &Path, config_path: Option<&Path>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_cli_calibrate(
+    config_path: &Path,
+    server_name: &str,
+    steps_csv: Option<&str>,
+    settle_seconds: u64,
+    min_pct: u8,
+) -> ExitCode {
+    let (ctrl, servers) = match load_config(config_path) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("Fatal config error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(target) = servers.into_iter().find(|s| s.name == server_name) else {
+        eprintln!("Error: server '{server_name}' not found in configuration.");
+        return ExitCode::FAILURE;
+    };
+    let steps = match steps_csv {
+        Some(csv) => match parse_steps_csv(csv, min_pct) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("Fatal CLI error: --steps: {err}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => DEFAULT_CALIBRATION_STEPS.to_vec(),
+    };
+    let opts = match (CalibrationOptions {
+        steps,
+        settle_seconds,
+        min_duty_floor: min_pct,
+    })
+    .validate()
+    {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("Fatal CLI error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    install_signal_handler(&stop_requested, &wake_pair);
+
+    let runner = IpmitoolRunner::with_stop_flag(Arc::clone(&stop_requested));
+    let timeout = target.effective_timeout(ctrl.command_timeout_seconds);
+    eprintln!(
+        "Starting fan calibration for '{}' (vendor={}, steps={:?}, settle={}s, abort>={}C)...",
+        target.name,
+        target.bmc_vendor.as_str(),
+        opts.steps,
+        opts.settle_seconds,
+        target.emergency_threshold_c - 5
+    );
+
+    let audit = AuditLogger::new(
+        Some(ctrl.effective_audit_log_path()),
+        ctrl.audit_log_max_bytes(),
+    );
+    audit.record_with_role(
+        "cli",
+        Some("admin"),
+        "local",
+        "calibrate.start",
+        &target.name,
+        "ok",
+        &format!(
+            "CLI fan calibration started (steps={:?}, settle={}s)",
+            opts.steps, opts.settle_seconds
+        ),
+    );
+
+    match run_fan_calibration(
+        &runner,
+        &target,
+        &opts,
+        timeout,
+        &cancel_flag,
+        &stop_requested,
+        |st| {
+            if let Some(last) = st.samples.last() {
+                eprintln!(
+                    "  [step {}/{}] {}% -> avg={} RPM (min={}, max={}) CPU={}C watts={}",
+                    st.current_step_index,
+                    st.total_steps,
+                    last.duty_pct,
+                    last.avg_rpm,
+                    last.min_rpm,
+                    last.max_rpm,
+                    last.cpu_temp_c,
+                    last.power_watts
+                        .map_or_else(|| "--".to_string(), |w| format!("{w}W"))
+                );
+            }
+        },
+    ) {
+        Ok(final_status) => {
+            let (act, res_str) = match final_status.state {
+                CalibrationState::Completed => ("calibrate.finish", "ok"),
+                CalibrationState::Cancelled => ("calibrate.abort", "ok"),
+                _ => ("calibrate.abort", "error"),
+            };
+            audit.record_with_role(
+                "cli",
+                Some("admin"),
+                "local",
+                act,
+                &target.name,
+                res_str,
+                final_status
+                    .abort_reason
+                    .as_deref()
+                    .unwrap_or("CLI fan calibration completed"),
+            );
+            print!("{}", final_status.to_cli_report());
+            if final_status.state == CalibrationState::Completed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            audit.record_with_role(
+                "cli",
+                Some("admin"),
+                "local",
+                "calibrate.abort",
+                &target.name,
+                "error",
+                &err,
+            );
+            eprintln!("Calibration error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_cli_rotate_credentials(config_path: &Path, server_name: &str) -> ExitCode {
+    let config_writable = is_config_dir_writable(config_path);
+    if !config_writable {
+        eprintln!(
+            "Error: config directory for '{}' is not writable; cannot persist rotated secret.",
+            config_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    let ctrl_meta = load_config_metadata_only(config_path).ok().map(|(c, _)| c);
+    let audit = ctrl_meta
+        .as_ref()
+        .map(|c| AuditLogger::new(Some(c.effective_audit_log_path()), c.audit_log_max_bytes()));
+
+    let store = SettingsStore::new(config_path.to_path_buf(), true);
+    let runner = IpmitoolRunner::default();
+    let root_user = std::env::var("IDRAC_ROOT_USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "root".to_string());
+    let root_pw = std::env::var("IDRAC_ROOT_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let root_creds = root_pw.as_deref().map(|pw| (root_user.as_str(), pw));
+
+    match store.rotate_server_password(&runner, server_name, root_creds, None) {
+        Ok((outcome, _view)) => {
+            if let Some(ref a) = audit {
+                a.record_with_role(
+                    "cli",
+                    Some("admin"),
+                    "local",
+                    "settings.rotate_password",
+                    server_name,
+                    "ok",
+                    &format!(
+                        "CLI rotated dedicated IPMI password for '{}' (slot {}, verified={})",
+                        outcome.username, outcome.slot, outcome.verified
+                    ),
+                );
+            }
+            println!(
+                "[OK] Rotated dedicated iDRAC IPMI password for '{}' (user='{}', slot={}, verified={}, rotated_at={})",
+                outcome.server,
+                outcome.username,
+                outcome.slot,
+                outcome.verified,
+                outcome.secret_rotated_at
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if let Some(ref a) = audit {
+                a.record_with_role(
+                    "cli",
+                    Some("admin"),
+                    "local",
+                    "settings.rotate_password",
+                    server_name,
+                    "error",
+                    &err,
+                );
+            }
+            eprintln!("[FAIL] Credential rotation failed for '{server_name}': {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut check_only = false;
@@ -628,6 +853,11 @@ fn main() -> ExitCode {
     let mut probe_user = "root".to_string();
     let mut probe_vendor = BmcVendor::Dell;
     let mut probe_timeout: u64 = 20;
+    let mut calibrate_server: Option<String> = None;
+    let mut calibrate_steps: Option<String> = None;
+    let mut calibrate_settle: u64 = DEFAULT_SETTLE_SECONDS;
+    let mut calibrate_min_pct: u8 = HARD_MIN_DUTY_PCT;
+    let mut rotate_server: Option<String> = None;
     let mut summarize_log: Option<PathBuf> = None;
     let mut cli_config_path: Option<PathBuf> = None;
     let mut cli_no_web_ui = false;
@@ -730,6 +960,53 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "--calibrate" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    calibrate_server = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --calibrate requires a server name");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--steps" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    calibrate_steps = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --steps requires a comma-separated list (e.g. 15,25,40,60,80)");
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--settle-seconds" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(t) if t <= 300 => calibrate_settle = t,
+                    _ => {
+                        eprintln!("Fatal CLI error: --settle-seconds requires an integer 0..=300");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--min-pct" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<u8>().ok()) {
+                    Some(p) if (1..=100).contains(&p) => calibrate_min_pct = p,
+                    _ => {
+                        eprintln!("Fatal CLI error: --min-pct requires an integer 1..=100");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--rotate-credentials" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    rotate_server = Some(val.clone());
+                } else {
+                    eprintln!("Fatal CLI error: --rotate-credentials requires a server name");
+                    return ExitCode::FAILURE;
+                }
+            }
             "--summarize-log" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
@@ -792,6 +1069,20 @@ fn main() -> ExitCode {
             probe_server_filter.as_deref(),
             generate_config,
         );
+    }
+
+    if let Some(srv_name) = calibrate_server {
+        return run_cli_calibrate(
+            &config_path,
+            &srv_name,
+            calibrate_steps.as_deref(),
+            calibrate_settle,
+            calibrate_min_pct,
+        );
+    }
+
+    if let Some(srv_name) = rotate_server {
+        return run_cli_rotate_credentials(&config_path, &srv_name);
     }
 
     let stop_requested = Arc::new(AtomicBool::new(false));
@@ -949,8 +1240,10 @@ fn main() -> ExitCode {
     let live_thermal_groups = Arc::new(RwLock::new(controller_config.thermal_groups.clone()));
     let group_coordinator = ThermalGroupCoordinator::new();
     let baseline_store = BaselineStore::open(Some(controller_config.effective_baselines_path()));
+    let calibration_manager = Arc::new(CalibrationManager::new());
     let external_store = ExternalTempStore::new();
     let override_store = OverrideStore::new();
+    let live_control_token = Arc::new(RwLock::new(controller_config.web_ui_control_token.clone()));
 
     let (syslog_sender, syslog_handle) = spawn_syslog_forwarder(
         controller_config.syslog.clone(),
@@ -1029,9 +1322,11 @@ fn main() -> ExitCode {
         web_ctx.live_server_list = Some(Arc::clone(&live_server_list));
         web_ctx.live_configs = Some(Arc::clone(&live_configs));
         web_ctx.control_token = controller_config.web_ui_control_token.clone();
+        web_ctx.live_control_token = Some(Arc::clone(&live_control_token));
         web_ctx.override_store = Some(override_store.clone());
         web_ctx.override_ttl_minutes = controller_config.override_ttl_minutes;
         web_ctx.baseline_store = Some(baseline_store.clone());
+        web_ctx.calibration = Arc::clone(&calibration_manager);
         web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
         web_ctx.auth = Some(Arc::clone(&auth_manager));
         web_ctx.web_auth_config = Arc::clone(&web_auth_config);
@@ -1058,6 +1353,7 @@ fn main() -> ExitCode {
     };
 
     let mut last_config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let mut secret_watch = SecretFileWatchState::capture_from_config_text(&last_config_text);
     let mut last_config_check = Instant::now();
     let config_watch_interval = if controller_config.config_watch_seconds > 0 {
         log_line(&format!(
@@ -1121,6 +1417,7 @@ fn main() -> ExitCode {
             &live_thermal_groups,
             &group_coordinator,
             &baseline_store,
+            &calibration_manager,
             &states,
             &debug_logger,
             &telemetry_store,
@@ -1163,9 +1460,11 @@ fn main() -> ExitCode {
                 if let Some((new_ctrl, new_enabled)) = try_hot_reload_config(
                     &config_path,
                     &mut last_config_text,
+                    &mut secret_watch,
                     &live_configs,
                     &live_loop_interval_secs,
                     &live_thermal_groups,
+                    &live_control_token,
                     &baseline_store,
                     &telemetry_store,
                     &webhook_dispatcher,
@@ -1188,6 +1487,7 @@ fn main() -> ExitCode {
                         &live_thermal_groups,
                         &group_coordinator,
                         &baseline_store,
+                        &calibration_manager,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1256,6 +1556,7 @@ fn main() -> ExitCode {
                         &live_thermal_groups,
                         &group_coordinator,
                         &baseline_store,
+                        &calibration_manager,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1348,9 +1649,11 @@ fn main() -> ExitCode {
                 if let Some((new_ctrl, new_enabled)) = try_hot_reload_config(
                     &config_path,
                     &mut last_config_text,
+                    &mut secret_watch,
                     &live_configs,
                     &live_loop_interval_secs,
                     &live_thermal_groups,
+                    &live_control_token,
                     &baseline_store,
                     &telemetry_store,
                     &webhook_dispatcher,
@@ -1373,6 +1676,7 @@ fn main() -> ExitCode {
                         &live_thermal_groups,
                         &group_coordinator,
                         &baseline_store,
+                        &calibration_manager,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1539,9 +1843,11 @@ fn resolve_active_mqtt_config(
 fn try_hot_reload_config(
     config_path: &Path,
     last_config_text: &mut String,
+    secret_watch: &mut SecretFileWatchState,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
     live_loop_interval_secs: &Arc<AtomicU64>,
     live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
+    live_control_token: &Arc<RwLock<Option<SecretString>>>,
     baseline_store: &BaselineStore,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
@@ -1556,10 +1862,14 @@ fn try_hot_reload_config(
     let Ok(new_text) = std::fs::read_to_string(config_path) else {
         return None;
     };
-    if new_text == *last_config_text {
+    let config_text_changed = new_text != *last_config_text;
+    let changed_secret_files = secret_watch.detect_changes(&new_text);
+    if !config_text_changed && changed_secret_files.is_empty() {
         return None;
     }
-    *last_config_text = new_text;
+    if config_text_changed {
+        *last_config_text = new_text;
+    }
 
     match load_config(config_path) {
         Ok((new_ctrl, new_servers)) => {
@@ -1573,6 +1883,9 @@ fn try_hot_reload_config(
             live_loop_interval_secs.store(new_ctrl.loop_interval_seconds, Ordering::SeqCst);
             if let Ok(mut tg) = live_thermal_groups.write() {
                 *tg = new_ctrl.thermal_groups.clone();
+            }
+            if let Ok(mut tok) = live_control_token.write() {
+                *tok = new_ctrl.web_ui_control_token.clone();
             }
             baseline_store.update_path(Some(new_ctrl.effective_baselines_path()));
             if let Some(ref wh) = webhook_dispatcher {
@@ -1588,6 +1901,21 @@ fn try_hot_reload_config(
                     new_ctrl.web_ui_require_auth,
                     new_ctrl.web_ui_public_metrics_health,
                     new_ctrl.forward_auth.clone(),
+                );
+            }
+
+            if !changed_secret_files.is_empty() {
+                let count = changed_secret_files.len();
+                log_line(&format!(
+                    "External secret file hot-reload detected ({count} watched *_file secret(s) updated; reloading credentials live without touching servers.json or .history/)."
+                ));
+                audit_logger.record(
+                    "system",
+                    "local",
+                    "secrets.hot_reload",
+                    "secret_files",
+                    "ok",
+                    &format!("Hot-reloaded {count} updated *_file secret(s) in-place"),
                 );
             }
 
@@ -1621,21 +1949,40 @@ fn try_hot_reload_config(
                 }
             }
 
-            // If an active server was switched to `monitor_only: true`, restore Dell auto cleanly
-            // so fans are not left frozen at the last manual static duty.
+            // If an active server was switched to `monitor_only: true`, restore automatic control
+            // cleanly so fans are not left frozen at the last manual static duty or Redfish profile.
             if !handed_back_to_monitor.is_empty() {
                 let runner = IpmitoolRunner::default();
                 for srv in handed_back_to_monitor {
                     let timeout = srv.effective_timeout(default_timeout_seconds);
-                    match apply_bmc_dynamic(&runner, &srv, None, timeout) {
-                        Ok(()) => log_line(&format!(
-                            "[{}] switched to monitor_only via hot-reload; restored automatic BMC fan control",
-                            srv.name
-                        )),
-                        Err(err) => log_line(&format!(
-                            "Warning: [{}] switched to monitor_only but failed to restore automatic BMC fan control ({err})",
-                            srv.name
-                        )),
+                    if srv.is_dell_redfish_profile_control() {
+                        match patch_dell_redfish_thermal_profile(
+                            &CurlRedfishRunner,
+                            &srv,
+                            DellThermalProfile::Default,
+                            Some(DellFanSpeedOffset::Off),
+                            timeout,
+                        ) {
+                            Ok(()) => log_line(&format!(
+                                "[{}] switched to monitor_only via hot-reload; restored Dell Redfish Default thermal profile",
+                                srv.name
+                            )),
+                            Err(err) => log_line(&format!(
+                                "Warning: [{}] switched to monitor_only but failed to restore Dell Redfish Default profile ({err})",
+                                srv.name
+                            )),
+                        }
+                    } else {
+                        match apply_bmc_dynamic(&runner, &srv, None, timeout) {
+                            Ok(()) => log_line(&format!(
+                                "[{}] switched to monitor_only via hot-reload; restored automatic BMC fan control",
+                                srv.name
+                            )),
+                            Err(err) => log_line(&format!(
+                                "Warning: [{}] switched to monitor_only but failed to restore automatic BMC fan control ({err})",
+                                srv.name
+                            )),
+                        }
                     }
                 }
             }
@@ -1684,6 +2031,7 @@ fn apply_live_server_list_reload(
     live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
     group_coordinator: &ThermalGroupCoordinator,
     baseline_store: &BaselineStore,
+    calibration_manager: &Arc<CalibrationManager>,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
@@ -1742,6 +2090,7 @@ fn apply_live_server_list_reload(
             live_thermal_groups,
             group_coordinator,
             baseline_store,
+            calibration_manager,
             states,
             debug_logger,
             telemetry_store,
@@ -1793,6 +2142,7 @@ fn spawn_active_workers(
     live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
     group_coordinator: &ThermalGroupCoordinator,
     baseline_store: &BaselineStore,
+    calibration_manager: &Arc<CalibrationManager>,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
@@ -1859,6 +2209,7 @@ fn spawn_active_workers(
         let shared_tg_cfg = Arc::clone(live_thermal_groups);
         let grp_coord = group_coordinator.clone();
         let bl_store = baseline_store.clone();
+        let cal_mgr = Arc::clone(calibration_manager);
         let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
@@ -1888,6 +2239,14 @@ fn spawn_active_workers(
             }
 
             while !stop.load(Ordering::SeqCst) {
+                // Pause normal control ticks & BaselineStore writes ONLY for a host currently
+                // undergoing fan calibration, while all other hosts continue uninterrupted.
+                let Some(_tick_guard) = cal_mgr.try_begin_normal_tick(&server_name) else {
+                    mark_state_for_reinit(&mut local_state);
+                    wait_interruptible(Duration::from_millis(500), &stop, &wake);
+                    continue;
+                };
+
                 let server = shared_configs
                     .read()
                     .ok()

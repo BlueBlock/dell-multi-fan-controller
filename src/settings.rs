@@ -13,18 +13,19 @@
 
 use crate::auth::{
     atomic_write_file, decrypt_secret_value, encrypt_secret_value, hex_encode, master_key_from_env,
-    random_bytes, set_mode_best_effort,
+    random_bytes, set_mode_best_effort, sha256,
 };
 use crate::config::{
     parse_config_str_with_env, BmcVendor, FanBand, ForwardAuthConfig, ForwardAuthDefaultRole,
-    IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, SyslogConfig, SyslogProtocol,
-    ThermalGroupsConfig, UiProfile,
+    IpmiInterface, IpmiPrivilegeLevel, RedfishControlMode, SecretString, ServerConfig,
+    SyslogConfig, SyslogProtocol, ThermalGroupsConfig, UiProfile,
 };
 use crate::controller::timestamp_rfc3339_now;
+use crate::ipmi::{rotate_dedicated_idrac_password, IpmiRunner};
 use crate::telemetry::FanBandDto;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +33,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SECRETS_DIR_NAME: &str = ".secrets";
+pub const SECRETS_META_FILENAME: &str = ".meta.json";
 pub const HISTORY_DIR_NAME: &str = ".history";
 pub const PENDING_CONFIRM_FILENAME: &str = ".pending_confirm.json";
 pub const MAX_HISTORY_SNAPSHOTS: usize = 25;
@@ -322,6 +324,104 @@ fn validate_env_var_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Non-secret credential rotation timestamp stored in `<config_dir>/.secrets/.meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SecretMetaEntry {
+    pub rotated_at: String,
+    pub rotated_epoch: f64,
+}
+
+/// Sanitized outcome returned after rotating a server's dedicated iDRAC IPMI password.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RotatePasswordOutcome {
+    pub server: String,
+    pub username: String,
+    pub slot: u8,
+    pub verified: bool,
+    pub used_root_credentials: bool,
+    pub secret_rotated_at: String,
+    pub password_age_days: u64,
+}
+
+/// Fingerprint of a watched `*_file` secret file (mtime + size + SHA-256 content digest) so
+/// external secret managers (Vault Agent, K8s External Secrets) trigger live hot-reload even
+/// on same-second writes or atomic symlink swaps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretFileFingerprint {
+    pub mtime_ns: Option<u128>,
+    pub len: u64,
+    pub sha256: [u8; 32],
+}
+
+/// Collect all non-empty `*_file` paths referenced anywhere in `servers.json`
+/// (`idrac_password_file`, `password_file`, `token_file`, `user_key_file`,
+/// `web_ui_control_token_file`, etc.).
+pub fn collect_secret_file_paths_from_json(raw_text: &str) -> Vec<PathBuf> {
+    let Ok(val) = serde_json::from_str::<Value>(raw_text) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = collect_all_file_field_values(&val)
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn fingerprint_secret_file(path: &Path) -> Option<SecretFileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    let bytes = fs::read(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos());
+    Some(SecretFileFingerprint {
+        mtime_ns,
+        len: meta.len(),
+        sha256: sha256(&bytes),
+    })
+}
+
+/// Tracks mtime + SHA-256 hashes for all `*_file` secret files referenced in `servers.json`
+/// during `config_watch_seconds` ticks.
+#[derive(Debug, Clone, Default)]
+pub struct SecretFileWatchState {
+    fingerprints: BTreeMap<PathBuf, Option<SecretFileFingerprint>>,
+}
+
+impl SecretFileWatchState {
+    pub fn capture_from_config_text(raw_text: &str) -> Self {
+        let mut fingerprints = BTreeMap::new();
+        for path in collect_secret_file_paths_from_json(raw_text) {
+            let fp = fingerprint_secret_file(&path);
+            fingerprints.insert(path, fp);
+        }
+        Self { fingerprints }
+    }
+
+    /// Compare current `*_file` fingerprints against the last snapshot, update internal state,
+    /// and return any paths whose contents or mtime changed.
+    pub fn detect_changes(&mut self, raw_text: &str) -> Vec<PathBuf> {
+        let paths = collect_secret_file_paths_from_json(raw_text);
+        let mut next = BTreeMap::new();
+        let mut changed = Vec::new();
+        for path in paths {
+            let fp = fingerprint_secret_file(&path);
+            if self.fingerprints.get(&path) != Some(&fp) {
+                changed.push(path.clone());
+            }
+            next.insert(path, fp);
+        }
+        self.fingerprints = next;
+        changed
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.fingerprints.len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ServerSettingsView {
     pub name: String,
@@ -334,6 +434,10 @@ pub struct ServerSettingsView {
     pub exhaust_sensor: Option<String>,
     pub preset: Option<String>,
     pub ipmi_interface: String,
+    pub redfish_insecure_tls: bool,
+    pub redfish_chassis_id: Option<String>,
+    pub redfish_control_mode: String,
+    pub redfish_profile_dwell_seconds: u64,
     pub idrac_host: String,
     pub idrac_username: String,
     pub ipmi_port: Option<u16>,
@@ -345,11 +449,16 @@ pub struct ServerSettingsView {
     pub password_source: String,
     /// Only the environment variable *name* (never its value).
     pub idrac_password_env: Option<String>,
+    /// Non-secret RFC 3339 timestamp of the last secret rotation (or secret file mtime).
+    pub secret_rotated_at: Option<String>,
+    /// Whole days elapsed since the secret was last rotated / written.
+    pub password_age_days: Option<u64>,
     pub emergency_threshold_c: i32,
     pub hysteresis_down_c: i32,
     pub min_step_hold_seconds: u64,
     pub force_static_mode: bool,
     pub shutdown_fan_pct: Option<u8>,
+    pub min_fan_rpm_guard: Option<u32>,
     pub max_fan_rpm_guard: Option<u32>,
     pub poll_power_watts: bool,
     pub detect_failed_fans: bool,
@@ -420,6 +529,14 @@ pub struct ServerUpsertRequest {
     #[serde(default)]
     pub ipmi_interface: Option<String>,
     #[serde(default)]
+    pub redfish_insecure_tls: Option<bool>,
+    #[serde(default)]
+    pub redfish_chassis_id: Option<String>,
+    #[serde(default)]
+    pub redfish_control_mode: Option<String>,
+    #[serde(default)]
+    pub redfish_profile_dwell_seconds: Option<u64>,
+    #[serde(default)]
     pub idrac_host: String,
     #[serde(default)]
     pub idrac_username: String,
@@ -450,6 +567,8 @@ pub struct ServerUpsertRequest {
     pub force_static_mode: Option<bool>,
     #[serde(default)]
     pub shutdown_fan_pct: Option<u8>,
+    #[serde(default)]
+    pub min_fan_rpm_guard: Option<u32>,
     #[serde(default)]
     pub max_fan_rpm_guard: Option<u32>,
     #[serde(default)]
@@ -654,6 +773,92 @@ impl SettingsStore {
 
     fn secret_file_for_slug(&self, slug: &str) -> PathBuf {
         self.secrets_dir().join(slug)
+    }
+
+    fn secrets_meta_path(&self) -> PathBuf {
+        self.secrets_dir().join(SECRETS_META_FILENAME)
+    }
+
+    fn load_secrets_meta(&self) -> BTreeMap<String, SecretMetaEntry> {
+        let Ok(text) = fs::read_to_string(self.secrets_meta_path()) else {
+            return BTreeMap::new();
+        };
+        serde_json::from_str::<BTreeMap<String, SecretMetaEntry>>(&text).unwrap_or_default()
+    }
+
+    fn save_secrets_meta(&self, meta: &BTreeMap<String, SecretMetaEntry>) -> Result<(), String> {
+        let dir = self.secrets_dir();
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Failed to create secrets directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        set_mode_best_effort(&dir, 0o700);
+        let serialized = serde_json::to_string_pretty(meta)
+            .map_err(|e| format!("Failed serializing secret rotation metadata: {e}"))?;
+        atomic_write_file(
+            &self.secrets_meta_path(),
+            format!("{serialized}\n").as_bytes(),
+            0o600,
+        )
+    }
+
+    fn record_secret_rotation(&self, slug: &str, entry: SecretMetaEntry) {
+        let mut meta = self.load_secrets_meta();
+        meta.insert(slug.to_string(), entry);
+        let _ = self.save_secrets_meta(&meta);
+    }
+
+    fn remove_secret_meta_entry(&self, slug: &str) {
+        let mut meta = self.load_secrets_meta();
+        if meta.remove(slug).is_some() {
+            let _ = self.save_secrets_meta(&meta);
+        }
+    }
+
+    fn inspect_secret_rotation(
+        &self,
+        raw_srv: Option<&Map<String, Value>>,
+        now_epoch: f64,
+        meta_map: &BTreeMap<String, SecretMetaEntry>,
+    ) -> (Option<String>, Option<u64>) {
+        let Some(file_path) = raw_srv
+            .and_then(|o| o.get("idrac_password_file"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return (None, None);
+        };
+
+        let p = Path::new(file_path);
+        if p.parent() == Some(self.secrets_dir().as_path()) {
+            if let Some(slug) = p.file_name().and_then(|s| s.to_str()) {
+                if let Some(entry) = meta_map.get(slug) {
+                    let age_days =
+                        ((now_epoch - entry.rotated_epoch).max(0.0) / 86_400.0).floor() as u64;
+                    return (Some(entry.rotated_at.clone()), Some(age_days));
+                }
+            }
+        }
+
+        // Fallback to file mtime (works for pre-Wave-D managed secrets and external Vault/K8s files).
+        let Ok(file_meta) = fs::metadata(p) else {
+            return (None, None);
+        };
+        let Ok(modified) = file_meta.modified() else {
+            return (None, None);
+        };
+        let Ok(dur) = modified.duration_since(UNIX_EPOCH) else {
+            return (None, None);
+        };
+        let mod_epoch = dur.as_secs_f64();
+        let age_days = ((now_epoch - mod_epoch).max(0.0) / 86_400.0).floor() as u64;
+        let rotated_at = jiff::Timestamp::from_second(dur.as_secs() as i64)
+            .ok()
+            .map(|t| t.to_string());
+        (rotated_at, Some(age_days))
     }
 
     fn validate_snapshot_id(id: &str) -> Result<String, String> {
@@ -1062,6 +1267,31 @@ impl SettingsStore {
     }
 
     fn write_secret_file(&self, slug: &str, plaintext: &str) -> Result<PathBuf, String> {
+        let path = self.write_secret_file_raw(slug, plaintext)?;
+        self.record_secret_rotation(
+            slug,
+            SecretMetaEntry {
+                rotated_at: timestamp_rfc3339_now(),
+                rotated_epoch: now_epoch_seconds(),
+            },
+        );
+        Ok(path)
+    }
+
+    fn write_secret_file_preserving_meta(
+        &self,
+        slug: &str,
+        plaintext: &str,
+        preserved_meta: Option<SecretMetaEntry>,
+    ) -> Result<PathBuf, String> {
+        let path = self.write_secret_file_raw(slug, plaintext)?;
+        if let Some(entry) = preserved_meta {
+            self.record_secret_rotation(slug, entry);
+        }
+        Ok(path)
+    }
+
+    fn write_secret_file_raw(&self, slug: &str, plaintext: &str) -> Result<PathBuf, String> {
         let dir = self.secrets_dir();
         fs::create_dir_all(&dir).map_err(|e| {
             format!(
@@ -1085,7 +1315,143 @@ impl SettingsStore {
         let dir = self.secrets_dir();
         if candidate.parent() == Some(dir.as_path()) && candidate.is_file() {
             let _ = fs::remove_file(candidate);
+            if let Some(slug) = candidate.file_name().and_then(|s| s.to_str()) {
+                self.remove_secret_meta_entry(slug);
+            }
         }
+    }
+
+    /// Rotate a server's dedicated Dell iDRAC IPMI password with live verify-before-swap,
+    /// atomically updating `<config_dir>/.secrets/<slug>` (preserving `DMFC_MASTER_KEY`
+    /// encryption when enabled) and `.secrets/.meta.json` WITHOUT rewriting `servers.json`,
+    /// creating `.history/` snapshots, or tripping Commit-Confirmed for managed `.secrets/` hosts.
+    pub fn rotate_server_password<R: IpmiRunner>(
+        &self,
+        runner: &R,
+        server_name: &str,
+        root_credentials: Option<(&str, &str)>,
+        timeout_seconds: Option<u64>,
+    ) -> Result<(RotatePasswordOutcome, SettingsView), String> {
+        if !self.writable {
+            return Err(
+                "Config directory is mounted read-only; password rotation disabled".to_string(),
+            );
+        }
+        let target_name = server_name.trim();
+        if target_name.is_empty() {
+            return Err("Server name is required for password rotation".to_string());
+        }
+
+        let raw_text = fs::read_to_string(&self.config_path)
+            .map_err(|e| format!("Failed reading '{}': {e}", self.config_path.display()))?;
+        let mk_opt = self.effective_master_key();
+        let (ctrl, parsed_servers) = parse_config_str_with_env(
+            &raw_text,
+            "servers.json",
+            |k| {
+                if k == "DMFC_MASTER_KEY" {
+                    mk_opt.clone()
+                } else {
+                    std::env::var(k).ok()
+                }
+            },
+            true,
+        )?;
+        let Some(srv) = parsed_servers.iter().find(|s| s.name == target_name) else {
+            return Err(format!("Server '{target_name}' not found"));
+        };
+
+        let raw_srv = self.find_raw_server_by_name(target_name)?;
+        if raw_srv
+            .get("idrac_password_env")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(format!(
+                "Server '{target_name}' uses idrac_password_env; rotate the credential in your orchestrator or switch it to write-only .secrets/ storage first"
+            ));
+        }
+
+        let managed_slug = if let Some(pw_file) = raw_srv
+            .get("idrac_password_file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = Path::new(pw_file);
+            if p.parent() != Some(self.secrets_dir().as_path()) {
+                return Err(format!(
+                    "Server '{target_name}' uses an external idrac_password_file outside .secrets/; external secret files hot-reload automatically when rotated by your secret manager"
+                ));
+            }
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| "Invalid managed secret file path".to_string())?
+        } else {
+            secret_slug(target_name)?
+        };
+        let was_inline_password = raw_srv
+            .get("idrac_password_file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty());
+
+        let eff_timeout = timeout_seconds
+            .unwrap_or_else(|| srv.effective_timeout(ctrl.command_timeout_seconds))
+            .clamp(5, 60);
+
+        // Execute live rotation + verify-before-swap BEFORE touching any local secret file.
+        let rotated = rotate_dedicated_idrac_password(runner, srv, root_credentials, eff_timeout)?;
+
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let secret_path =
+            self.write_secret_file_raw(&managed_slug, rotated.new_password.expose())?;
+        let rotated_at = timestamp_rfc3339_now();
+        let rotated_epoch = now_epoch_seconds();
+        self.record_secret_rotation(
+            &managed_slug,
+            SecretMetaEntry {
+                rotated_at: rotated_at.clone(),
+                rotated_epoch,
+            },
+        );
+
+        // Only update servers.json if migrating a legacy inline password into `.secrets/<slug>`.
+        if was_inline_password {
+            let mut root = self.load_raw_json()?;
+            if let Some(arr) = root.get_mut("servers").and_then(Value::as_array_mut) {
+                if let Some(obj) = arr.iter_mut().find_map(|v| {
+                    let o = v.as_object_mut()?;
+                    (o.get("name").and_then(Value::as_str) == Some(target_name)).then_some(o)
+                }) {
+                    obj.remove("idrac_password");
+                    obj.insert(
+                        "idrac_password_file".into(),
+                        json!(secret_path.display().to_string()),
+                    );
+                }
+            }
+            let candidate = serde_json::to_string_pretty(&Value::Object(root))
+                .map_err(|e| format!("Failed serializing servers.json: {e}"))?;
+            atomic_write_file(
+                &self.config_path,
+                format!("{candidate}\n").as_bytes(),
+                0o644,
+            )?;
+        }
+
+        let view = self.read_settings_view()?;
+        let outcome = RotatePasswordOutcome {
+            server: target_name.to_string(),
+            username: rotated.username,
+            slot: rotated.slot,
+            verified: rotated.verified,
+            used_root_credentials: rotated.used_root_credentials,
+            secret_rotated_at: rotated_at,
+            password_age_days: 0,
+        };
+        Ok((outcome, view))
     }
 
     fn load_raw_json(&self) -> Result<Map<String, Value>, String> {
@@ -1165,10 +1531,13 @@ impl SettingsStore {
             .cloned()
             .unwrap_or_default();
 
+        let secrets_meta_map = self.load_secrets_meta();
         let mut views = Vec::with_capacity(parsed_servers.len());
         for (idx, srv) in parsed_servers.iter().enumerate() {
             let raw_srv = raw_servers.get(idx).and_then(Value::as_object);
             let (pw_source, pw_configured, pw_env) = inspect_raw_password_meta(raw_srv, srv);
+            let (secret_rotated_at, password_age_days) =
+                self.inspect_secret_rotation(raw_srv, now_ep, &secrets_meta_map);
             let preset = raw_srv
                 .and_then(|o| o.get("preset"))
                 .and_then(Value::as_str)
@@ -1192,6 +1561,10 @@ impl SettingsStore {
                 exhaust_sensor: srv.exhaust_sensor.clone(),
                 preset,
                 ipmi_interface: srv.ipmi_interface.as_str().to_string(),
+                redfish_insecure_tls: srv.redfish_insecure_tls,
+                redfish_chassis_id: srv.redfish_chassis_id.clone(),
+                redfish_control_mode: srv.redfish_control_mode.as_str().to_string(),
+                redfish_profile_dwell_seconds: srv.redfish_profile_dwell_seconds,
                 idrac_host: srv.idrac_host.clone(),
                 idrac_username: srv.idrac_username.clone(),
                 ipmi_port: srv.ipmi_port,
@@ -1201,11 +1574,14 @@ impl SettingsStore {
                 password_configured: pw_configured,
                 password_source: pw_source.to_string(),
                 idrac_password_env: pw_env,
+                secret_rotated_at,
+                password_age_days,
                 emergency_threshold_c: srv.emergency_threshold_c,
                 hysteresis_down_c: srv.hysteresis_down_c,
                 min_step_hold_seconds: srv.min_step_hold_seconds,
                 force_static_mode: srv.force_static_mode,
                 shutdown_fan_pct: srv.shutdown_fan_pct,
+                min_fan_rpm_guard: srv.min_fan_rpm_guard,
                 max_fan_rpm_guard: srv.max_fan_rpm_guard,
                 poll_power_watts: srv.poll_power_watts,
                 detect_failed_fans: srv.detect_failed_fans,
@@ -1348,8 +1724,13 @@ impl SettingsStore {
             self.prepare_server_object(servers_arr, req)?;
 
         let mut created_secrets: Vec<String> = Vec::new();
-        if let Some((ref slug, ref pw)) = secret_write {
-            let path = self.write_secret_file(slug, pw)?;
+        if let Some((ref slug, ref pw, ref preserve_from_old)) = secret_write {
+            let path = if let Some(ref old_slug) = preserve_from_old {
+                let prev_meta = self.load_secrets_meta().remove(old_slug);
+                self.write_secret_file_preserving_meta(slug, pw, prev_meta)?
+            } else {
+                self.write_secret_file(slug, pw)?
+            };
             let path_str = path.display().to_string();
             if !pre_existing_secrets.contains(&path_str) {
                 created_secrets.push(path_str);
@@ -1377,7 +1758,7 @@ impl SettingsStore {
             },
             true,
         ) {
-            if let Some((ref slug, _)) = secret_write {
+            if let Some((ref slug, _, _)) = secret_write {
                 if existing_idx.is_none() {
                     let p = self.secret_file_for_slug(slug);
                     let _ = fs::remove_file(p);
@@ -1451,7 +1832,7 @@ impl SettingsStore {
         let mut written_secrets: Vec<PathBuf> = Vec::new();
         for srv_req in &req.servers {
             let (obj, secret_write, _, _) = self.prepare_server_object(&servers_arr, srv_req)?;
-            if let Some((ref slug, ref pw)) = secret_write {
+            if let Some((ref slug, ref pw, _)) = secret_write {
                 let p = self.write_secret_file(slug, pw)?;
                 written_secrets.push(p);
             }
@@ -2181,7 +2562,7 @@ impl SettingsStore {
     ) -> Result<
         (
             Map<String, Value>,
-            Option<(String, String)>,
+            Option<(String, String, Option<String>)>,
             Option<String>,
             Option<usize>,
         ),
@@ -2214,7 +2595,16 @@ impl SettingsStore {
             }
         }
 
-        let iface = resolve_interface(req.ipmi_interface.as_deref(), &req.idrac_host)?;
+        // Start from existing JSON object if updating, preserving advanced fields (schedules, PID, etc.).
+        let existing_obj = existing_idx
+            .and_then(|i| existing_servers.get(i))
+            .and_then(Value::as_object);
+        let effective_raw_iface = req.ipmi_interface.as_deref().or_else(|| {
+            existing_obj
+                .and_then(|o| o.get("ipmi_interface"))
+                .and_then(Value::as_str)
+        });
+        let iface = resolve_interface(effective_raw_iface, &req.idrac_host)?;
         let local_open = iface == IpmiInterface::Open;
         let host = if local_open {
             "local".to_string()
@@ -2222,7 +2612,8 @@ impl SettingsStore {
             let h = req.idrac_host.trim().to_string();
             if h.is_empty() {
                 return Err(format!(
-                    "{name}: idrac_host is required for remote lanplus connection"
+                    "{name}: idrac_host is required for remote {} connection",
+                    iface.as_str()
                 ));
             }
             h
@@ -2233,18 +2624,14 @@ impl SettingsStore {
             let u = req.idrac_username.trim().to_string();
             if u.is_empty() {
                 return Err(format!(
-                    "{name}: idrac_username is required for remote lanplus connection"
+                    "{name}: idrac_username is required for remote {} connection",
+                    iface.as_str()
                 ));
             }
             u
         };
 
-        // Start from existing JSON object if updating, preserving advanced fields (schedules, PID, etc.).
-        let mut obj = existing_idx
-            .and_then(|i| existing_servers.get(i))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let mut obj = existing_obj.cloned().unwrap_or_default();
 
         let prev_secret_file = obj
             .get("idrac_password_file")
@@ -2265,7 +2652,7 @@ impl SettingsStore {
             .trim()
             .to_ascii_lowercase();
 
-        let mut secret_to_write: Option<(String, String)> = None;
+        let mut secret_to_write: Option<(String, String, Option<String>)> = None;
         let mut old_secret_to_delete: Option<String> = None;
 
         if local_open || pw_mode == "none" {
@@ -2315,7 +2702,12 @@ impl SettingsStore {
                     && Path::new(old_path).parent() == Some(self.secrets_dir().as_path())
                 {
                     let existing_plain = self.load_stored_password_for_raw(&obj)?;
-                    secret_to_write = Some((slug.clone(), existing_plain.expose().to_string()));
+                    let old_slug = Path::new(old_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_string);
+                    secret_to_write =
+                        Some((slug.clone(), existing_plain.expose().to_string(), old_slug));
                     obj.insert(
                         "idrac_password_file".into(),
                         json!(target_path.display().to_string()),
@@ -2336,7 +2728,7 @@ impl SettingsStore {
                 }
             } else {
                 let target_path = self.secret_file_for_slug(&slug);
-                secret_to_write = Some((slug.clone(), pw.to_string()));
+                secret_to_write = Some((slug.clone(), pw.to_string(), None));
                 obj.remove("idrac_password");
                 obj.remove("idrac_password_env");
                 obj.insert(
@@ -2352,7 +2744,7 @@ impl SettingsStore {
         }
 
         let mut effective_monitor_only = req.monitor_only;
-        if let Some(ref raw_vendor) = req.bmc_vendor {
+        let effective_vendor = if let Some(ref raw_vendor) = req.bmc_vendor {
             let vendor = BmcVendor::parse(raw_vendor)?;
             match vendor {
                 BmcVendor::Supermicro => {
@@ -2369,9 +2761,72 @@ impl SettingsStore {
                     obj.remove("bmc_vendor");
                 }
             }
-        } else if obj.get("bmc_vendor").and_then(Value::as_str) == Some("generic") {
+            vendor
+        } else {
+            obj.get("bmc_vendor")
+                .and_then(Value::as_str)
+                .and_then(|v| BmcVendor::parse(v).ok())
+                .unwrap_or(BmcVendor::Dell)
+        };
+        if effective_vendor == BmcVendor::Generic {
             effective_monitor_only = true;
         }
+
+        // Preserve existing Redfish thermal-profile fields when omitted (e.g. saving in standard mode).
+        if iface == IpmiInterface::Redfish {
+            if let Some(ref raw_mode) = req.redfish_control_mode {
+                let parsed = RedfishControlMode::parse(raw_mode)?;
+                if parsed == RedfishControlMode::DellThermalProfile {
+                    obj.insert("redfish_control_mode".into(), json!(parsed.as_str()));
+                } else {
+                    obj.remove("redfish_control_mode");
+                }
+            }
+            if let Some(dwell) = req.redfish_profile_dwell_seconds {
+                if dwell < 60 {
+                    return Err(format!(
+                        "{name}: redfish_profile_dwell_seconds must be >= 60, got {dwell}"
+                    ));
+                }
+                obj.insert("redfish_profile_dwell_seconds".into(), json!(dwell));
+            }
+            if let Some(insecure) = req.redfish_insecure_tls {
+                if insecure {
+                    obj.insert("redfish_insecure_tls".into(), json!(true));
+                } else {
+                    obj.remove("redfish_insecure_tls");
+                }
+            }
+            if let Some(ref cid) = req.redfish_chassis_id {
+                let trimmed = cid.trim();
+                if trimmed.is_empty() {
+                    obj.remove("redfish_chassis_id");
+                } else {
+                    obj.insert("redfish_chassis_id".into(), json!(trimmed));
+                }
+            }
+            let effective_rf_mode = obj
+                .get("redfish_control_mode")
+                .and_then(Value::as_str)
+                .and_then(|v| RedfishControlMode::parse(v).ok())
+                .unwrap_or(RedfishControlMode::ReadOnly);
+            if effective_vendor == BmcVendor::Dell
+                && effective_rf_mode == RedfishControlMode::DellThermalProfile
+            {
+                effective_monitor_only = false;
+            } else {
+                effective_monitor_only = true;
+                obj.remove("redfish_control_mode");
+            }
+        } else if req.ipmi_interface.is_some() {
+            // Only clear Redfish-only active mode if explicitly switching away from Redfish.
+            if obj.get("redfish_control_mode").and_then(Value::as_str)
+                == Some("dell_thermal_profile")
+            {
+                obj.remove("redfish_control_mode");
+            }
+        }
+
         obj.insert("name".into(), json!(name));
         obj.insert("enabled".into(), json!(req.enabled));
         obj.insert("monitor_only".into(), json!(effective_monitor_only));
@@ -2406,7 +2861,7 @@ impl SettingsStore {
             obj.insert("idrac_host".into(), json!("local"));
             obj.remove("idrac_username");
         } else {
-            obj.insert("ipmi_interface".into(), json!("lanplus"));
+            obj.insert("ipmi_interface".into(), json!(iface.as_str()));
             obj.insert("idrac_host".into(), json!(host));
             obj.insert("idrac_username".into(), json!(username));
         }
@@ -2466,6 +2921,13 @@ impl SettingsStore {
         }
         if let Some(sfp) = req.shutdown_fan_pct {
             obj.insert("shutdown_fan_pct".into(), json!(sfp));
+        }
+        if let Some(guard) = req.min_fan_rpm_guard {
+            if guard == 0 {
+                obj.remove("min_fan_rpm_guard");
+            } else {
+                obj.insert("min_fan_rpm_guard".into(), json!(guard));
+            }
         }
         if let Some(guard) = req.max_fan_rpm_guard {
             obj.insert("max_fan_rpm_guard".into(), json!(guard));

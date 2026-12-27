@@ -1178,6 +1178,97 @@ html[data-ui-profile="standard"] .enterprise-only {
   display: none !important;
 }
 
+details.ed-advanced-drawer {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 8px 12px;
+}
+details.ed-advanced-drawer > summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  user-select: none;
+}
+details.ed-advanced-drawer > summary::-webkit-details-marker { display: none; }
+details.ed-advanced-drawer > summary::before {
+  content: "▸";
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+details.ed-advanced-drawer[open] > summary::before {
+  transform: rotate(90deg);
+}
+.ed-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.cal-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.cal-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+.cal-knee-callout {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--ok-border);
+  background: var(--ok-soft);
+  font-size: 0.81rem;
+  line-height: 1.45;
+  display: none;
+}
+.cal-knee-callout.visible { display: block; }
+.cal-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+.cal-table th, .cal-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+}
+.cal-table th:first-child, .cal-table td:first-child { text-align: left; }
+.cal-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+}
+.cal-table tr.is-knee {
+  background: var(--ok-soft);
+  font-weight: 600;
+}
+.cal-chart-box {
+  width: 100%;
+  min-height: 195px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 8px;
+}
+
 .confirm-banner {
   display: none;
   align-items: center;
@@ -2066,6 +2157,7 @@ html[data-ui-profile="standard"] .enterprise-only {
                 <select class="select" id="ed-iface">
                   <option value="lanplus">Remote BMC (lanplus)</option>
                   <option value="open">Local Bare-Metal (/dev/ipmi0)</option>
+                  <option value="redfish">Redfish HTTPS (iDRAC9/10 / Modern BMC)</option>
                 </select>
               </div>
             </div>
@@ -2097,6 +2189,29 @@ html[data-ui-profile="standard"] .enterprise-only {
               <div class="field-group" style="justify-content:flex-end;font-size:0.78rem;color:var(--text-muted)">
                 Experimental X9–X13 / ATEN support (Dell-only auto-provisioning &amp; PCIe toggle are hidden).
               </div>
+            </div>
+            <div class="wizard-card" id="ed-redfish-profile-box" style="display:none;background:var(--surface)">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:0.82rem">Dell Redfish Thermal Profile (iDRAC9 &ge; 3.34 / iDRAC10)</strong>
+                <span class="badge badge-accent">REDFISH</span>
+              </div>
+              <div style="font-size:0.77rem;color:var(--text-muted)">
+                Read-only by default. Opt into <strong>Dell Redfish Thermal Profile</strong> to switch discrete iDRAC profiles (<code>MinimumPower</code>, <code>Default</code>, <code>SoundCap</code>, <code>MaximumPerformance</code>) with dwell protection and automatic shutdown restore.
+              </div>
+              <div class="form-row">
+                <div class="field-group">
+                  <label for="ed-rf-mode">Redfish Control Mode</label>
+                  <select class="select" id="ed-rf-mode">
+                    <option value="read_only">Read-Only Telemetry (Default)</option>
+                    <option value="dell_thermal_profile">Dell Redfish Thermal Profile (Active)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="ed-rf-dwell">Profile Dwell Seconds (min 60, avoids flash wear)</label>
+                  <input class="input" id="ed-rf-dwell" type="number" min="60" max="3600" value="120">
+                </div>
+              </div>
+              <label class="check-row"><input type="checkbox" id="ed-rf-insecure"><span>Skip TLS Certificate Verification (self-signed LAN iDRAC cert)</span></label>
             </div>
             <div class="form-row-3" id="ed-remote-fields">
               <div class="field-group">
@@ -2180,6 +2295,51 @@ html[data-ui-profile="standard"] .enterprise-only {
               <label class="check-row" id="ed-pcie-wrap"><input type="checkbox" id="ed-pcie"><span>Disable Dell 3rd-Party PCIe Response</span></label>
               <label class="check-row"><input type="checkbox" id="ed-watts"><span>Poll Power Watts (DCMI)</span></label>
             </div>
+            <div class="wizard-card enterprise-only" id="ed-rotate-box" style="display:none;background:var(--surface)">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <strong style="font-size:0.82rem">Dedicated IPMI Credential Rotation</strong>
+                <span class="badge badge-muted" id="ed-cred-age-badge">Age unknown</span>
+              </div>
+              <div style="font-size:0.77rem;color:var(--text-muted)" id="ed-rotate-note">
+                Rotates the dedicated iDRAC account to a fresh 20-char random password over <code>ipmitool shell</code> stdin and verifies a live temperature poll before atomically swapping <code>.secrets/</code>. Refuses <code>root</code> / slots 1–2.
+              </div>
+              <div class="form-row" id="ed-rotate-controls">
+                <div class="field-group">
+                  <label for="ed-rotate-root-pw">One-Time Root Password (optional — only for USER-level monitor_only accounts)</label>
+                  <input class="input" id="ed-rotate-root-pw" type="password" autocomplete="off" placeholder="Leave blank for ADMINISTRATOR self-rotation">
+                </div>
+                <div class="field-group" style="justify-content:flex-end">
+                  <button type="button" class="btn btn-primary" id="btn-ed-rotate-pw">Rotate IPMI Password</button>
+                </div>
+              </div>
+              <div class="probe-result-box" id="ed-rotate-status"></div>
+            </div>
+            <details class="ed-advanced-drawer" id="ed-advanced-drawer">
+              <summary>Advanced (Fan Calibration &amp; RPM Guards)</summary>
+              <div class="ed-advanced-body">
+                <div class="form-row">
+                  <div class="field-group">
+                    <label for="ed-min-rpm-guard">Min Fan RPM Guard (optional)</label>
+                    <input class="input" id="ed-min-rpm-guard" type="number" min="0" max="20000" placeholder="e.g. 1500">
+                  </div>
+                  <div class="field-group">
+                    <label for="ed-max-rpm-guard">Max Fan RPM Guard (optional)</label>
+                    <input class="input" id="ed-max-rpm-guard" type="number" min="0" max="30000" placeholder="e.g. 9500">
+                  </div>
+                </div>
+                <div class="wizard-card" id="ed-calibrate-box" style="background:var(--surface-2)">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                    <div>
+                      <strong style="font-size:0.82rem">Automated Fan Calibration &amp; Efficiency Knee Discovery</strong>
+                      <div style="font-size:0.76rem;color:var(--text-muted);margin-top:2px" id="ed-calibrate-hint">
+                        Sweeps duty steps (&ge; 10%) to map RPM &amp; Watts, locate the acoustic/power efficiency knee, and suggest RPM guards + a starter curve.
+                      </div>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-ed-calibrate">Calibrate Fans</button>
+                  </div>
+                </div>
+              </div>
+            </details>
             <div class="wizard-card enterprise-only" id="ed-topology-section" style="background:var(--surface)">
               <strong style="font-size:0.82rem">Rack Placement, Thermal Group &amp; Tags</strong>
               <div class="form-row-3">
@@ -2549,6 +2709,98 @@ html[data-ui-profile="standard"] .enterprise-only {
       <div style="display:flex;gap:8px;align-items:center">
         <button type="button" class="btn" id="btn-ov-resume">Resume Normal</button>
         <button class="btn btn-primary" id="btn-apply-override">Apply Temporary Override</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Admin Automated Fan Calibration Modal -->
+<div class="modal-backdrop" id="calibrate-modal" role="dialog" aria-modal="true" aria-labelledby="cal-title">
+  <div class="modal" style="max-width:780px">
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <h3 id="cal-title">Automated Fan Calibration</h3>
+        <span class="badge badge-muted" id="cal-state-badge">IDLE</span>
+      </div>
+      <button class="btn btn-sm" id="btn-close-cal">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="privacy-note" id="cal-safety-note">
+        <strong>Safety Guardrails:</strong> Hard floor &ge; 10% duty · Auto-aborts and restores cooling if CPU reaches <code>emergency - 5°C</code> or any fan reports <code>0 RPM</code>/degraded · Pauses normal control <strong>only</strong> for this server · Sweep points are never added to 30-day baselines.
+      </div>
+      <div class="form-row-3">
+        <div class="field-group">
+          <label for="cal-steps-input">Duty Steps (%, comma-separated, &ge; 10)</label>
+          <input class="input" id="cal-steps-input" value="15, 25, 40, 60, 80" placeholder="15, 25, 40, 60, 80">
+        </div>
+        <div class="field-group">
+          <label for="cal-settle-input">Settle Time per Step (5–120s)</label>
+          <input class="input" id="cal-settle-input" type="number" min="5" max="120" value="20">
+        </div>
+        <div class="field-group" style="justify-content:flex-end">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary" id="btn-cal-start">Start Calibration</button>
+            <button type="button" class="btn btn-danger" id="btn-cal-cancel" style="display:none">Cancel Sweep</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="cal-progress-wrap" style="display:none;flex-direction:column;gap:6px">
+        <div style="display:flex;justify-content:space-between;font-size:0.79rem;color:var(--text-muted)">
+          <span id="cal-progress-label">Preparing sweep...</span>
+          <span id="cal-progress-pct" style="font-family:var(--font-mono)">0%</span>
+        </div>
+        <div class="cal-progress-track"><div class="cal-progress-fill" id="cal-progress-bar"></div></div>
+      </div>
+
+      <div class="alert-row crit" id="cal-alert" style="display:none"></div>
+
+      <div class="cal-knee-callout" id="cal-knee-box"></div>
+
+      <div class="cal-chart-box" id="cal-chart-wrap" style="display:none">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;font-size:0.76rem;color:var(--text-muted)">
+          <strong>RPM vs. Fan Duty &amp; System Power (Watts)</strong>
+          <span style="display:flex;gap:12px">
+            <span style="color:var(--accent)">● Avg RPM</span>
+            <span style="color:var(--warn)">● Power (W)</span>
+            <span style="color:var(--ok)">◆ Efficiency Knee</span>
+          </span>
+        </div>
+        <div id="cal-chart-svg"></div>
+      </div>
+
+      <div id="cal-table-wrap" style="display:none;overflow-x:auto">
+        <table class="cal-table">
+          <thead>
+            <tr>
+              <th>Duty %</th>
+              <th>Min RPM</th>
+              <th>Avg RPM</th>
+              <th>Max RPM</th>
+              <th>CPU</th>
+              <th>Inlet</th>
+              <th>Watts</th>
+              <th>&Delta;W vs Low</th>
+            </tr>
+          </thead>
+          <tbody id="cal-table-body"></tbody>
+        </table>
+      </div>
+
+      <div class="wizard-card" id="cal-recs-box" style="display:none;background:var(--surface)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <strong style="font-size:0.84rem">Suggested RPM Guards &amp; Starter Curve</strong>
+          <span id="cal-guards-badges" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+        </div>
+        <textarea class="report-textarea" id="cal-json-out" readonly style="min-height:140px;font-size:0.74rem"></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span id="cal-foot-status" style="font-size:0.78rem;color:var(--text-muted)"></span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button type="button" class="btn" id="btn-cal-copy-json" disabled>Copy JSON</button>
+        <button type="button" class="btn btn-primary" id="btn-cal-apply" disabled>Apply Suggested Guards &amp; Curve</button>
+        <button type="button" class="btn" id="btn-close-cal-foot">Close</button>
       </div>
     </div>
   </div>
@@ -2995,6 +3247,10 @@ html[data-ui-profile="standard"] .enterprise-only {
       return `<span class="badge badge-muted">STANDBY</span>`;
     }
     if (server.mode === "standby") return `<span class="badge badge-purple">HOT STANDBY</span>`;
+    if (server.mode === "redfish-profile") {
+      const prof = server.redfish_profile ? server.redfish_profile.toUpperCase() : "DEFAULT";
+      return `<span class="badge badge-ok" title="Active Dell iDRAC Redfish Thermal Profile">REDFISH · ${esc(prof)}</span>`;
+    }
     if (server.mode === "static") {
       if (server.control_strategy === "pid" && server.pid_target_temp_c != null) {
         return `<span class="badge badge-ok">PID · TARGET ${fmtTemp(server.pid_target_temp_c)}</span>`;
@@ -4296,7 +4552,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     const demoMode = Boolean(data && data.demo_mode);
     const settingsWritable = Boolean(data && data.settings_writable);
     if (btnSettings) {
-      const canSeeSettings = !demoMode && settingsWritable && (!authed || role === "admin");
+      const canSeeSettings = (demoMode && !authed) || (!demoMode && settingsWritable && (!authed || role === "admin"));
       btnSettings.style.display = canSeeSettings ? "inline-flex" : "none";
     }
     if (btnSignIn) {
@@ -5149,6 +5405,7 @@ html[data-ui-profile="standard"] .enterprise-only {
   let wizardServers = [];
   let settingsCache = null;
   let editingOriginalServer = null;
+  let edUserMonitorChecked = false;
 
   function isPlainHttpRemote() {
     const h = window.location.hostname || "";
@@ -5465,35 +5722,116 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   let edProvisionedMeta = null;
 
-  function toggleEdIfaceFields() {
+  function formatCredAge(days) {
+    if (days == null || !Number.isFinite(Number(days))) return "Age unknown";
+    const d = Math.max(0, Math.floor(Number(days)));
+    return d === 0 ? "Rotated today" : `Rotated ${d}d ago`;
+  }
+
+  function updateCalibrateButtonState() {
+    const btn = document.getElementById("btn-ed-calibrate");
+    const hint = document.getElementById("ed-calibrate-hint");
+    if (!btn) return;
+    const vendor = document.getElementById("ed-vendor")?.value || "dell";
+    const iface = document.getElementById("ed-iface")?.value || "lanplus";
+    const mon = Boolean(document.getElementById("ed-monitor")?.checked);
+    const isSaved = Boolean(editingOriginalServer && editingOriginalServer.name);
+    let disabledReason = "";
+    if (!isSaved) disabledReason = "Save this server first to run automated fan calibration.";
+    else if (mon) disabledReason = "Unavailable for monitor_only servers (0 fan writes).";
+    else if (vendor === "generic") disabledReason = "Unavailable for Generic IPMI read-only hosts.";
+    else if (iface === "redfish") disabledReason = "Calibration requires raw IPMI (lanplus/open); Redfish uses discrete Dell Thermal Profiles.";
+    btn.disabled = Boolean(disabledReason);
+    if (hint) {
+      hint.textContent = disabledReason || "Sweeps duty steps (>= 10%) to map RPM & Watts, locate the acoustic/power efficiency knee, and suggest RPM guards + a starter curve.";
+    }
+  }
+
+  function updateRotateBoxVisibility() {
+    const box = document.getElementById("ed-rotate-box");
+    const controls = document.getElementById("ed-rotate-controls");
+    const note = document.getElementById("ed-rotate-note");
+    const ageBadge = document.getElementById("ed-cred-age-badge");
+    const statusBox = document.getElementById("ed-rotate-status");
+    if (!box) return;
+    const srv = editingOriginalServer;
+    const vendor = document.getElementById("ed-vendor")?.value || "dell";
+    const iface = document.getElementById("ed-iface")?.value || "lanplus";
+    if (!srv || vendor !== "dell" || iface !== "lanplus") {
+      box.style.display = "none";
+      return;
+    }
+    box.style.display = "flex";
+    const isRoot = (srv.idrac_username || "").trim().toLowerCase() === "root";
+    const isEnv = srv.password_source === "env";
+    if (ageBadge) {
+      const age = srv.password_age_days;
+      ageBadge.textContent = formatCredAge(age);
+      ageBadge.className = (age != null && age >= 90) ? "badge badge-warn" : (age != null ? "badge badge-ok" : "badge badge-muted");
+    }
+    if (controls) controls.style.display = (isRoot || isEnv) ? "none" : "grid";
+    if (note) {
+      if (isRoot) {
+        note.innerHTML = `Account is <code>root</code> (slot 2) — automatic rotation refuses <code>root</code> / slots 1–2. Switch Credential Storage to <strong>Auto-Create Dedicated Account</strong> to migrate first.`;
+      } else if (isEnv) {
+        note.innerHTML = `Credential is managed via container environment variable <code>${esc(srv.idrac_password_env || "")}</code> — rotate it in your orchestrator or switch to write-only <code>.secrets/</code>.`;
+      } else {
+        const tsNote = srv.secret_rotated_at ? ` Last rotated: <code>${esc(srv.secret_rotated_at.replace("T", " ").slice(0, 19))}</code>.` : "";
+        note.innerHTML = `Rotates dedicated iDRAC user <code>${esc(srv.idrac_username)}</code> to a fresh 20-char random password over <code>ipmitool shell</code> stdin and verifies a live temperature poll before atomically swapping <code>.secrets/</code>.${tsNote}`;
+      }
+    }
+    if (statusBox) statusBox.classList.remove("visible");
+  }
+
+  function toggleEdIfaceFields(evt) {
     const vendor = document.getElementById("ed-vendor")?.value || "dell";
     const isSm = vendor === "supermicro";
     const isGeneric = vendor === "generic";
     const isNonDell = isSm || isGeneric;
     const iface = document.getElementById("ed-iface")?.value || "lanplus";
+    const isRedfish = iface === "redfish";
+    const isDellRedfish = isRedfish && vendor === "dell";
+    const rfBox = document.getElementById("ed-redfish-profile-box");
+    if (rfBox) rfBox.style.display = isDellRedfish ? "flex" : "none";
+
+    const rfMode = document.getElementById("ed-rf-mode")?.value || "read_only";
     const pwSel = document.getElementById("ed-pw-mode");
     if (pwSel) {
       const provOpt = pwSel.querySelector('option[value="provision"]');
-      if (provOpt) { provOpt.hidden = isNonDell; provOpt.disabled = isNonDell; }
-      if (isNonDell && pwSel.value === "provision") pwSel.value = "secret_file";
+      const hideProv = isNonDell || isRedfish;
+      if (provOpt) { provOpt.hidden = hideProv; provOpt.disabled = hideProv; }
+      if (hideProv && pwSel.value === "provision") pwSel.value = "secret_file";
     }
     const monChk = document.getElementById("ed-monitor");
     if (monChk) {
-      if (isGeneric) monChk.checked = true;
-      monChk.disabled = isGeneric;
+      if (evt && evt.target === monChk && !monChk.disabled) {
+        edUserMonitorChecked = Boolean(monChk.checked);
+      }
+      if (isGeneric) {
+        monChk.checked = true;
+        monChk.disabled = true;
+      } else if (isRedfish) {
+        monChk.checked = !(isDellRedfish && rfMode === "dell_thermal_profile");
+        monChk.disabled = true;
+      } else {
+        monChk.disabled = false;
+        monChk.checked = edUserMonitorChecked;
+      }
     }
     const pwMode = pwSel?.value || "secret_file";
     const isLocal = iface === "open";
     document.getElementById("ed-remote-fields").style.display = isLocal ? "none" : "grid";
     const provBox = document.getElementById("ed-provision-box");
-    if (provBox) provBox.style.display = (!isLocal && !isNonDell && pwMode === "provision") ? "flex" : "none";
+    if (provBox) provBox.style.display = (!isLocal && !isNonDell && !isRedfish && pwMode === "provision") ? "flex" : "none";
     document.getElementById("ed-pw-secret-row").style.display = (!isLocal && pwMode === "secret_file") ? "grid" : "none";
     document.getElementById("ed-pw-env-row").style.display = (!isLocal && pwMode === "env") ? "grid" : "none";
     const smRow = document.getElementById("ed-sm-row");
     const pcieWrap = document.getElementById("ed-pcie-wrap");
-    if (smRow) smRow.style.display = isSm ? "grid" : "none";
-    if (pcieWrap) pcieWrap.style.display = isNonDell ? "none" : "inline-flex";
+    if (smRow) smRow.style.display = (isSm && !isRedfish) ? "grid" : "none";
+    if (pcieWrap) pcieWrap.style.display = (isNonDell || isRedfish) ? "none" : "inline-flex";
     checkEditorHostSwapWarning();
+    updateRotateBoxVisibility();
+    updateCalibrateButtonState();
   }
 
   function checkEditorHostSwapWarning() {
@@ -5508,7 +5846,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     warn.style.display = (changed && pwMode === "secret_file" && !pw) ? "flex" : "none";
   }
 
-  ["ed-vendor", "ed-iface", "ed-pw-mode"].forEach(id => document.getElementById(id)?.addEventListener("change", toggleEdIfaceFields));
+  ["ed-vendor", "ed-iface", "ed-pw-mode", "ed-rf-mode", "ed-monitor"].forEach(id => document.getElementById(id)?.addEventListener("change", toggleEdIfaceFields));
   ["ed-host", "ed-user", "ed-pw"].forEach(id => document.getElementById(id)?.addEventListener("input", checkEditorHostSwapWarning));
 
   function openServerEditor(srv = null) {
@@ -5516,6 +5854,8 @@ html[data-ui-profile="standard"] .enterprise-only {
     edProvisionedMeta = null;
     const ed = document.getElementById("set-server-editor");
     if (ed) ed.style.display = "flex";
+    const adv = document.getElementById("ed-advanced-drawer");
+    if (adv) adv.open = false;
     document.getElementById("set-editor-title").textContent = srv ? `Edit Server: ${srv.name}` : "Add New Server";
     document.getElementById("ed-name").value = srv ? srv.name : "";
     document.getElementById("ed-vendor").value = (srv && srv.bmc_vendor) ? srv.bmc_vendor : "dell";
@@ -5523,6 +5863,18 @@ html[data-ui-profile="standard"] .enterprise-only {
     document.getElementById("ed-inlet").value = (srv && srv.inlet_sensor) ? srv.inlet_sensor : "";
     document.getElementById("ed-exhaust").value = (srv && srv.exhaust_sensor) ? srv.exhaust_sensor : "";
     document.getElementById("ed-iface").value = srv ? srv.ipmi_interface : "lanplus";
+    const rfModeEl = document.getElementById("ed-rf-mode");
+    if (rfModeEl) rfModeEl.value = (srv && srv.redfish_control_mode) ? srv.redfish_control_mode : "read_only";
+    const rfDwellEl = document.getElementById("ed-rf-dwell");
+    if (rfDwellEl) rfDwellEl.value = (srv && srv.redfish_profile_dwell_seconds != null) ? String(srv.redfish_profile_dwell_seconds) : "120";
+    const rfInsEl = document.getElementById("ed-rf-insecure");
+    if (rfInsEl) rfInsEl.checked = Boolean(srv && srv.redfish_insecure_tls);
+    const minG = document.getElementById("ed-min-rpm-guard");
+    if (minG) minG.value = (srv && srv.min_fan_rpm_guard != null) ? String(srv.min_fan_rpm_guard) : "";
+    const maxG = document.getElementById("ed-max-rpm-guard");
+    if (maxG) maxG.value = (srv && srv.max_fan_rpm_guard != null) ? String(srv.max_fan_rpm_guard) : "";
+    const rotPw = document.getElementById("ed-rotate-root-pw");
+    if (rotPw) rotPw.value = "";
     document.getElementById("ed-host").value = srv ? srv.idrac_host : "";
     document.getElementById("ed-user").value = srv ? srv.idrac_username : "dmfc-fanctrl";
     document.getElementById("ed-pw-mode").value = !srv
@@ -5538,7 +5890,8 @@ html[data-ui-profile="standard"] .enterprise-only {
     document.getElementById("ed-preset").value = (srv && srv.preset) ? srv.preset : (srv ? "" : "balanced-1u");
     document.getElementById("ed-emerg").value = srv ? srv.emergency_threshold_c : 74;
     document.getElementById("ed-enabled").checked = srv ? Boolean(srv.enabled) : true;
-    document.getElementById("ed-monitor").checked = srv ? Boolean(srv.monitor_only) : false;
+    edUserMonitorChecked = srv ? Boolean(srv.monitor_only) : false;
+    document.getElementById("ed-monitor").checked = edUserMonitorChecked;
     document.getElementById("ed-static").checked = srv ? Boolean(srv.force_static_mode) : true;
     document.getElementById("ed-pcie").checked = srv ? Boolean(srv.disable_pcie_response) : false;
     document.getElementById("ed-watts").checked = srv ? Boolean(srv.poll_power_watts) : false;
@@ -5559,22 +5912,32 @@ html[data-ui-profile="standard"] .enterprise-only {
   function renderSettingsServers() {
     const list = document.getElementById("set-servers-list");
     if (!list || !settingsCache) return;
+    const isDemoRO = Boolean(latestStatus && latestStatus.demo_mode && !settingsCache.config_writable);
     list.innerHTML = (settingsCache.servers || []).map((s, idx) => {
       const pwBadge = s.ipmi_interface === "open"
         ? `<span class="badge badge-muted">Local /dev/ipmi0</span>`
         : s.password_source === "env"
           ? `<span class="badge badge-accent">Env: ${esc(s.idrac_password_env || "")}</span>`
           : `<span class="badge badge-ok">${s.password_configured ? "Write-Only Secret" : "No Password"}</span>`;
+      const ageBadge = s.password_age_days != null
+        ? `<span class="badge ${s.password_age_days >= 90 ? "badge-warn" : "badge-muted"} enterprise-only" data-cred-age="${esc(s.name)}">${esc(formatCredAge(s.password_age_days))}</span>`
+        : "";
+      const rfBadge = s.ipmi_interface === "redfish"
+        ? (s.redfish_control_mode === "dell_thermal_profile"
+          ? `<span class="badge badge-ok">REDFISH PROFILE</span>`
+          : `<span class="badge badge-accent">REDFISH RO</span>`)
+        : "";
       return `
         <div class="settings-server-row">
           <div class="settings-server-meta">
-            <strong>${esc(s.name)} ${s.bmc_vendor === "supermicro" ? `<span class="badge badge-accent">SUPERMICRO EXP</span>` : s.bmc_vendor === "generic" ? `<span class="badge badge-muted">GENERIC IPMI</span>` : ""} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
+            <strong>${esc(s.name)} ${s.bmc_vendor === "supermicro" ? `<span class="badge badge-accent">SUPERMICRO EXP</span>` : s.bmc_vendor === "generic" ? `<span class="badge badge-muted">GENERIC IPMI</span>` : ""} ${rfBadge} ${!s.enabled ? `<span class="badge badge-muted">DISABLED</span>` : ""} ${s.monitor_only ? `<span class="badge badge-accent">MONITOR-ONLY</span>` : ""}</strong>
             <span class="settings-server-sub">${s.ipmi_interface === "open" ? "local" : `${esc(s.idrac_host)} · ${esc(s.idrac_username)}`} · Emerg ${s.emergency_threshold_c}°C</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            ${ageBadge}
             ${pwBadge}
             <button type="button" class="btn btn-sm" data-ed-idx="${idx}">Edit</button>
-            <button type="button" class="btn btn-sm btn-danger" data-del-name="${esc(s.name)}">Delete</button>
+            ${isDemoRO ? "" : `<button type="button" class="btn btn-sm btn-danger" data-del-name="${esc(s.name)}">Delete</button>`}
           </div>
         </div>`;
     }).join("");
@@ -5794,7 +6157,7 @@ html[data-ui-profile="standard"] .enterprise-only {
       document.getElementById("set-ingress-badge").style.display = authState.via_ha_ingress ? "inline-flex" : "none";
       const isLocalSession = !authState.via_ha_ingress && authState.auth_method !== "forward_auth";
       document.getElementById("btn-set-logout").style.display = (authState.authenticated && isLocalSession) ? "inline-flex" : "none";
-      if (authState.authenticated && effRole === "admin") {
+      if ((authState.authenticated && effRole === "admin") || (latestStatus && latestStatus.demo_mode && !authState.auth_configured)) {
         await loadSettingsWorkspace();
         if (initialTab) {
           switchSettingsTab(initialTab);
@@ -5807,7 +6170,9 @@ html[data-ui-profile="standard"] .enterprise-only {
             loadRbacUsers();
           }
         }
-        document.getElementById("set-status").textContent = "Authenticated (write-only secrets)";
+        document.getElementById("set-status").textContent = (latestStatus && latestStatus.demo_mode && !authState.auth_configured)
+          ? "Demo Mode — simulated servers (Calibrate Fans runs live simulation)"
+          : "Authenticated (write-only secrets)";
       } else if (authState.authenticated && effRole !== "admin") {
         document.getElementById("set-workspace").style.display = "none";
         document.getElementById("set-auth-gate").style.display = "none";
@@ -6317,7 +6682,9 @@ html[data-ui-profile="standard"] .enterprise-only {
       edProvisionedMeta = { serverName: srvName, host, username: res.username, privilege_level: res.privilege_level };
       if (res.probe) {
         if (res.probe.recommended_preset) document.getElementById("ed-preset").value = res.probe.recommended_preset;
-        document.getElementById("ed-monitor").checked = Boolean(res.probe.recommended_monitor_only);
+        edUserMonitorChecked = Boolean(res.probe.recommended_monitor_only);
+        document.getElementById("ed-monitor").checked = edUserMonitorChecked;
+        updateCalibrateButtonState();
         document.getElementById("ed-pcie").checked = Boolean(res.probe.pcie_response_enabled);
       }
       box.innerHTML = `<span style="color:var(--ok)"><strong>Provisioned &amp; Verified!</strong></span> Created <code>${esc(res.username)}</code> (slot ${res.slot}, <code>${esc(res.privilege_level.toUpperCase())}</code>), saved write-only secret to <code>.secrets/</code>, and <strong>discarded root password</strong>. Click <strong>Save Server</strong>.`;
@@ -6344,6 +6711,8 @@ html[data-ui-profile="standard"] .enterprise-only {
     const inletSensor = (document.getElementById("ed-inlet")?.value || "").trim();
     const exhaustSensor = (document.getElementById("ed-exhaust")?.value || "").trim();
     const useConfirm = uiProfile === "enterprise" && Boolean(document.getElementById("ed-commit-confirm")?.checked);
+    const minGuardRaw = (document.getElementById("ed-min-rpm-guard")?.value || "").trim();
+    const maxGuardRaw = (document.getElementById("ed-max-rpm-guard")?.value || "").trim();
     const payload = {
       original_name: editingOriginalServer ? editingOriginalServer.name : null,
       name,
@@ -6362,11 +6731,18 @@ html[data-ui-profile="standard"] .enterprise-only {
       preset: document.getElementById("ed-preset").value || null,
       monitor_only: document.getElementById("ed-monitor").checked,
       force_static_mode: document.getElementById("ed-static").checked,
-      disable_pcie_response: isSm ? false : document.getElementById("ed-pcie").checked,
+      disable_pcie_response: (isSm || iface === "redfish") ? false : document.getElementById("ed-pcie").checked,
       poll_power_watts: document.getElementById("ed-watts").checked,
       emergency_threshold_c: Number(document.getElementById("ed-emerg").value || 74),
       confirm_timeout_seconds: useConfirm ? 120 : null,
     };
+    if (minGuardRaw !== "") payload.min_fan_rpm_guard = Number(minGuardRaw);
+    if (maxGuardRaw !== "") payload.max_fan_rpm_guard = Number(maxGuardRaw);
+    if (iface === "redfish" && vendor === "dell") {
+      payload.redfish_control_mode = document.getElementById("ed-rf-mode")?.value || "read_only";
+      payload.redfish_profile_dwell_seconds = Math.max(60, Number(document.getElementById("ed-rf-dwell")?.value || 120));
+      payload.redfish_insecure_tls = Boolean(document.getElementById("ed-rf-insecure")?.checked);
+    }
     // Preservation rule: only send rack/u-slot/thermal-group/tags when editing in Enterprise mode.
     if (uiProfile === "enterprise") {
       const uPosRaw = (document.getElementById("ed-u-pos")?.value || "").trim();
@@ -6394,6 +6770,399 @@ html[data-ui-profile="standard"] .enterprise-only {
       box.innerHTML = `<span style="color:var(--ok)"><strong>Connected!</strong></span> ${esc(res.model || "Dell PowerEdge")} (${esc(res.idrac_firmware || "iDRAC")}) · ${res.fan_count} fans · Suggested: <code>${esc(res.recommended_monitor_only ? "monitor_only" : res.recommended_preset)}</code>`;
     } catch (err) {
       box.innerHTML = `<span style="color:var(--crit)"><strong>Blocked / Failed:</strong> ${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById("btn-ed-rotate-pw")?.addEventListener("click", async () => {
+    setSettingsError("");
+    if (!editingOriginalServer) return;
+    const srvName = editingOriginalServer.name;
+    const box = document.getElementById("ed-rotate-status");
+    const rootInput = document.getElementById("ed-rotate-root-pw");
+    const rootPw = rootInput ? rootInput.value : "";
+    const btn = document.getElementById("btn-ed-rotate-pw");
+    if (btn) btn.disabled = true;
+    if (box) {
+      box.classList.add("visible");
+      box.textContent = `Rotating dedicated IPMI password for '${srvName}' and running live SDR verification...`;
+    }
+    try {
+      const payload = { server: srvName };
+      if (rootPw) payload.root_password = rootPw;
+      const res = await apiJson("api/settings/servers/rotate-password", "POST", payload);
+      if (rootInput) rootInput.value = "";
+      if (res.settings) {
+        settingsCache = res.settings;
+        syncSettingsViewMeta(settingsCache);
+        renderSettingsServers();
+        const refreshed = (settingsCache.servers || []).find(s => s.name === srvName);
+        if (refreshed) editingOriginalServer = refreshed;
+      }
+      updateRotateBoxVisibility();
+      const rot = res.rotation || {};
+      if (box) {
+        box.classList.add("visible");
+        box.innerHTML = `<span style="color:var(--ok)"><strong>Rotated &amp; Verified!</strong></span> Dedicated user <code>${esc(rot.username || editingOriginalServer.idrac_username)}</code> (slot ${rot.slot || "?"}) updated atomically in <code>.secrets/</code> — live temperature poll verified.`;
+      }
+      document.getElementById("set-status").textContent = `Rotated IPMI password for '${srvName}' (live reload triggered).`;
+    } catch (err) {
+      if (rootInput) rootInput.value = "";
+      if (box) {
+        box.classList.add("visible");
+        box.innerHTML = `<span style="color:var(--crit)"><strong>Rotation failed:</strong> ${esc(err.message)}</span>`;
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // --- Admin Automated Fan Calibration Modal ---
+  const calModal = document.getElementById("calibrate-modal");
+  let calTargetServer = "";
+  let calPollTimer = null;
+  let calLatestStatus = null;
+
+  function stopCalPolling() {
+    if (calPollTimer) {
+      clearInterval(calPollTimer);
+      calPollTimer = null;
+    }
+  }
+
+  function closeCalModal() {
+    stopCalPolling();
+    closeModalEl(calModal);
+  }
+
+  function renderCalibrationSvg(status) {
+    const wrap = document.getElementById("cal-chart-wrap");
+    const host = document.getElementById("cal-chart-svg");
+    if (!wrap || !host) return;
+    const samples = (status && Array.isArray(status.samples)) ? status.samples : [];
+    if (!samples.length) {
+      wrap.style.display = "none";
+      host.innerHTML = "";
+      return;
+    }
+    wrap.style.display = "block";
+    const measuredW = Math.max(320, Math.round((wrap.clientWidth || 680) - 18));
+    const H = 195;
+    const padL = 52;
+    const padR = 52;
+    const padT = 16;
+    const padB = 30;
+    const plotW = Math.max(120, measuredW - padL - padR);
+    const plotH = H - padT - padB;
+
+    const duties = samples.map(s => Number(s.duty_pct));
+    const minD = Math.min(...duties, 10);
+    const maxD = Math.max(...duties, minD + 10);
+    const xFor = (d) => padL + ((d - minD) / Math.max(1, maxD - minD)) * plotW;
+
+    const maxRpm = Math.max(2000, ...samples.map(s => Number(s.max_rpm || s.avg_rpm || 0)));
+    const rpmTop = Math.ceil(maxRpm / 1000) * 1000;
+    const yRpm = (r) => padT + plotH - (Math.max(0, r) / Math.max(1, rpmTop)) * plotH;
+
+    const wattsPts = samples.filter(s => s.power_watts != null);
+    const hasWatts = wattsPts.length > 0;
+    const minW = hasWatts ? Math.floor((Math.min(...wattsPts.map(s => s.power_watts)) - 10) / 10) * 10 : 0;
+    const maxW = hasWatts ? Math.ceil((Math.max(...wattsPts.map(s => s.power_watts)) + 10) / 10) * 10 : 100;
+    const yW = (w) => padT + plotH - ((w - minW) / Math.max(10, maxW - minW)) * plotH;
+
+    let grid = "";
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + (plotH * i) / 4;
+      const rpmTick = Math.round(rpmTop * (1 - i / 4));
+      grid += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${padL + plotW}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="2,3" stroke-width="1"/>`;
+      grid += `<text x="${padL - 6}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">${rpmTick}</text>`;
+      if (hasWatts) {
+        const wTick = Math.round(maxW - ((maxW - minW) * i) / 4);
+        grid += `<text x="${padL + plotW + 6}" y="${(y + 4).toFixed(1)}" text-anchor="start" font-size="10" fill="var(--warn)" font-family="var(--font-mono)">${wTick}W</text>`;
+      }
+    }
+    for (const s of samples) {
+      const x = xFor(s.duty_pct);
+      grid += `<text x="${x.toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--text-muted)" font-family="var(--font-mono)">${s.duty_pct}%</text>`;
+    }
+
+    const rpmLine = samples.map((s, i) => `${i === 0 ? "M" : "L"}${xFor(s.duty_pct).toFixed(1)},${yRpm(s.avg_rpm).toFixed(1)}`).join(" ");
+    const rpmDots = samples.map(s => `<circle cx="${xFor(s.duty_pct).toFixed(1)}" cy="${yRpm(s.avg_rpm).toFixed(1)}" r="3.8" fill="var(--accent)"/>`).join("");
+
+    let wattsSvg = "";
+    if (hasWatts) {
+      const wPath = wattsPts.map((s, i) => `${i === 0 ? "M" : "L"}${xFor(s.duty_pct).toFixed(1)},${yW(s.power_watts).toFixed(1)}`).join(" ");
+      const wDots = wattsPts.map(s => `<circle cx="${xFor(s.duty_pct).toFixed(1)}" cy="${yW(s.power_watts).toFixed(1)}" r="3.5" fill="var(--warn)"/>`).join("");
+      wattsSvg = `<path d="${wPath}" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="4,3"/>${wDots}`;
+    }
+
+    let kneeSvg = "";
+    const knee = status && status.recommendations && status.recommendations.efficiency_knee;
+    if (knee) {
+      const kx = xFor(knee.duty_pct);
+      const ky = yRpm(knee.avg_rpm);
+      kneeSvg = `
+        <line x1="${kx.toFixed(1)}" y1="${padT}" x2="${kx.toFixed(1)}" y2="${padT + plotH}" stroke="var(--ok)" stroke-width="1.5" stroke-dasharray="3,3"/>
+        <circle cx="${kx.toFixed(1)}" cy="${ky.toFixed(1)}" r="7" fill="none" stroke="var(--ok)" stroke-width="2.2"/>
+      `;
+    }
+
+    host.innerHTML = `<svg class="chart-svg" width="${measuredW}" height="${H}" viewBox="0 0 ${measuredW} ${H}" role="img" aria-label="Calibration RPM and Watts vs Fan Duty">
+      ${grid}
+      ${kneeSvg}
+      <path d="${rpmLine}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>
+      ${rpmDots}
+      ${wattsSvg}
+    </svg>`;
+  }
+
+  function renderCalibrationStatus(status) {
+    calLatestStatus = status;
+    const badge = document.getElementById("cal-state-badge");
+    const startBtn = document.getElementById("btn-cal-start");
+    const cancelBtn = document.getElementById("btn-cal-cancel");
+    const progWrap = document.getElementById("cal-progress-wrap");
+    const progBar = document.getElementById("cal-progress-bar");
+    const progLbl = document.getElementById("cal-progress-label");
+    const progPct = document.getElementById("cal-progress-pct");
+    const alertEl = document.getElementById("cal-alert");
+    const kneeBox = document.getElementById("cal-knee-box");
+    const tblWrap = document.getElementById("cal-table-wrap");
+    const tblBody = document.getElementById("cal-table-body");
+    const recsBox = document.getElementById("cal-recs-box");
+    const guardsBadges = document.getElementById("cal-guards-badges");
+    const jsonOut = document.getElementById("cal-json-out");
+    const copyBtn = document.getElementById("btn-cal-copy-json");
+    const applyBtn = document.getElementById("btn-cal-apply");
+    const footSt = document.getElementById("cal-foot-status");
+
+    if (!status) {
+      if (badge) { badge.textContent = "READY"; badge.className = "badge badge-muted"; }
+      if (startBtn) startBtn.disabled = false;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      if (progWrap) progWrap.style.display = "none";
+      if (alertEl) alertEl.style.display = "none";
+      if (kneeBox) kneeBox.classList.remove("visible");
+      if (tblWrap) tblWrap.style.display = "none";
+      if (recsBox) recsBox.style.display = "none";
+      if (copyBtn) copyBtn.disabled = true;
+      if (applyBtn) applyBtn.disabled = true;
+      renderCalibrationSvg(null);
+      return;
+    }
+
+    const st = status.state || "idle";
+    const isRunning = st === "running";
+    if (badge) {
+      badge.textContent = st.toUpperCase() + (status.simulated ? " · DEMO" : "");
+      badge.className = st === "completed" ? "badge badge-ok" : (isRunning ? "badge badge-accent" : (st === "aborted" || st === "failed" ? "badge badge-crit" : "badge badge-warn"));
+    }
+    if (startBtn) startBtn.disabled = isRunning;
+    if (cancelBtn) cancelBtn.style.display = isRunning ? "inline-flex" : "none";
+
+    const total = Math.max(1, Number(status.total_steps || 1));
+    const doneCount = Array.isArray(status.samples) ? status.samples.length : 0;
+    const pct = st === "completed" ? 100 : Math.min(99, Math.round((doneCount / total) * 100));
+    if (progWrap) progWrap.style.display = "flex";
+    if (progBar) progBar.style.width = `${pct}%`;
+    if (progPct) progPct.textContent = `${pct}%`;
+    if (progLbl) {
+      if (isRunning) {
+        progLbl.textContent = `Step ${status.current_step_index || 1}/${total}: settling at ${status.current_duty_pct || "--"}% duty (abort ceiling ${fmtTemp(status.thermal_abort_c)})...`;
+      } else if (st === "completed") {
+        progLbl.textContent = `Completed ${doneCount}/${total} steps · restored ${status.restored_mode || "normal control"}`;
+      } else {
+        progLbl.textContent = `Stopped after ${doneCount}/${total} step(s) · restored ${status.restored_mode || "safety control"}`;
+      }
+    }
+
+    if (alertEl) {
+      if (status.abort_reason) {
+        alertEl.style.display = "flex";
+        alertEl.innerHTML = `<strong>${st === "cancelled" ? "CANCELLED" : "ABORTED"}:</strong> <span>${esc(status.abort_reason)}</span>`;
+      } else {
+        alertEl.style.display = "none";
+      }
+    }
+
+    renderCalibrationSvg(status);
+
+    const recs = status.recommendations || null;
+    const kneeDuty = recs && recs.efficiency_knee ? recs.efficiency_knee.duty_pct : null;
+    if (kneeBox) {
+      if (recs && recs.efficiency_knee) {
+        kneeBox.classList.add("visible");
+        kneeBox.innerHTML = `<strong>Efficiency Knee Detected:</strong> ${esc(recs.efficiency_knee.summary)}`;
+      } else {
+        kneeBox.classList.remove("visible");
+      }
+    }
+
+    const samples = Array.isArray(status.samples) ? status.samples : [];
+    if (tblWrap && tblBody) {
+      if (samples.length) {
+        tblWrap.style.display = "block";
+        tblBody.innerHTML = samples.map(s => {
+          const isKnee = kneeDuty != null && s.duty_pct === kneeDuty;
+          const dwTxt = s.watts_delta_vs_lowest == null ? "--" : (s.watts_delta_vs_lowest >= 0 ? `+${s.watts_delta_vs_lowest}W` : `${s.watts_delta_vs_lowest}W`);
+          return `<tr class="${isKnee ? "is-knee" : ""}">
+            <td>${s.duty_pct}%${isKnee ? ` <span class="badge badge-ok" style="font-size:0.65rem">KNEE</span>` : ""}</td>
+            <td>${s.min_rpm}</td>
+            <td>${s.avg_rpm}</td>
+            <td>${s.max_rpm}</td>
+            <td>${fmtTemp(s.cpu_temp_c)}</td>
+            <td>${s.inlet_temp_c != null ? fmtTemp(s.inlet_temp_c) : "--"}</td>
+            <td>${s.power_watts != null ? `${s.power_watts}W` : "--"}</td>
+            <td>${dwTxt}</td>
+          </tr>`;
+        }).join("");
+      } else {
+        tblWrap.style.display = "none";
+      }
+    }
+
+    if (recsBox) {
+      if (recs) {
+        recsBox.style.display = "flex";
+        if (guardsBadges) {
+          guardsBadges.innerHTML = `
+            <span class="badge badge-accent">min_fan_rpm_guard: ${recs.min_fan_rpm_guard}</span>
+            <span class="badge badge-accent">max_fan_rpm_guard: ${recs.max_fan_rpm_guard}</span>
+            <span class="badge badge-ok">${(recs.fan_curve || []).length} curve bands</span>
+          `;
+        }
+        if (jsonOut) jsonOut.value = recs.starter_config_json || "";
+        if (copyBtn) copyBtn.disabled = false;
+        if (applyBtn) applyBtn.disabled = isRunning;
+      } else {
+        recsBox.style.display = "none";
+        if (copyBtn) copyBtn.disabled = true;
+        if (applyBtn) applyBtn.disabled = true;
+      }
+    }
+
+    if (footSt && !isRunning && st === "completed") {
+      footSt.textContent = "Sweep finished cleanly — review knee & apply or copy JSON.";
+    }
+  }
+
+  async function pollCalibrationStatus() {
+    if (!calTargetServer) return;
+    try {
+      const res = await apiJson(`api/calibrate/status?server=${encodeURIComponent(calTargetServer)}`);
+      if (res.status) {
+        renderCalibrationStatus(res.status);
+        if (res.status.state !== "running") {
+          stopCalPolling();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function openCalibrationModal(serverName) {
+    calTargetServer = serverName;
+    calLatestStatus = null;
+    stopCalPolling();
+    const title = document.getElementById("cal-title");
+    if (title) title.textContent = `Automated Fan Calibration — ${serverName}`;
+    const footSt = document.getElementById("cal-foot-status");
+    if (footSt) footSt.textContent = "Ready to run safe stepped fan calibration.";
+    renderCalibrationStatus(null);
+    calModal.classList.add("open");
+    pollCalibrationStatus();
+  }
+
+  document.getElementById("btn-ed-calibrate")?.addEventListener("click", () => {
+    if (!editingOriginalServer || !editingOriginalServer.name) return;
+    openCalibrationModal(editingOriginalServer.name);
+  });
+  document.getElementById("btn-close-cal")?.addEventListener("click", closeCalModal);
+  document.getElementById("btn-close-cal-foot")?.addEventListener("click", closeCalModal);
+  calModal?.addEventListener("click", (e) => { if (e.target === calModal) closeCalModal(); });
+
+  document.getElementById("btn-cal-start")?.addEventListener("click", async () => {
+    if (!calTargetServer) return;
+    const alertEl = document.getElementById("cal-alert");
+    const footSt = document.getElementById("cal-foot-status");
+    if (alertEl) alertEl.style.display = "none";
+    const stepsCsv = (document.getElementById("cal-steps-input")?.value || "15,25,40,60,80").trim();
+    const settle = Math.max(5, Math.min(120, Number(document.getElementById("cal-settle-input")?.value || 20)));
+    if (footSt) footSt.textContent = "Starting calibration sweep...";
+    try {
+      const res = await apiJson("api/calibrate/start", "POST", {
+        server: calTargetServer,
+        steps: stepsCsv,
+        settle_seconds: settle,
+      });
+      renderCalibrationStatus(res.status);
+      stopCalPolling();
+      calPollTimer = setInterval(pollCalibrationStatus, 350);
+    } catch (err) {
+      if (alertEl) {
+        alertEl.style.display = "flex";
+        alertEl.innerHTML = `<strong>ERROR:</strong> <span>${esc(err.message)}</span>`;
+      }
+      if (footSt) footSt.textContent = "Failed to start calibration.";
+    }
+  });
+
+  document.getElementById("btn-cal-cancel")?.addEventListener("click", async () => {
+    if (!calTargetServer) return;
+    try {
+      await apiJson("api/calibrate/cancel", "POST", { server: calTargetServer });
+      document.getElementById("cal-foot-status").textContent = "Cancellation requested — restoring normal fan control...";
+      pollCalibrationStatus();
+    } catch (err) {
+      const alertEl = document.getElementById("cal-alert");
+      if (alertEl) {
+        alertEl.style.display = "flex";
+        alertEl.innerHTML = `<strong>ERROR:</strong> <span>${esc(err.message)}</span>`;
+      }
+    }
+  });
+
+  document.getElementById("btn-cal-copy-json")?.addEventListener("click", async () => {
+    const text = document.getElementById("cal-json-out")?.value || "";
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      document.getElementById("cal-foot-status").textContent = "Copied suggested guards & curve JSON to clipboard.";
+    } catch (_) {
+      document.getElementById("cal-foot-status").textContent = "Select and copy the JSON above.";
+    }
+  });
+
+  document.getElementById("btn-cal-apply")?.addEventListener("click", async () => {
+    if (!calLatestStatus || !calLatestStatus.recommendations || !editingOriginalServer) return;
+    const recs = calLatestStatus.recommendations;
+    const minEl = document.getElementById("ed-min-rpm-guard");
+    const maxEl = document.getElementById("ed-max-rpm-guard");
+    if (minEl) minEl.value = String(recs.min_fan_rpm_guard);
+    if (maxEl) maxEl.value = String(recs.max_fan_rpm_guard);
+    if (!settingsCache || !settingsCache.config_writable) {
+      document.getElementById("cal-foot-status").textContent = "Demo Mode: populated suggested RPM guards in editor (copy JSON or save in a writable deployment).";
+      return;
+    }
+    const payload = readEditorPayload();
+    payload.min_fan_rpm_guard = recs.min_fan_rpm_guard;
+    payload.max_fan_rpm_guard = recs.max_fan_rpm_guard;
+    payload.fan_curve = recs.fan_curve;
+    payload.preset = "";
+    try {
+      const res = await apiJson("api/settings/server", "PUT", payload);
+      settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
+      renderSettingsServers();
+      const refreshed = (settingsCache.servers || []).find(s => s.name === payload.name);
+      if (refreshed) editingOriginalServer = refreshed;
+      document.getElementById("cal-foot-status").textContent = "Applied suggested RPM guards & starter curve — live reload triggered.";
+      document.getElementById("set-status").textContent = `Applied calibration guards & curve to '${payload.name}'.`;
+      setTimeout(() => refreshAll(true), 500);
+    } catch (err) {
+      const alertEl = document.getElementById("cal-alert");
+      if (alertEl) {
+        alertEl.style.display = "flex";
+        alertEl.innerHTML = `<strong>SAVE FAILED:</strong> <span>${esc(err.message)}</span>`;
+      }
     }
   });
 
@@ -6554,7 +7323,8 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (modal.classList.contains("open")) closeModalEl(modal);
+    if (calModal && calModal.classList.contains("open")) closeCalModal();
+    else if (modal.classList.contains("open")) closeModalEl(modal);
     else if (sbModal.classList.contains("open")) closeModalEl(sbModal);
     else if (ovModal.classList.contains("open")) closeModalEl(ovModal);
     else if (guideModal && guideModal.classList.contains("open")) closeModalEl(guideModal);
@@ -6567,6 +7337,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     resizeTimer = setTimeout(() => {
       if (latestStatus) renderDashboard(latestStatus);
       if (sbModal.classList.contains("open")) refreshSandbox();
+      if (calModal && calModal.classList.contains("open") && calLatestStatus) renderCalibrationSvg(calLatestStatus);
     }, 120);
   });
 

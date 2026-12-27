@@ -10955,3 +10955,1179 @@ fn test_wave_c_rolling_baseline_compaction_guards_drift_detection_reset_and_unwr
     assert!(!mem_fallback.is_writable());
     assert_eq!(mem_fallback.day_count("fallback-srv"), 1);
 }
+
+// =============================================================================
+// Wave D Tests: Automated Fan Calibration, IPMI Password Rotation & External
+// Secret Hot-Reload, and Dell iDRAC9/10 Redfish Thermal Profile Control
+// =============================================================================
+
+#[test]
+fn test_wave_d_calibration_dell_progression_efficiency_knee_and_guards() {
+    use dell_multi_fan_controller::baseline::BaselineStore;
+    use dell_multi_fan_controller::calibrate::{
+        run_fan_calibration, CalibrationOptions, CalibrationState,
+    };
+
+    let mut srv = make_server();
+    srv.name = "r630-cal".to_string();
+    srv.emergency_threshold_c = 74;
+    srv.force_static_mode = true;
+
+    // Pre-flight (temp + fan), then 5 steps: each step does static-enable, static-pct, temp, fan, watts;
+    // then normal curve restore (static-enable, static-pct).
+    let fan_sdr = |rpm: u32| -> String {
+        format!(
+            "Fan1 | 30h | ok | 7.1 | {} RPM\nFan2 | 31h | ok | 7.1 | {} RPM\n",
+            rpm.saturating_sub(100),
+            rpm + 100
+        )
+    };
+    let watts_out = |w: u32| -> String { format!("Instantaneous power reading: {w} Watts\n") };
+
+    let mut outputs: Vec<String> = vec![SAMPLE_TEMP_SDR.to_string(), fan_sdr(3600)];
+    // Realistic cubic fan draw: flat through 40%, surges sharply at 60% & 80% -> knee at 40%!
+    let steps_data: &[(u8, u32, u32)] = &[
+        (15, 2400, 118),
+        (25, 3700, 121),
+        (40, 5800, 127),
+        (60, 9100, 155),
+        (80, 12400, 198),
+    ];
+    for &(_duty, rpm, watts) in steps_data {
+        outputs.push(String::new()); // 0x30 0x30 0x01 0x00
+        outputs.push(String::new()); // 0x30 0x30 0x02 0xff 0x..
+        outputs.push(SAMPLE_TEMP_SDR.to_string());
+        outputs.push(fan_sdr(rpm));
+        outputs.push(watts_out(watts));
+    }
+    // Restore static curve after completion (2 calls)
+    outputs.push(String::new());
+    outputs.push(String::new());
+
+    let output_refs: Vec<&str> = outputs.iter().map(String::as_str).collect();
+    let mock = MockIpmi::from_outputs(&output_refs);
+
+    let baseline = BaselineStore::open(None);
+    let cancel = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let opts = CalibrationOptions {
+        steps: vec![15, 25, 40, 60, 80],
+        settle_seconds: 5,
+        min_duty_floor: 10,
+    };
+
+    let mut progress_steps = Vec::new();
+    let status = run_fan_calibration(&mock, &srv, &opts, 20, &cancel, &stop, |st| {
+        progress_steps.push((st.state, st.samples.len()));
+    })
+    .unwrap();
+
+    assert_eq!(status.state, CalibrationState::Completed);
+    assert_eq!(status.samples.len(), 5);
+    assert_eq!(status.samples[0].watts_delta_vs_lowest, Some(0));
+    assert_eq!(status.samples[2].watts_delta_vs_lowest, Some(9));
+    assert_eq!(status.samples[4].watts_delta_vs_lowest, Some(80));
+    assert!(status
+        .restored_mode
+        .as_deref()
+        .unwrap_or("")
+        .contains("static-curve"));
+
+    let recs = status.recommendations.as_ref().unwrap();
+    let knee = recs.efficiency_knee.as_ref().unwrap();
+    assert_eq!(
+        knee.duty_pct, 40,
+        "expected acoustic/power knee at 40% before 60-80% power surge, got {:?}",
+        knee
+    );
+    assert!(recs.min_fan_rpm_guard >= 400 && recs.min_fan_rpm_guard < 2300);
+    assert!(recs.max_fan_rpm_guard >= 12500);
+    assert_eq!(recs.fan_curve.len(), 5);
+    assert!(recs.starter_config_json.contains("min_fan_rpm_guard"));
+    assert!(recs.starter_config_json.contains("max_fan_rpm_guard"));
+    assert!(recs.starter_config_json.contains("fan_curve"));
+
+    // Calibration never pollutes BaselineStore.
+    assert_eq!(baseline.day_count(&srv.name), 0);
+
+    // Verify Dell raw 0x30 0x30 commands were issued for each step.
+    let recorded = mock.recorded_args();
+    assert!(recorded
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x0f"]));
+    assert!(recorded
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x30", "0x02", "0xff", "0x50"]));
+    assert!(!progress_steps.is_empty());
+    assert!(status.to_cli_report().contains("Efficiency Knee:"));
+}
+
+#[test]
+fn test_wave_d_calibration_supermicro_mode_capture_and_stepping() {
+    use dell_multi_fan_controller::calibrate::{
+        run_fan_calibration, CalibrationOptions, CalibrationState,
+    };
+
+    let mut srv = make_server();
+    srv.name = "sm-x10-cal".to_string();
+    srv.bmc_vendor = BmcVendor::Supermicro;
+    srv.supermicro_zones = vec![0, 1];
+    srv.force_static_mode = false;
+    srv.emergency_threshold_c = 76;
+
+    let sm_temp =
+        "CPU Temp | 01h | ok | 3.1 | 48 degrees C\nSystem Temp | 02h | ok | 7.1 | 26 degrees C\n";
+    let sm_fan_low = "FAN1 | 30h | ok | 7.1 | 1800 RPM\nFANA | 31h | ok | 7.1 | 1900 RPM\n";
+    let sm_fan_hi = "FAN1 | 30h | ok | 7.1 | 4200 RPM\nFANA | 31h | ok | 7.1 | 4400 RPM\n";
+
+    // 1. read_supermicro_fan_mode -> 0x02 (Optimal)
+    // 2. pre-flight temp + fan
+    // 3. step 20%: read mode (02), set Full (01), zone 0 (0x14), zone 1 (0x14), temp, fan, dcmi (err)
+    // 4. step 50%: read mode (01 already Full!), zone 0 (0x32), zone 1 (0x32), temp, fan, dcmi (err)
+    // 5. restore static curve: read mode (01), zone 0, zone 1
+    let mock = MockIpmi::from_results(vec![
+        Ok(" 02\n"),
+        Ok(sm_temp),
+        Ok(sm_fan_low),
+        // Step 20%
+        Ok(" 02\n"),
+        Ok(""),
+        Ok(""),
+        Ok(""),
+        Ok(sm_temp),
+        Ok(sm_fan_low),
+        Err("dcmi unsupported"),
+        // Step 50%
+        Ok(" 01\n"),
+        Ok(""),
+        Ok(""),
+        Ok(sm_temp),
+        Ok(sm_fan_hi),
+        Err("dcmi unsupported"),
+        // Restore
+        Ok(" 01\n"),
+        Ok(""),
+        Ok(""),
+    ]);
+
+    let cancel = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let opts = CalibrationOptions {
+        steps: vec![20, 50],
+        settle_seconds: 1,
+        min_duty_floor: 10,
+    };
+
+    let status = run_fan_calibration(&mock, &srv, &opts, 20, &cancel, &stop, |_| {}).unwrap();
+    assert_eq!(status.state, CalibrationState::Completed);
+    assert_eq!(status.bmc_vendor, "supermicro");
+    assert_eq!(status.samples.len(), 2);
+
+    let calls = mock.recorded_args();
+    assert!(calls
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x14"]));
+    assert!(calls
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x32"]));
+}
+
+#[test]
+fn test_wave_d_calibration_abort_safety_thermal_stall_cancel_and_single_flight() {
+    use dell_multi_fan_controller::calibrate::{
+        run_fan_calibration, validate_calibration_target, CalibrationManager, CalibrationOptions,
+        CalibrationState,
+    };
+
+    // 1. Target & duty floor rejections
+    let mut mon_srv = make_server();
+    mon_srv.monitor_only = true;
+    assert!(validate_calibration_target(&mon_srv).is_err());
+
+    let mut gen_srv = make_server();
+    gen_srv.bmc_vendor = BmcVendor::Generic;
+    assert!(validate_calibration_target(&gen_srv).is_err());
+
+    let mut rf_srv = make_server();
+    rf_srv.ipmi_interface = IpmiInterface::Redfish;
+    assert!(validate_calibration_target(&rf_srv).is_err());
+
+    assert!(CalibrationOptions {
+        steps: vec![5, 25],
+        settle_seconds: 10,
+        min_duty_floor: 10,
+    }
+    .validate()
+    .is_err());
+
+    // Powered-off host rejected before any fan write
+    let mut srv = make_server();
+    srv.force_static_mode = false;
+    let off_mock = MockIpmi::from_outputs(&[POWERED_OFF_TEMP_SDR, "Chassis Power is off\n"]);
+    let cancel = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let opts = CalibrationOptions {
+        steps: vec![15, 30],
+        settle_seconds: 1,
+        min_duty_floor: 10,
+    };
+    let err = run_fan_calibration(&off_mock, &srv, &opts, 20, &cancel, &stop, |_| {}).unwrap_err();
+    assert!(err.contains("powered off"), "got: {err}");
+    assert!(
+        !off_mock
+            .recorded_args()
+            .iter()
+            .any(|a| a.first().map(String::as_str) == Some("raw")),
+        "powered-off host must receive 0 fan writes"
+    );
+
+    // 2. Thermal abort when cpu_temp_c >= emergency_threshold_c - 5 (72 - 5 = 67C)
+    let hot_sdr = "Temp | 0Eh | ok | 3.1 | 68 degrees C\n";
+    let thermal_mock = MockIpmi::from_outputs(&[
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        "", // static enable
+        "", // static 15%
+        hot_sdr,
+        SAMPLE_FAN_SDR,
+        "Instantaneous power reading: 140 Watts\n",
+        "", // emergency restore: dell dynamic 0x30 0x30 0x01 0x01
+    ]);
+    let st = run_fan_calibration(&thermal_mock, &srv, &opts, 20, &cancel, &stop, |_| {}).unwrap();
+    assert_eq!(st.state, CalibrationState::Aborted);
+    assert!(st
+        .abort_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Thermal safety abort"));
+    assert!(thermal_mock
+        .recorded_args()
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x30", "0x01", "0x01"]));
+
+    // 3. Fan stall (0 RPM) abort
+    let stall_fan_sdr = "Fan1 | 30h | ok | 7.1 | 0 RPM\nFan2 | 31h | ok | 7.1 | 3600 RPM\n";
+    let stall_mock = MockIpmi::from_outputs(&[
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        "",
+        "",
+        SAMPLE_TEMP_SDR,
+        stall_fan_sdr,
+        "Instantaneous power reading: 120 Watts\n",
+        "", // emergency dynamic restore
+    ]);
+    let st_stall =
+        run_fan_calibration(&stall_mock, &srv, &opts, 20, &cancel, &stop, |_| {}).unwrap();
+    assert_eq!(st_stall.state, CalibrationState::Aborted);
+    assert!(st_stall
+        .abort_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains("Fan stall/degraded abort"));
+    assert!(stall_mock
+        .recorded_args()
+        .iter()
+        .any(|a| a == &vec!["raw", "0x30", "0x30", "0x01", "0x01"]));
+
+    // 4. User cancel mid-sweep restores control immediately
+    let cancel_now = AtomicBool::new(true);
+    let cancel_mock = MockIpmi::from_outputs(&[
+        SAMPLE_TEMP_SDR,
+        SAMPLE_FAN_SDR,
+        "", // restore static enable
+        "", // restore static pct
+    ]);
+    let st_cancel =
+        run_fan_calibration(&cancel_mock, &srv, &opts, 20, &cancel_now, &stop, |_| {}).unwrap();
+    assert_eq!(st_cancel.state, CalibrationState::Cancelled);
+    assert_eq!(st_cancel.samples.len(), 0);
+
+    // 5. CalibrationManager single-flight lock pauses ONLY target host while sibling runs normally
+    let mgr = Arc::new(CalibrationManager::new());
+    let mut host_a = make_server();
+    host_a.name = "host-a".to_string();
+    let (slot_a, _) = mgr.start_job(&host_a, &opts, false).unwrap();
+    assert!(mgr.is_calibrating("host-a"));
+    assert!(!mgr.is_calibrating("host-b"));
+    assert!(
+        mgr.try_begin_normal_tick("host-a").is_none(),
+        "target host normal tick must pause during calibration"
+    );
+    assert!(
+        mgr.try_begin_normal_tick("host-b").is_some(),
+        "sibling host normal tick must NOT be blocked"
+    );
+    assert!(
+        mgr.start_job(&host_a, &opts, false).is_err(),
+        "duplicate calibration on same host must be rejected"
+    );
+    drop(slot_a);
+    assert!(!mgr.is_calibrating("host-a"));
+    assert!(mgr.try_begin_normal_tick("host-a").is_some());
+}
+
+#[test]
+fn test_wave_d_calibration_rbac_csrf_and_audit() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::Role;
+
+    let tmp = TempDir::new().unwrap();
+    let auth = Arc::new(AuthManager::with_options(
+        tmp.path(),
+        true,
+        1_000,
+        Some("tok".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let admin_sess = auth
+        .setup_admin(Some("tok"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-user", Role::Operator, "OpsPass#2026", true)
+        .unwrap();
+    auth.create_user("view-user", Role::Viewer, "ViewPass#2026", true)
+        .unwrap();
+    let (ops_sess, _) = auth
+        .login_user("192.0.2.50", Some("ops-user"), "OpsPass#2026", now)
+        .unwrap();
+    let (view_sess, _) = auth
+        .login_user("192.0.2.50", Some("view-user"), "ViewPass#2026", now)
+        .unwrap();
+
+    let srv = make_server();
+    let ctrl = ControllerConfig::default();
+    let tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), now, false);
+    let audit = Arc::new(AuditLogger::in_memory());
+    let mut ctx = WebContext::read_only(Arc::new(RwLock::new(tel)), Arc::new(vec![srv]), 20, true);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.audit = Some(Arc::clone(&audit));
+
+    let admin_cookie = format!("dmfc_session={admin_sess}");
+    let ops_cookie = format!("dmfc_session={ops_sess}");
+    let view_cookie = format!("dmfc_session={view_sess}");
+    let mock = MockIpmi::from_outputs(&[]);
+
+    // Unauthenticated -> 401
+    for (m, p, b) in [
+        (
+            "POST",
+            "/api/calibrate/start",
+            Some(r#"{"server":"test-server"}"#),
+        ),
+        ("GET", "/api/calibrate/status", None),
+        (
+            "POST",
+            "/api/calibrate/cancel",
+            Some(r#"{"server":"test-server"}"#),
+        ),
+    ] {
+        let resp = route_request_full(
+            m,
+            p,
+            HttpRequestMeta {
+                csrf_header: Some("1"),
+                peer_ip: Some("192.0.2.50"),
+                ..HttpRequestMeta::default()
+            },
+            b,
+            &ctx,
+            &mock,
+        );
+        assert_eq!(resp.status_code, 401, "expected 401 for unauth {m} {p}");
+    }
+
+    // Operator & Viewer -> 403 Forbidden on all 3 endpoints
+    for cookie in [&ops_cookie, &view_cookie] {
+        for (m, p, b) in [
+            (
+                "POST",
+                "/api/calibrate/start",
+                Some(r#"{"server":"test-server"}"#),
+            ),
+            ("GET", "/api/calibrate/status", None),
+            (
+                "POST",
+                "/api/calibrate/cancel",
+                Some(r#"{"server":"test-server"}"#),
+            ),
+        ] {
+            let resp = route_request_full(
+                m,
+                p,
+                HttpRequestMeta {
+                    cookie_header: Some(cookie),
+                    csrf_header: Some("1"),
+                    peer_ip: Some("192.0.2.50"),
+                    ..HttpRequestMeta::default()
+                },
+                b,
+                &ctx,
+                &mock,
+            );
+            assert_eq!(resp.status_code, 403, "expected 403 for non-admin {m} {p}");
+        }
+    }
+
+    // Missing CSRF on Admin POST -> 403
+    let no_csrf = route_request_full(
+        "POST",
+        "/api/calibrate/start",
+        HttpRequestMeta {
+            cookie_header: Some(&admin_cookie),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"test-server"}"#),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(no_csrf.status_code, 403);
+
+    // Admin with CSRF starts simulated calibration & records audit with actor + role
+    let start_ok = route_request_full(
+        "POST",
+        "/api/calibrate/start",
+        HttpRequestMeta {
+            cookie_header: Some(&admin_cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"test-server","steps":[15,40,80],"settle_seconds":10}"#),
+        &ctx,
+        &mock,
+    );
+    assert_eq!(start_ok.status_code, 200);
+
+    let status_ok = route_request_full(
+        "GET",
+        "/api/calibrate/status?server=test-server",
+        HttpRequestMeta {
+            cookie_header: Some(&admin_cookie),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &mock,
+    );
+    assert_eq!(status_ok.status_code, 200);
+
+    let entries = audit.recent(20);
+    assert!(entries.iter().any(|e| {
+        e.action == "calibrate.start"
+            && e.actor == "admin"
+            && e.role.as_deref() == Some("admin")
+            && e.target == "test-server"
+    }));
+}
+
+#[test]
+fn test_wave_d_rotate_password_verify_before_swap_root_refusal_encryption_and_rbac() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::{Role, ENCRYPTED_SECRET_PREFIX};
+    use dell_multi_fan_controller::ipmi::rotate_dedicated_idrac_password;
+
+    // 1. Refuses `root` username and refuses slot 1 or slot 2
+    let mut root_srv = make_server();
+    root_srv.idrac_username = "root".to_string();
+    let mock_empty = MockIpmi::from_outputs(&[]);
+    let err_root = rotate_dedicated_idrac_password(&mock_empty, &root_srv, None, 20).unwrap_err();
+    assert!(err_root.contains("root"), "got: {err_root}");
+
+    let mut slot2_srv = make_server();
+    slot2_srv.idrac_username = "dmfc-slot2".to_string();
+    let slot2_list = "ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit\n\
+                      1                    true    false      false      NO ACCESS\n\
+                      2   dmfc-slot2       true    true       true       ADMINISTRATOR\n";
+    let mock_slot2 = MockIpmi::from_outputs(&[slot2_list]);
+    let err_slot2 = rotate_dedicated_idrac_password(&mock_slot2, &slot2_srv, None, 20).unwrap_err();
+    assert!(err_slot2.contains("slot 2"), "got: {err_slot2}");
+
+    // 2. USER-privilege monitor_only account requires one-time root password
+    let mut user_srv = make_server();
+    user_srv.idrac_username = "dmfc-ro".to_string();
+    user_srv.monitor_only = true;
+    user_srv.ipmi_privilege_level = Some(IpmiPrivilegeLevel::User);
+    let err_no_root =
+        rotate_dedicated_idrac_password(&mock_empty, &user_srv, None, 20).unwrap_err();
+    assert!(err_no_root.contains("root password"), "got: {err_no_root}");
+
+    let user_list_ro = "ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit\n\
+                        2   root             true    true       true       ADMINISTRATOR\n\
+                        4   dmfc-ro          true    true       true       USER\n";
+    let mock_ro = MockIpmi::from_outputs(&[user_list_ro, "", SAMPLE_TEMP_SDR]);
+    let rotated_ro =
+        rotate_dedicated_idrac_password(&mock_ro, &user_srv, Some(("root", "OneTimeRoot!99")), 20)
+            .unwrap();
+    assert_eq!(rotated_ro.slot, 4);
+    assert!(rotated_ro.verified);
+    assert!(rotated_ro.used_root_credentials);
+    assert_eq!(rotated_ro.new_password.expose().len(), 20);
+
+    // 3. SettingsStore verify-before-swap + DMFC_MASTER_KEY encryption + zero .history/ snapshots + RBAC
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let master_key = "wave-d-master-secret-key-2026";
+    let store = Arc::new(SettingsStore::with_master_key(
+        cfg_path.clone(),
+        true,
+        Some(master_key.to_string()),
+    ));
+
+    // Seed initial server using write-only encrypted .secrets/compute-01
+    store
+        .save_server(&ServerUpsertRequest {
+            name: "compute-01".to_string(),
+            enabled: true,
+            idrac_host: "192.0.2.10".to_string(),
+            idrac_username: "dmfc-fanctrl".to_string(),
+            ipmi_privilege_level: Some("administrator".to_string()),
+            password_mode: Some("secret_file".to_string()),
+            password: Some("InitialSecret#1234".to_string()),
+            preset: Some("balanced-1u".to_string()),
+            ..ServerUpsertRequest::default()
+        })
+        .unwrap();
+
+    let secret_file = tmp.path().join(".secrets").join("compute-01");
+    let original_ciphertext = fs::read_to_string(&secret_file).unwrap();
+    assert!(original_ciphertext.starts_with(ENCRYPTED_SECRET_PREFIX));
+    let original_cfg_text = fs::read_to_string(&cfg_path).unwrap();
+    let history_before = store.list_history().len();
+
+    let user_list_admin = "ID  Name             Callin  Link Auth  IPMI Msg   Channel Priv Limit\n\
+                           2   root             true    true       true       ADMINISTRATOR\n\
+                           3   dmfc-fanctrl     true    true       true       ADMINISTRATOR\n";
+
+    // 3a. Verify-before-swap failure MUST NOT overwrite .secrets/compute-01!
+    let mock_verify_fail = MockIpmi::from_results(vec![
+        Ok(user_list_admin),
+        Ok(""),
+        Err("Unable to establish IPMI v2 session with new password"),
+    ]);
+    let fail_res = store.rotate_server_password(&mock_verify_fail, "compute-01", None, Some(15));
+    assert!(fail_res.is_err());
+    assert_eq!(
+        fs::read_to_string(&secret_file).unwrap(),
+        original_ciphertext,
+        "secret file MUST NOT be overwritten when live verification fails"
+    );
+
+    // 3b. Successful Admin HTTP rotation via POST /api/settings/servers/rotate-password
+    let auth = Arc::new(AuthManager::with_options(
+        tmp.path(),
+        true,
+        1_000,
+        Some("tok".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let admin_sess = auth
+        .setup_admin(Some("tok"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-rot", Role::Operator, "OpsPass#2026", true)
+        .unwrap();
+    let (ops_sess, _) = auth
+        .login_user("192.0.2.50", Some("ops-rot"), "OpsPass#2026", now)
+        .unwrap();
+    let audit = Arc::new(AuditLogger::in_memory());
+    let ctrl = ControllerConfig::default();
+    let tel = TelemetryState::new(&ctrl, &[], now, false);
+    let mut ctx =
+        WebContext::read_only(Arc::new(RwLock::new(tel)), Arc::new(Vec::new()), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::clone(&store));
+    ctx.audit = Some(Arc::clone(&audit));
+
+    // Operator -> 403 Forbidden
+    let ops_resp = route_request_full(
+        "POST",
+        "/api/settings/servers/rotate-password",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={ops_sess}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"compute-01"}"#),
+        &ctx,
+        &mock_empty,
+    );
+    assert_eq!(ops_resp.status_code, 403);
+
+    // Admin -> 200 OK, atomically swaps encrypted .secrets/compute-01, updates .meta.json, 0 new .history/
+    let mock_rot_ok = MockIpmi::from_outputs(&[user_list_admin, "", SAMPLE_TEMP_SDR]);
+    let admin_resp = route_request_full(
+        "POST",
+        "/api/settings/servers/rotate-password",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={admin_sess}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"compute-01"}"#),
+        &ctx,
+        &mock_rot_ok,
+    );
+    assert_eq!(admin_resp.status_code, 200);
+    let body_str = String::from_utf8_lossy(&admin_resp.body);
+    let new_ciphertext = fs::read_to_string(&secret_file).unwrap();
+    assert!(new_ciphertext.starts_with(ENCRYPTED_SECRET_PREFIX));
+    assert_ne!(new_ciphertext, original_ciphertext);
+    let new_plain = decrypt_secret_value(&new_ciphertext, Some(master_key)).unwrap();
+    assert_eq!(new_plain.len(), 20);
+    assert!(
+        !body_str.contains(&new_plain),
+        "HTTP response MUST NEVER echo rotated password"
+    );
+    // servers.json and .history/ must remain completely untouched for managed .secrets/ rotation!
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original_cfg_text);
+    assert_eq!(store.list_history().len(), history_before);
+
+    // .secrets/.meta.json populated and ServerSettingsView exposes password_age_days == Some(0)
+    let view = store.read_settings_view().unwrap();
+    assert_eq!(view.servers[0].password_age_days, Some(0));
+    assert!(view.servers[0].secret_rotated_at.is_some());
+
+    assert!(audit.recent(10).iter().any(|e| {
+        e.action == "settings.rotate_password"
+            && e.actor == "admin"
+            && e.role.as_deref() == Some("admin")
+            && e.result == "ok"
+    }));
+}
+
+#[test]
+fn test_wave_d_external_secret_file_hot_reload_without_history_or_commit_confirm() {
+    use dell_multi_fan_controller::settings::SecretFileWatchState;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let vault_dir = tmp.path().join("vault-secrets");
+    fs::create_dir_all(&vault_dir).unwrap();
+    let idrac_secret = vault_dir.join("idrac_pw");
+    let webhook_token = vault_dir.join("wh_token");
+    fs::write(&idrac_secret, "VaultPass-v1\n").unwrap();
+    fs::write(&webhook_token, "HookToken-v1\n").unwrap();
+
+    let cfg_json = json!({
+        "loop_interval_seconds": 30,
+        "config_watch_seconds": 15,
+        "webhooks": [{
+            "name": "ops",
+            "enabled": true,
+            "url": "https://198.51.100.10/notify",
+            "token_file": webhook_token.display().to_string()
+        }],
+        "servers": [{
+            "name": "vault-srv",
+            "enabled": true,
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "dmfc-fanctrl",
+            "idrac_password_file": idrac_secret.display().to_string(),
+            "preset": "balanced-1u"
+        }]
+    })
+    .to_string();
+    fs::write(&cfg_path, &cfg_json).unwrap();
+
+    let store = SettingsStore::new(cfg_path.clone(), true);
+    let mut watcher = SecretFileWatchState::capture_from_config_text(&cfg_json);
+    assert_eq!(watcher.watched_count(), 2);
+    assert!(watcher.detect_changes(&cfg_json).is_empty());
+
+    // Simulate external Vault Agent / K8s secret rotation on disk.
+    fs::write(&idrac_secret, "VaultPass-v2-Rotated!\n").unwrap();
+    let changed = watcher.detect_changes(&cfg_json);
+    assert_eq!(changed, vec![idrac_secret.clone()]);
+
+    // Reloading reads the new password without modifying servers.json, creating .history/, or tripping Commit-Confirmed.
+    let (_ctrl, servers) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(servers[0].idrac_password.expose(), "VaultPass-v2-Rotated!");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), cfg_json);
+    assert!(store.list_history().is_empty());
+    assert!(store.pending_confirm_state().is_none());
+}
+
+#[test]
+fn test_wave_d_standard_mode_save_preserves_redfish_and_rotation_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+    let store = SettingsStore::new(cfg_path.clone(), true);
+
+    // Create a Dell Redfish server with active Dell Thermal Profile + custom 180s dwell + rack metadata.
+    store
+        .save_server(&ServerUpsertRequest {
+            name: "idrac9-rf".to_string(),
+            enabled: true,
+            bmc_vendor: Some("dell".to_string()),
+            ipmi_interface: Some("redfish".to_string()),
+            redfish_control_mode: Some("dell_thermal_profile".to_string()),
+            redfish_profile_dwell_seconds: Some(180),
+            redfish_insecure_tls: Some(true),
+            idrac_host: "192.0.2.40".to_string(),
+            idrac_username: "dmfc-fanctrl".to_string(),
+            password_mode: Some("secret_file".to_string()),
+            password: Some("RedfishSecret#2026".to_string()),
+            emergency_threshold_c: Some(76),
+            rack: Some("Rack-A".to_string()),
+            u_position: Some(12),
+            ..ServerUpsertRequest::default()
+        })
+        .unwrap();
+
+    // Stamp a historical rotation timestamp into .secrets/.meta.json (e.g. 30 days ago).
+    let meta_path = tmp.path().join(".secrets").join(".meta.json");
+    let old_rotated_at = "2026-11-26T12:00:00Z";
+    fs::write(
+        &meta_path,
+        json!({
+            "idrac9-rf": {
+                "rotated_at": old_rotated_at,
+                "rotated_epoch": 1_760_000_000.0
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Save in Standard mode: omits redfish_control_mode, redfish_profile_dwell_seconds, rack, tags; keeps password.
+    let updated_view = store
+        .save_server(&ServerUpsertRequest {
+            original_name: Some("idrac9-rf".to_string()),
+            name: "idrac9-rf".to_string(),
+            enabled: true,
+            idrac_host: "192.0.2.40".to_string(),
+            idrac_username: "dmfc-fanctrl".to_string(),
+            password_mode: Some("keep".to_string()),
+            emergency_threshold_c: Some(78),
+            ..ServerUpsertRequest::default()
+        })
+        .unwrap();
+
+    let srv_view = &updated_view.servers[0];
+    assert_eq!(srv_view.ipmi_interface, "redfish");
+    assert_eq!(srv_view.redfish_control_mode, "dell_thermal_profile");
+    assert_eq!(srv_view.redfish_profile_dwell_seconds, 180);
+    assert!(!srv_view.monitor_only);
+    assert_eq!(srv_view.emergency_threshold_c, 78);
+    assert_eq!(srv_view.rack.as_deref(), Some("Rack-A"));
+    assert_eq!(srv_view.u_position, Some(12));
+    assert_eq!(srv_view.secret_rotated_at.as_deref(), Some(old_rotated_at));
+}
+
+#[test]
+fn test_wave_d_redfish_config_validation_invariants() {
+    use dell_multi_fan_controller::config::RedfishControlMode;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("servers.json");
+
+    // 1. Unspecified Redfish host defaults to read_only + monitor_only: true
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "rf-default",
+                "ipmi_interface": "redfish",
+                "idrac_host": "192.0.2.30",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_, srvs) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert!(srvs[0].monitor_only);
+    assert_eq!(srvs[0].redfish_control_mode, RedfishControlMode::ReadOnly);
+    assert_eq!(srvs[0].redfish_profile_dwell_seconds, 120);
+
+    // 2. Reject dell_thermal_profile on non-Dell vendor
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "rf-sm",
+                "bmc_vendor": "supermicro",
+                "ipmi_interface": "redfish",
+                "redfish_control_mode": "dell_thermal_profile",
+                "idrac_host": "192.0.2.31",
+                "idrac_username": "admin",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(load_config_with_env(&cfg_path, |_| None).is_err());
+
+    // 3. Reject dell_thermal_profile on lanplus interface
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "lanplus-bad",
+                "bmc_vendor": "dell",
+                "ipmi_interface": "lanplus",
+                "redfish_control_mode": "dell_thermal_profile",
+                "idrac_host": "192.0.2.32",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(load_config_with_env(&cfg_path, |_| None).is_err());
+
+    // 4. Reject dell_thermal_profile with monitor_only: true
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "rf-mon-bad",
+                "bmc_vendor": "dell",
+                "ipmi_interface": "redfish",
+                "monitor_only": true,
+                "redfish_control_mode": "dell_thermal_profile",
+                "idrac_host": "192.0.2.33",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(load_config_with_env(&cfg_path, |_| None).is_err());
+
+    // 5. Reject redfish_profile_dwell_seconds < 60
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "rf-dwell-bad",
+                "bmc_vendor": "dell",
+                "ipmi_interface": "redfish",
+                "redfish_control_mode": "dell_thermal_profile",
+                "redfish_profile_dwell_seconds": 30,
+                "idrac_host": "192.0.2.34",
+                "idrac_username": "root",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(load_config_with_env(&cfg_path, |_| None).is_err());
+
+    // 6. Accept valid Dell Redfish dell_thermal_profile
+    fs::write(
+        &cfg_path,
+        json!({
+            "servers": [{
+                "name": "rf-dell-ok",
+                "bmc_vendor": "dell",
+                "ipmi_interface": "redfish",
+                "redfish_control_mode": "dell_thermal_profile",
+                "redfish_profile_dwell_seconds": 90,
+                "idrac_host": "192.0.2.35",
+                "idrac_username": "dmfc-fanctrl",
+                "idrac_password": "pw"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_, ok_srvs) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert!(!ok_srvs[0].monitor_only);
+    assert!(ok_srvs[0].is_dell_redfish_profile_control());
+    assert_eq!(ok_srvs[0].redfish_profile_dwell_seconds, 90);
+}
+
+#[test]
+fn test_wave_d_redfish_patch_stdin_config_and_mock_runner_dwell_soundcap_emergency_shutdown() {
+    use dell_multi_fan_controller::config::RedfishControlMode;
+    use dell_multi_fan_controller::controller::{
+        apply_shutdown_safety_parallel_with_redfish, control_server_coordinated_with_redfish,
+    };
+    use dell_multi_fan_controller::redfish::{
+        build_curl_redfish_patch_stdin_config, DellFanSpeedOffset, DellThermalProfile,
+        RedfishRunner, DELL_FAN_SPEED_OFFSET_ATTR, DELL_REDFISH_IDRAC_ATTRIBUTES_PATH,
+        DELL_THERMAL_PROFILE_ATTR,
+    };
+
+    // 1. Verify curl --config - PATCH stdin config keeps URL, creds, and JSON body strictly over stdin.
+    let patch_cfg = build_curl_redfish_patch_stdin_config(
+        "https://192.0.2.50/redfish/v1/Managers/iDRAC.Embedded.1/Attributes",
+        "dmfc-fanctrl",
+        "Sec\"ret\\Pw!",
+        r#"{"Attributes":{"ThermalSettings.1.ThermalProfile":"MinimumPower"}}"#,
+        15,
+        true,
+    );
+    assert!(patch_cfg.contains("request = \"PATCH\"\n"));
+    assert!(patch_cfg.contains("header = \"Content-Type: application/json\"\n"));
+    assert!(patch_cfg.contains("user = \"dmfc-fanctrl:Sec\\\"ret\\\\Pw!\"\n"));
+    assert!(patch_cfg.contains("insecure\n"));
+    assert!(patch_cfg.contains("ThermalSettings.1.ThermalProfile"));
+
+    // 2. Mock RedfishRunner verifying startup capture, dwell protection, SoundCap fallback,
+    //    immediate emergency MaximumPerformance, and shutdown initial-profile restore.
+    struct MockRedfish {
+        cpu_temp: Mutex<i32>,
+        reject_soundcap: AtomicBool,
+        patches: Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl RedfishRunner for MockRedfish {
+        fn get_json(
+            &self,
+            _server: &ServerConfig,
+            path: &str,
+            _timeout_seconds: u64,
+        ) -> Result<serde_json::Value, String> {
+            if path == "/redfish/v1/Chassis" {
+                return Ok(
+                    json!({"Members": [{"@odata.id": "/redfish/v1/Chassis/System.Embedded.1"}]}),
+                );
+            }
+            if path.ends_with("/Thermal") {
+                let t = *self.cpu_temp.lock().unwrap();
+                return Ok(json!({
+                    "Temperatures": [
+                        {"Name": "System Board Inlet Temp", "ReadingCelsius": 23, "Status": {"State": "Enabled"}},
+                        {"Name": "CPU1 Temp", "ReadingCelsius": t, "PhysicalContext": "CPU", "Status": {"State": "Enabled"}}
+                    ],
+                    "Fans": [
+                        {"Name": "Fan1", "Reading": 4200, "ReadingUnits": "RPM", "Status": {"State": "Enabled", "Health": "OK"}}
+                    ]
+                }));
+            }
+            if path == DELL_REDFISH_IDRAC_ATTRIBUTES_PATH {
+                return Ok(json!({
+                    "Attributes": {
+                        "ThermalSettings.1.ThermalProfile": "Default",
+                        "ThermalSettings.1.FanSpeedOffset": "Off"
+                    }
+                }));
+            }
+            Ok(json!({}))
+        }
+
+        fn patch_json(
+            &self,
+            _server: &ServerConfig,
+            path: &str,
+            body: &serde_json::Value,
+            _timeout_seconds: u64,
+        ) -> Result<serde_json::Value, String> {
+            self.patches
+                .lock()
+                .unwrap()
+                .push((path.to_string(), body.clone()));
+            let prof = body
+                .get("Attributes")
+                .and_then(|a| a.get(DELL_THERMAL_PROFILE_ATTR))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if prof == "SoundCap" && self.reject_soundcap.load(Ordering::SeqCst) {
+                return Err("Redfish PATCH failed: PropertyValueNotInList SoundCap".to_string());
+            }
+            Ok(json!({}))
+        }
+    }
+
+    let rf_mock = MockRedfish {
+        cpu_temp: Mutex::new(42),
+        reject_soundcap: AtomicBool::new(true),
+        patches: Mutex::new(Vec::new()),
+    };
+    let ipmi_mock = MockIpmi::from_outputs(&[]);
+    let mut logger = DebugLogger::new(None);
+    let ov_store = OverrideStore::new();
+
+    let srv = ServerConfig {
+        name: "r740-idrac9-rf".to_string(),
+        enabled: true,
+        monitor_only: false,
+        bmc_vendor: BmcVendor::Dell,
+        ipmi_interface: IpmiInterface::Redfish,
+        redfish_control_mode: RedfishControlMode::DellThermalProfile,
+        redfish_profile_dwell_seconds: 120,
+        idrac_host: "192.0.2.50".to_string(),
+        idrac_username: "dmfc-fanctrl".to_string(),
+        idrac_password: SecretString::new("pw"),
+        emergency_threshold_c: 76,
+        fan_curve: vec![
+            FanBand {
+                temp_gte_c: 0,
+                fan_pct: 15,
+            },
+            FanBand {
+                temp_gte_c: 55,
+                fan_pct: 45,
+            },
+            FanBand {
+                temp_gte_c: 68,
+                fan_pct: 70,
+            },
+        ],
+        ..ServerConfig::default()
+    };
+
+    // Tick 1 (t=1000, CPU=42C): captures initial Default/Off, switches to MinimumPower/Off.
+    let st0 = initial_state(&srv);
+    let (st1, snap1) = control_server_coordinated_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        Some(&ov_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap1.mode, "redfish-profile");
+    assert_eq!(
+        st1.redfish_initial_profile,
+        Some(DellThermalProfile::Default)
+    );
+    assert_eq!(st1.redfish_initial_offset, Some(DellFanSpeedOffset::Off));
+    assert_eq!(
+        st1.redfish_current_profile,
+        Some(DellThermalProfile::MinimumPower)
+    );
+    assert_eq!(rf_mock.patches.lock().unwrap().len(), 1);
+    assert_eq!(
+        ipmi_mock.recorded_args().len(),
+        0,
+        "Redfish host must make 0 ipmitool calls"
+    );
+
+    // Tick 2 (t=1030, CPU=60C): within 120s dwell -> MUST hold MinimumPower with 0 new PATCH calls!
+    *rf_mock.cpu_temp.lock().unwrap() = 60;
+    let (st2, snap2) = control_server_coordinated_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        &srv,
+        &st1,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        Some(&ov_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap2.reason, "redfish-profile-dwell-hold");
+    assert_eq!(
+        st2.redfish_current_profile,
+        Some(DellThermalProfile::MinimumPower)
+    );
+    assert_eq!(rf_mock.patches.lock().unwrap().len(), 1);
+
+    // Tick 3 (t=1130, CPU=60C): dwell elapsed -> PATCHes Default + Low offset.
+    let (st3, snap3) = control_server_coordinated_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        &srv,
+        &st2,
+        20,
+        &mut logger,
+        1130.0,
+        None,
+        Some(&ov_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap3.redfish_profile.as_deref(), Some("Default"));
+    assert_eq!(snap3.redfish_fan_speed_offset.as_deref(), Some("Low"));
+    assert_eq!(rf_mock.patches.lock().unwrap().len(), 2);
+
+    // Tick 4 (t=1300, Quiet override): requests SoundCap -> rejected -> gracefully falls back to Default!
+    ov_store.set(&srv.name, OverrideMode::Quiet, 1800, 1290.0, "test");
+    let (st4, snap4) = control_server_coordinated_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        &srv,
+        &st3,
+        20,
+        &mut logger,
+        1300.0,
+        None,
+        Some(&ov_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(st4.redfish_soundcap_unsupported);
+    assert_eq!(
+        st4.redfish_current_profile,
+        Some(DellThermalProfile::Default)
+    );
+    assert!(snap4.reason.contains("soundcap-fallback"));
+    assert_eq!(rf_mock.patches.lock().unwrap().len(), 4); // SoundCap attempt + Default fallback
+
+    // Tick 5 (t=1310, CPU=78C emergency): ONLY 10s after last PATCH, emergency bypasses dwell immediately -> MaximumPerformance!
+    *rf_mock.cpu_temp.lock().unwrap() = 78;
+    let (st5, snap5) = control_server_coordinated_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        &srv,
+        &st4,
+        20,
+        &mut logger,
+        1310.0,
+        None,
+        Some(&ov_store),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        st5.redfish_current_profile,
+        Some(DellThermalProfile::MaximumPerformance)
+    );
+    assert!(snap5
+        .reason
+        .contains("redfish-emergency:MaximumPerformance"));
+    assert_eq!(rf_mock.patches.lock().unwrap().len(), 5);
+
+    // Tick 6 (Graceful shutdown): restores captured startup profile (Default + Off)!
+    let mut live_states = HashMap::new();
+    live_states.insert(srv.name.clone(), st5);
+    apply_shutdown_safety_parallel_with_redfish(
+        &ipmi_mock,
+        &rf_mock,
+        std::slice::from_ref(&srv),
+        &live_states,
+        20,
+    );
+    let patches = rf_mock.patches.lock().unwrap();
+    assert_eq!(patches.len(), 6);
+    let (last_path, last_body) = patches.last().unwrap();
+    assert_eq!(last_path, DELL_REDFISH_IDRAC_ATTRIBUTES_PATH);
+    assert_eq!(
+        last_body["Attributes"][DELL_THERMAL_PROFILE_ATTR],
+        "Default"
+    );
+    assert_eq!(last_body["Attributes"][DELL_FAN_SPEED_OFFSET_ATTR], "Off");
+}
