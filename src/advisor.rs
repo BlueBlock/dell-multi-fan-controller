@@ -9,7 +9,7 @@
 //!   transition counts, direction reversals, and average fan duty %.
 
 use crate::config::{ControlStrategy, FanBand, ServerConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 pub const MIN_ADVISOR_SAMPLES: usize = 20;
@@ -295,7 +295,7 @@ pub struct ThermalHealthSample {
 }
 
 /// Conservative, informational thermal maintenance hint (never treated as an alarm).
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThermalHealthHint {
     pub code: String,
     pub title: String,

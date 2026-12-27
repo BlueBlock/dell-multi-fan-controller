@@ -1,12 +1,14 @@
 use dell_multi_fan_controller::audit::AuditLogger;
 use dell_multi_fan_controller::auth::AuthManager;
+use dell_multi_fan_controller::baseline::BaselineStore;
 use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, mqtt_config_from_env, BmcVendor, ControllerConfig,
-    FanBand, HaRole, MqttConfig, SecretString, ServerConfig,
+    FanBand, HaRole, MqttConfig, SecretString, ServerConfig, ThermalGroupsConfig,
 };
 use dell_multi_fan_controller::controller::{
-    apply_shutdown_safety_parallel, control_server_full, initial_state, log_line,
-    mark_state_for_reinit, timestamp_now, DebugLogger, ServerState,
+    apply_shutdown_safety_parallel, control_server_coordinated, initial_state, log_line,
+    mark_state_for_reinit, timestamp_now, DebugLogger, GroupPrecoolRequest, ServerState,
+    ThermalGroupCoordinator,
 };
 use dell_multi_fan_controller::external::{spawn_http_sensor_poller, ExternalTempStore};
 use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
@@ -581,18 +583,31 @@ fn run_log_summary(log_path: &Path, config_path: Option<&Path>) -> ExitCode {
         }
     };
 
-    let servers = match config_path {
+    let (ctrl_opt, servers) = match config_path {
         Some(cfg) => match load_config_metadata_only(cfg) {
-            Ok((_ctrl, servers)) => Some(servers),
+            Ok((ctrl, servers)) => (Some(ctrl), Some(servers)),
             Err(err) => {
                 eprintln!("Warning: unable to load curve profiles from config: {err}");
-                None
+                (None, None)
             }
         },
-        None => None,
+        None => (None, None),
     };
 
-    print!("{}", summary.to_markdown(servers.as_deref()));
+    let baseline_drift = BaselineStore::open_sibling_for_log(log_path)
+        .or_else(|| {
+            ctrl_opt
+                .as_ref()
+                .map(|c| c.effective_baselines_path())
+                .filter(|p| p.is_file())
+                .map(|p| BaselineStore::open(Some(p)))
+        })
+        .map(|bs| bs.evaluate_all(now_epoch_seconds()));
+
+    print!(
+        "{}",
+        summary.to_markdown_with_drift(servers.as_deref(), baseline_drift.as_ref())
+    );
     eprintln!(
         "\nSummary complete ({} host(s), {} events). Please review before sharing publicly.",
         summary.host_count(),
@@ -931,6 +946,9 @@ fn main() -> ExitCode {
             .collect(),
     ));
     let live_loop_interval_secs = Arc::new(AtomicU64::new(controller_config.loop_interval_seconds));
+    let live_thermal_groups = Arc::new(RwLock::new(controller_config.thermal_groups.clone()));
+    let group_coordinator = ThermalGroupCoordinator::new();
+    let baseline_store = BaselineStore::open(Some(controller_config.effective_baselines_path()));
     let external_store = ExternalTempStore::new();
     let override_store = OverrideStore::new();
 
@@ -1013,6 +1031,7 @@ fn main() -> ExitCode {
         web_ctx.control_token = controller_config.web_ui_control_token.clone();
         web_ctx.override_store = Some(override_store.clone());
         web_ctx.override_ttl_minutes = controller_config.override_ttl_minutes;
+        web_ctx.baseline_store = Some(baseline_store.clone());
         web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
         web_ctx.auth = Some(Arc::clone(&auth_manager));
         web_ctx.web_auth_config = Arc::clone(&web_auth_config);
@@ -1099,6 +1118,9 @@ fn main() -> ExitCode {
             &enabled_servers,
             &live_configs,
             &live_loop_interval_secs,
+            &live_thermal_groups,
+            &group_coordinator,
+            &baseline_store,
             &states,
             &debug_logger,
             &telemetry_store,
@@ -1143,6 +1165,8 @@ fn main() -> ExitCode {
                     &mut last_config_text,
                     &live_configs,
                     &live_loop_interval_secs,
+                    &live_thermal_groups,
+                    &baseline_store,
                     &telemetry_store,
                     &webhook_dispatcher,
                     &syslog_sender,
@@ -1161,6 +1185,9 @@ fn main() -> ExitCode {
                         &live_server_list,
                         &live_configs,
                         &live_loop_interval_secs,
+                        &live_thermal_groups,
+                        &group_coordinator,
+                        &baseline_store,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1226,6 +1253,9 @@ fn main() -> ExitCode {
                         &enabled_servers,
                         &live_configs,
                         &live_loop_interval_secs,
+                        &live_thermal_groups,
+                        &group_coordinator,
+                        &baseline_store,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1320,6 +1350,8 @@ fn main() -> ExitCode {
                     &mut last_config_text,
                     &live_configs,
                     &live_loop_interval_secs,
+                    &live_thermal_groups,
+                    &baseline_store,
                     &telemetry_store,
                     &webhook_dispatcher,
                     &syslog_sender,
@@ -1338,6 +1370,9 @@ fn main() -> ExitCode {
                         &live_server_list,
                         &live_configs,
                         &live_loop_interval_secs,
+                        &live_thermal_groups,
+                        &group_coordinator,
+                        &baseline_store,
                         &states,
                         &debug_logger,
                         &telemetry_store,
@@ -1369,6 +1404,7 @@ fn main() -> ExitCode {
     if let Some(workers) = active_workers.take() {
         workers.stop_and_join(true);
     }
+    baseline_store.flush_now(now_epoch_seconds());
 
     if was_actively_controlling {
         let final_states = states.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1505,6 +1541,8 @@ fn try_hot_reload_config(
     last_config_text: &mut String,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
     live_loop_interval_secs: &Arc<AtomicU64>,
+    live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
+    baseline_store: &BaselineStore,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
     syslog_sender: &SyslogSender,
@@ -1533,6 +1571,10 @@ fn try_hot_reload_config(
             }
 
             live_loop_interval_secs.store(new_ctrl.loop_interval_seconds, Ordering::SeqCst);
+            if let Ok(mut tg) = live_thermal_groups.write() {
+                *tg = new_ctrl.thermal_groups.clone();
+            }
+            baseline_store.update_path(Some(new_ctrl.effective_baselines_path()));
             if let Some(ref wh) = webhook_dispatcher {
                 wh.update_targets(new_ctrl.webhooks.clone());
             }
@@ -1639,6 +1681,9 @@ fn apply_live_server_list_reload(
     live_server_list: &Arc<RwLock<Vec<ServerConfig>>>,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
     live_loop_interval_secs: &Arc<AtomicU64>,
+    live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
+    group_coordinator: &ThermalGroupCoordinator,
+    baseline_store: &BaselineStore,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
@@ -1694,6 +1739,9 @@ fn apply_live_server_list_reload(
             enabled_servers,
             live_configs,
             live_loop_interval_secs,
+            live_thermal_groups,
+            group_coordinator,
+            baseline_store,
             states,
             debug_logger,
             telemetry_store,
@@ -1742,6 +1790,9 @@ fn spawn_active_workers(
     enabled_servers: &Arc<Vec<ServerConfig>>,
     live_configs: &Arc<RwLock<HashMap<String, ServerConfig>>>,
     live_loop_interval_secs: &Arc<AtomicU64>,
+    live_thermal_groups: &Arc<RwLock<ThermalGroupsConfig>>,
+    group_coordinator: &ThermalGroupCoordinator,
+    baseline_store: &BaselineStore,
     states: &Arc<Mutex<HashMap<String, ServerState>>>,
     debug_logger: &Arc<Mutex<DebugLogger>>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
@@ -1805,6 +1856,9 @@ fn spawn_active_workers(
         let logger = Arc::clone(debug_logger);
         let shared_configs = Arc::clone(live_configs);
         let shared_loop_secs = Arc::clone(live_loop_interval_secs);
+        let shared_tg_cfg = Arc::clone(live_thermal_groups);
+        let grp_coord = group_coordinator.clone();
+        let bl_store = baseline_store.clone();
         let shared_states = Arc::clone(states);
         let telemetry = telemetry_store.clone();
         let mqtt_pub = mqtt_publisher.clone();
@@ -1821,6 +1875,8 @@ fn spawn_active_workers(
             let mut consecutive_errors: u32 = 0;
             let mut in_emergency = false;
             let mut in_failed_fan = false;
+            let mut active_drift_codes: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             let mut stale_ext_since: HashMap<String, Instant> = HashMap::new();
             let mut stale_ext_alerted: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
@@ -1839,9 +1895,30 @@ fn spawn_active_workers(
                     .unwrap_or_else(|| initial_server.clone());
                 let host_timeout = server.effective_timeout(default_timeout);
 
+                let peer_precool: Option<GroupPrecoolRequest> =
+                    if let Some(group_name) = server.effective_thermal_group() {
+                        let boost_pct = shared_tg_cfg
+                            .read()
+                            .map(|tg| tg.boost_pct_for_group(group_name))
+                            .unwrap_or(0);
+                        if boost_pct > 0 {
+                            grp_coord.peer_in_emergency(group_name, &server_name).map(
+                                |(grp, peer_host)| GroupPrecoolRequest {
+                                    group: grp,
+                                    peer_host,
+                                    boost_pct,
+                                },
+                            )
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                 let now = now_epoch_seconds();
                 let mut tmp_logger = DebugLogger::buffered();
-                let cycle_res = control_server_full(
+                let cycle_res = control_server_coordinated(
                     runner.as_ref(),
                     &server,
                     &local_state,
@@ -1851,6 +1928,7 @@ fn spawn_active_workers(
                     Some(&ext_store),
                     Some(&ov_store),
                     None,
+                    peer_precool.as_ref(),
                 );
 
                 if stop.load(Ordering::SeqCst) {
@@ -1913,6 +1991,11 @@ fn spawn_active_workers(
                         let now_emerg = (snapshot.mode == "dell-dynamic"
                             && snapshot.reason != "override-dell-auto")
                             || snapshot.reason.contains("emergency");
+                        if let Some(group_name) = server.effective_thermal_group() {
+                            grp_coord.report_emergency(group_name, &server_name, now_emerg);
+                        } else {
+                            grp_coord.clear_server(&server_name);
+                        }
                         if now_emerg && !in_emergency {
                             in_emergency = true;
                             if let Some(ref wh) = webhooks {
@@ -2044,11 +2127,68 @@ fn spawn_active_workers(
                                 server.emergency_threshold_c,
                             );
                         }
+                        let drift_hints = if snapshot.mode != "skip" && snapshot.mode != "error" {
+                            let static_pct = if snapshot.mode == "static" {
+                                Some(snapshot.fan_pct)
+                            } else {
+                                None
+                            };
+                            bl_store.record_sample(
+                                &server_name,
+                                now,
+                                static_pct,
+                                &snapshot.fans,
+                                snapshot.cpu_temp_c,
+                                snapshot.inlet_temp_c,
+                                snapshot.power_watts,
+                            )
+                        } else {
+                            bl_store.evaluate_host(&server_name, now)
+                        };
+                        let next_drift_codes: std::collections::HashSet<String> =
+                            drift_hints.iter().map(|h| h.code.clone()).collect();
+                        let newly_drifting: Vec<_> = drift_hints
+                            .iter()
+                            .filter(|h| !active_drift_codes.contains(&h.code))
+                            .collect();
+                        if !newly_drifting.is_empty() {
+                            if let Some(ref wh) = webhooks {
+                                let titles: Vec<&str> =
+                                    newly_drifting.iter().map(|h| h.title.as_str()).collect();
+                                let msgs: Vec<&str> =
+                                    newly_drifting.iter().map(|h| h.message.as_str()).collect();
+                                wh.send(AlertEvent {
+                                    event_key: "baseline_drift".to_string(),
+                                    level: "warn".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!(
+                                        "[{server_name}] Hardware Baseline Drift: {}",
+                                        titles.join("; ")
+                                    ),
+                                    message: msgs.join(" "),
+                                    bypass_cooldown: false,
+                                });
+                            }
+                        } else if !active_drift_codes.is_empty() && next_drift_codes.is_empty() {
+                            if let Some(ref wh) = webhooks {
+                                wh.send(AlertEvent {
+                                    event_key: "baseline_drift".to_string(),
+                                    level: "info".to_string(),
+                                    server: server_name.clone(),
+                                    title: format!("[{server_name}] Baseline Drift Cleared"),
+                                    message: "30-day rolling baseline drift hint cleared or baseline reset.".to_string(),
+                                    bypass_cooldown: true,
+                                });
+                            }
+                        }
+                        active_drift_codes = next_drift_codes;
+
                         ticks_completed = ticks_completed.saturating_add(1);
                         if let Some(ref store) = telemetry {
                             if let Ok(mut guard) = store.write() {
                                 guard.debug_log_writable = log_writable;
                                 guard.record_tick(&server_name, snapshot, now);
+                                guard.set_baseline_drift_hints(&server_name, drift_hints);
                                 if ticks_completed == 1 || ticks_completed % 10 == 0 {
                                     guard.refresh_curve_advice(&server);
                                 }
@@ -2056,6 +2196,7 @@ fn spawn_active_workers(
                         }
                     }
                     Err(err) => {
+                        grp_coord.clear_server(&server_name);
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         mark_state_for_reinit(&mut local_state);
                         if consecutive_errors == 3 {

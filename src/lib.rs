@@ -1,6 +1,7 @@
 pub mod advisor;
 pub mod audit;
 pub mod auth;
+pub mod baseline;
 pub mod config;
 pub mod controller;
 pub mod external;

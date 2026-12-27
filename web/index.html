@@ -1276,6 +1276,80 @@ html[data-ui-profile="standard"] .enterprise-only {
   .audit-row { grid-template-columns: 1fr; gap: 3px; }
 }
 
+.enterprise-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.enterprise-filter-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.enterprise-filter-controls .select {
+  width: auto;
+  min-width: 128px;
+  padding: 5px 10px;
+  font-size: 0.78rem;
+}
+.rack-view-wrap {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  margin-bottom: 20px;
+  box-shadow: var(--shadow);
+}
+.rack-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.rack-svg-container {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  overflow-x: auto;
+}
+.rack-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+.rack-server-block {
+  cursor: pointer;
+  transition: opacity 0.14s ease, filter 0.14s ease;
+}
+.rack-server-block:hover,
+.rack-server-block:focus-visible {
+  filter: brightness(1.14);
+  outline: none;
+}
+.rack-unassigned {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.server-card.rack-focus-pulse {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px var(--accent-soft), var(--shadow);
+}
+
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
@@ -1337,6 +1411,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     <div class="topbar-actions">
       <button class="btn" id="btn-unit" title="Toggle temperature display units (°C / °F)">°C</button>
       <button class="btn" id="btn-view" title="Toggle detailed Cards or compact Fleet Table view">Table View</button>
+      <button class="btn enterprise-only" id="btn-rack-view" title="Toggle interactive visual Rack Elevation view">Rack View</button>
       <button class="btn" id="btn-fleet-maint" style="display:none" title="Temporarily pause all active servers into BMC Auto (or resume Normal) for maintenance">Maintenance</button>
       <button class="btn" id="btn-settings" style="display:none" title="Manage Dell servers, write-only iDRAC credentials, and admin security">Settings</button>
       <button class="btn" id="btn-topbar-signin" style="display:none" title="Sign in with a local RBAC account">Sign In</button>
@@ -1652,7 +1727,7 @@ html[data-ui-profile="standard"] .enterprise-only {
   </section>
 
   <div class="section-header" id="hosts-section-header">
-    <h2>Managed Dell PowerEdge Hosts</h2>
+    <h2 id="hosts-section-title">Managed Dell PowerEdge Hosts</h2>
     <div class="range-pills" id="range-pills" role="group" aria-label="History time window">
       <button class="range-pill" data-mins="15">15m</button>
       <button class="range-pill active" data-mins="60">1h</button>
@@ -1660,6 +1735,43 @@ html[data-ui-profile="standard"] .enterprise-only {
       <button class="range-pill" data-mins="1440">24h</button>
     </div>
   </div>
+
+  <div class="enterprise-filter-bar enterprise-only" id="enterprise-filter-bar" style="display:none">
+    <div class="enterprise-filter-controls">
+      <select class="select" id="filter-rack" aria-label="Filter by Rack">
+        <option value="">All Racks</option>
+      </select>
+      <select class="select" id="filter-group" aria-label="Filter by Thermal Group">
+        <option value="">All Thermal Groups</option>
+      </select>
+      <select class="select" id="filter-tag" aria-label="Filter by Tag">
+        <option value="">All Tags</option>
+      </select>
+      <button type="button" class="btn btn-sm" id="btn-clear-filters" style="display:none">Clear Filters</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span id="filter-count-note" style="font-size:0.76rem;color:var(--text-muted)"></span>
+      <button type="button" class="btn btn-sm" id="btn-scoped-override" style="display:none" title="Apply temporary override to the selected Rack, Thermal Group, or Tag">Scoped Override</button>
+    </div>
+  </div>
+
+  <section class="rack-view-wrap enterprise-only" id="rack-view-wrap" style="display:none" aria-label="Visual Rack Elevation">
+    <div class="rack-view-head">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <strong style="font-size:0.95rem">Rack Elevation</strong>
+        <select class="select" id="rack-selector" style="width:auto;min-width:130px;padding:5px 10px;font-size:0.8rem;display:none" aria-label="Select Rack"></select>
+        <span class="badge badge-muted" id="rack-meta-badge">--</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn btn-sm" id="btn-rack-maint" style="display:none">Rack Maintenance</button>
+        <button type="button" class="btn btn-sm" id="btn-rack-back-cards">Back to Cards</button>
+      </div>
+    </div>
+    <div class="rack-svg-container" id="rack-svg-container">
+      <div class="empty-note">Loading rack topology...</div>
+    </div>
+    <div class="rack-unassigned" id="rack-unassigned" style="display:none"></div>
+  </section>
 
   <section class="servers-grid" id="servers-grid">
     <div class="empty-note">Loading live server telemetry...</div>
@@ -2068,6 +2180,33 @@ html[data-ui-profile="standard"] .enterprise-only {
               <label class="check-row" id="ed-pcie-wrap"><input type="checkbox" id="ed-pcie"><span>Disable Dell 3rd-Party PCIe Response</span></label>
               <label class="check-row"><input type="checkbox" id="ed-watts"><span>Poll Power Watts (DCMI)</span></label>
             </div>
+            <div class="wizard-card enterprise-only" id="ed-topology-section" style="background:var(--surface)">
+              <strong style="font-size:0.82rem">Rack Placement, Thermal Group &amp; Tags</strong>
+              <div class="form-row-3">
+                <div class="field-group">
+                  <label for="ed-rack">Rack Name (optional)</label>
+                  <input class="input" id="ed-rack" placeholder="e.g. Rack-A">
+                </div>
+                <div class="field-group">
+                  <label for="ed-u-pos">U-Position (1–60)</label>
+                  <input class="input" id="ed-u-pos" type="number" min="1" max="60" placeholder="e.g. 10">
+                </div>
+                <div class="field-group">
+                  <label for="ed-u-height">U-Height (1–8, default 2)</label>
+                  <input class="input" id="ed-u-height" type="number" min="1" max="8" placeholder="2">
+                </div>
+              </div>
+              <div class="form-row">
+                <div class="field-group">
+                  <label for="ed-thermal-group">Thermal Group (defaults to Rack)</label>
+                  <input class="input" id="ed-thermal-group" placeholder="auto (uses Rack name)">
+                </div>
+                <div class="field-group">
+                  <label for="ed-tags">Tags (comma-separated)</label>
+                  <input class="input" id="ed-tags" placeholder="e.g. compute, prod, nvme">
+                </div>
+              </div>
+            </div>
             <div class="probe-result-box" id="ed-probe-result"></div>
             <label class="check-row enterprise-only" id="ed-commit-confirm-wrap">
               <input type="checkbox" id="ed-commit-confirm">
@@ -2124,6 +2263,26 @@ html[data-ui-profile="standard"] .enterprise-only {
             </label>
             <div>
               <button type="button" class="btn btn-primary" id="btn-gl-save">Save Global Timing</button>
+            </div>
+          </div>
+
+          <div class="wizard-card enterprise-only" id="gl-thermal-groups-card">
+            <strong>Rack Thermal Groups &amp; Power Cost</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted)">
+              When any server in a thermal group enters thermal emergency, active peers apply the pre-cool fan floor (<code>group-precool:&lt;group&gt;</code>; skips <code>monitor_only</code> hosts) and release cleanly with normal dwell after peer recovery.
+            </div>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="tg-boost-pct">Neighbor Emergency Pre-Cool Floor (%, 0 = disabled)</label>
+                <input class="input" id="tg-boost-pct" type="number" min="0" max="100" value="0">
+              </div>
+              <div class="field-group">
+                <label for="tg-cost-kwh">Electricity Cost per kWh (optional, e.g. 0.14)</label>
+                <input class="input" id="tg-cost-kwh" type="number" min="0" max="100" step="0.01" placeholder="blank = hide $/mo">
+              </div>
+            </div>
+            <div>
+              <button type="button" class="btn btn-primary" id="btn-tg-save">Save Thermal Groups &amp; Power Cost</button>
             </div>
           </div>
 
@@ -2358,6 +2517,10 @@ html[data-ui-profile="standard"] .enterprise-only {
         <label for="ov-token">Control Bearer Token (kept in sessionStorage only)</label>
         <input class="input" id="ov-token" type="password" placeholder="Enter web_ui_control_token">
       </div>
+      <div class="field-group enterprise-only" id="ov-scope-row" style="display:none">
+        <label for="ov-scope-select">Target Scope</label>
+        <select class="select" id="ov-scope-select"></select>
+      </div>
       <div class="form-row">
         <div class="field-group">
           <label for="ov-profile">Profile</label>
@@ -2409,6 +2572,13 @@ html[data-ui-profile="standard"] .enterprise-only {
   let sandboxHostIdx = 0;
   let sandboxBands = [];
   let overrideTargetServer = "";
+  let overrideScope = null; // null | { kind: "rack"|"group"|"tag", value: string }
+  let activeRackFilter = "";
+  let activeGroupFilter = "";
+  let activeTagFilter = "";
+  let selectedRackName = "";
+  let latestRackData = null;
+  let viewMode = "cards";
 
   // Thermal Health Hint Acknowledge / Snooze (30d localStorage persistence, auto-resurfaces if >= +3C worse)
   const HINT_ACK_STORAGE_KEY = "dmfc-acked-hints";
@@ -2477,6 +2647,31 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (latestStatus) renderDashboard(latestStatus);
   }
 
+  function isBaselineDriftCode(code) {
+    return code === "fan_bearing_drift" || code === "thermal_drift";
+  }
+
+  async function resetHostBaseline(serverName, code) {
+    const map = loadAckedHints();
+    delete map[hintKey(serverName, "fan_bearing_drift")];
+    delete map[hintKey(serverName, "thermal_drift")];
+    if (code) delete map[hintKey(serverName, code)];
+    saveAckedHints(map);
+    if (authState && authState.authenticated && (authState.role === "operator" || authState.role === "admin") && (!latestStatus || !latestStatus.demo_mode)) {
+      try {
+        await apiJson("api/hints/ack", "POST", { server: serverName, code: code || "baseline", reset_baseline: true });
+      } catch (_) {}
+    }
+    if (latestStatus && Array.isArray(latestStatus.servers)) {
+      const s = latestStatus.servers.find(x => x.name === serverName);
+      if (s && Array.isArray(s.thermal_health_hints)) {
+        s.thermal_health_hints = s.thermal_health_hints.filter(h => !isBaselineDriftCode(h.code));
+      }
+      renderDashboard(latestStatus);
+    }
+    refreshAll(false);
+  }
+
   const urlParams = new URLSearchParams(window.location.search);
 
   // UI Profile ("standard" default | "enterprise") — non-destructive display preference.
@@ -2522,6 +2717,15 @@ html[data-ui-profile="standard"] .enterprise-only {
     // If user switches to standard while on the enterprise-only Audit & History tab, return to Global.
     if (uiProfile === "standard" && activeSettingsTab === "audit") {
       switchSettingsTab("global");
+    }
+    // If user switches to standard while in Rack View or with active rack/group/tag filters, return cleanly to Cards.
+    if (uiProfile === "standard") {
+      if (viewMode === "rack") {
+        applyViewMode("cards", false);
+      }
+      activeRackFilter = "";
+      activeGroupFilter = "";
+      activeTagFilter = "";
     }
   }
 
@@ -2667,25 +2871,47 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (sb && sb.classList.contains("open")) refreshSandbox();
   });
 
-  // Compact table / Cards view toggle
-  let viewMode = localStorage.getItem("dmfc-view-mode") || "cards";
+  // Compact table / Cards / Rack Elevation view toggle
+  viewMode = localStorage.getItem("dmfc-view-mode") || "cards";
+  if (viewMode === "rack" && uiProfile !== "enterprise") viewMode = "cards";
   applyViewMode(viewMode, false);
 
   function applyViewMode(mode, persist = true) {
-    viewMode = mode === "table" ? "table" : "cards";
+    if (mode === "rack" && uiProfile === "enterprise") {
+      viewMode = "rack";
+    } else if (mode === "table") {
+      viewMode = "table";
+    } else {
+      viewMode = "cards";
+    }
     if (persist) {
       try { localStorage.setItem("dmfc-view-mode", viewMode); } catch (_) {}
     }
     const grid = document.getElementById("servers-grid");
     const tbl = document.getElementById("fleet-table-wrap");
+    const rackWrap = document.getElementById("rack-view-wrap");
     const btn = document.getElementById("btn-view");
+    const btnRack = document.getElementById("btn-rack-view");
     if (grid) grid.style.display = viewMode === "cards" ? "grid" : "none";
     if (tbl) tbl.style.display = viewMode === "table" ? "block" : "none";
-    if (btn) btn.textContent = viewMode === "cards" ? "Table View" : "Card View";
+    if (rackWrap) rackWrap.style.display = viewMode === "rack" ? "block" : "none";
+    if (btn) btn.textContent = viewMode === "table" ? "Card View" : "Table View";
+    if (btnRack) btnRack.classList.toggle("btn-primary", viewMode === "rack");
   }
 
   document.getElementById("btn-view").addEventListener("click", () => {
-    applyViewMode(viewMode === "cards" ? "table" : "cards", true);
+    applyViewMode(viewMode === "table" ? "cards" : "table", true);
+    if (latestStatus) renderDashboard(latestStatus);
+  });
+
+  document.getElementById("btn-rack-view")?.addEventListener("click", () => {
+    applyViewMode(viewMode === "rack" ? "cards" : "rack", true);
+    if (viewMode === "rack") loadAndRenderRackView();
+    if (latestStatus) renderDashboard(latestStatus);
+  });
+
+  document.getElementById("btn-rack-back-cards")?.addEventListener("click", () => {
+    applyViewMode("cards", true);
     if (latestStatus) renderDashboard(latestStatus);
   });
 
@@ -3409,6 +3635,8 @@ html[data-ui-profile="standard"] .enterprise-only {
         ${!isMonitorOnly && server.adaptive_damping_level > 0 ? `<span class="badge badge-accent" title="Adaptive anti-hunting active">DAMP L${server.adaptive_damping_level}</span>` : ""}
         ${server.active_schedule ? `<span class="badge badge-accent" title="Active time-of-day schedule">SCHED: ${esc(server.active_schedule)}</span>` : ""}
         ${server.active_override ? `<span class="badge badge-purple" title="Active temporary override">OVERRIDE: ${esc(server.active_override)}${server.override_remaining_seconds ? ` (${Math.ceil(server.override_remaining_seconds / 60)}m)` : ""}</span>` : ""}
+        ${server.rack ? `<span class="badge badge-muted enterprise-only" title="Rack placement">${esc(server.rack)}${server.u_position ? ` · U${server.u_position}` : ""}</span>` : ""}
+        ${(server.tags || []).map(t => `<span class="badge badge-accent enterprise-only" title="Server tag">#${esc(t)}</span>`).join("")}
         ${server.power_watts != null ? `<span class="badge badge-muted" title="Instantaneous power consumption">${server.power_watts} W</span>` : ""}`;
     }
 
@@ -3420,21 +3648,39 @@ html[data-ui-profile="standard"] .enterprise-only {
     // Warnings & Advisor (preserve open <details> state across refreshes!)
     const warnContainer = article.querySelector('[data-slot="warnings"]');
     if (warnContainer) {
-      const warnItems = (server.warnings || []).map(w => `
-        <div class="host-warn-pill ${esc(w.level)}">
-          <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
-        </div>`);
+      const effRoleCard = effectiveAuthRole();
+      const showAdminDeepLinksCard = !effRoleCard || effRoleCard === "admin";
+      const warnItems = (server.warnings || []).map(w => {
+        if (w.code === "group-precool" && showAdminDeepLinksCard) {
+          return `
+            <div class="host-warn-pill ${esc(w.level)}" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div><strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}</div>
+              <button type="button" class="btn btn-sm" style="flex-shrink:0" data-open-enterprise="thermal-groups">Manage in Enterprise Settings</button>
+            </div>`;
+        }
+        return `
+          <div class="host-warn-pill ${esc(w.level)}">
+            <strong>${esc(w.level.toUpperCase())}:</strong> ${esc(w.message)}
+          </div>`;
+      });
       if (server.tuning_suggestion) {
         warnItems.push(`<div class="host-warn-pill tip"><strong>TIP:</strong> <span>${esc(server.tuning_suggestion)}</span></div>`);
       }
       const allHints = server.thermal_health_hints || [];
       const activeHints = allHints.filter(h => !isHintAcked(server.name, h));
       const ackedHints = allHints.filter(h => isHintAcked(server.name, h));
+      const canResetBaseline = isOperatorOrAdminSession() || Boolean(latestStatus && latestStatus.demo_mode);
       activeHints.forEach(h => {
+        const resetBtn = (isBaselineDriftCode(h.code) && canResetBaseline)
+          ? `<button type="button" class="btn btn-sm" style="flex-shrink:0" data-reset-baseline-server="${esc(server.name)}" data-reset-baseline-code="${esc(h.code)}" title="Clear 30-day rolling baseline after fan replacement or dust cleaning">Reset Baseline</button>`
+          : "";
         warnItems.push(`
-          <div class="host-warn-pill hint" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px" title="Informational thermal maintenance hint (not an alarm; auto-resurfaces if worse by +3°C)">
-            <div><strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span></div>
-            <button type="button" class="btn btn-sm" style="flex-shrink:0" data-ack-server="${esc(server.name)}" data-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+          <div class="host-warn-pill hint" style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap" title="Informational thermal maintenance hint (not an alarm; auto-resurfaces if worse by +3°C)">
+            <div style="flex:1;min-width:180px"><strong>THERMAL HINT:</strong> <span>${esc(h.message)}</span></div>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
+              ${resetBtn}
+              <button type="button" class="btn btn-sm" data-ack-server="${esc(server.name)}" data-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+            </div>
           </div>`);
       });
       if (ackedHints.length) {
@@ -3515,6 +3761,19 @@ html[data-ui-profile="standard"] .enterprise-only {
             const sName = btn.getAttribute("data-unack-server");
             const code = btn.getAttribute("data-unack-code");
             if (sName && code) unacknowledgeHint(sName, code);
+          });
+        });
+        warnContainer.querySelectorAll("[data-reset-baseline-server]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const sName = btn.getAttribute("data-reset-baseline-server");
+            const code = btn.getAttribute("data-reset-baseline-code");
+            if (sName) resetHostBaseline(sName, code);
+          });
+        });
+        warnContainer.querySelectorAll("[data-open-enterprise]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const dest = btn.getAttribute("data-open-enterprise") || "thermal-groups";
+            openEnterpriseAlertDeepLink(dest);
           });
         });
         warnContainer.querySelectorAll("[data-toggle-acked]").forEach(btn => {
@@ -3676,12 +3935,260 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (histSvg) histSvg.innerHTML = renderHistorySvgInner(histPts, isMonitorOnly, histSvg.clientWidth);
   }
 
+  function serverMatchesEnterpriseFilters(s) {
+    if (uiProfile !== "enterprise") return true;
+    if (activeRackFilter && String(s.rack || "").toLowerCase() !== activeRackFilter.toLowerCase()) return false;
+    if (activeGroupFilter && String(s.thermal_group || "").toLowerCase() !== activeGroupFilter.toLowerCase()) return false;
+    if (activeTagFilter && !(s.tags || []).some(t => String(t).toLowerCase() === activeTagFilter.toLowerCase())) return false;
+    return true;
+  }
+
+  function updateEnterpriseFilterBar(data) {
+    const bar = document.getElementById("enterprise-filter-bar");
+    if (!bar) return;
+    const servers = data.servers || [];
+    const racks = Array.from(new Set(servers.map(s => s.rack).filter(Boolean))).sort();
+    const groups = Array.from(new Set(servers.map(s => s.thermal_group).filter(Boolean))).sort();
+    const tags = Array.from(new Set(servers.flatMap(s => s.tags || []).filter(Boolean))).sort();
+    const hasMetadata = racks.length > 0 || groups.length > 0 || tags.length > 0;
+    bar.style.display = (uiProfile === "enterprise" && hasMetadata) ? "flex" : "none";
+    if (!hasMetadata) return;
+
+    const syncSelect = (id, label, items, cur) => {
+      const sel = document.getElementById(id);
+      if (!sel) return "";
+      const key = items.join("|");
+      if (sel.dataset.optsKey !== key) {
+        sel.innerHTML = `<option value="">${label}</option>` + items.map(v => `<option value="${esc(v)}">${esc(v)}</option>`).join("");
+        sel.dataset.optsKey = key;
+      }
+      const next = items.includes(cur) ? cur : "";
+      sel.value = next;
+      return next;
+    };
+    activeRackFilter = syncSelect("filter-rack", "All Racks", racks, activeRackFilter);
+    activeGroupFilter = syncSelect("filter-group", "All Thermal Groups", groups, activeGroupFilter);
+    activeTagFilter = syncSelect("filter-tag", "All Tags", tags, activeTagFilter);
+
+    const anyFilter = Boolean(activeRackFilter || activeGroupFilter || activeTagFilter);
+    const btnClear = document.getElementById("btn-clear-filters");
+    if (btnClear) btnClear.style.display = anyFilter ? "inline-flex" : "none";
+    const visibleCount = servers.filter(serverMatchesEnterpriseFilters).length;
+    const note = document.getElementById("filter-count-note");
+    if (note) note.textContent = anyFilter ? `Showing ${visibleCount} of ${servers.length} servers` : "";
+    const btnScoped = document.getElementById("btn-scoped-override");
+    if (btnScoped) {
+      const showScoped = canOverrideInUi(data) && anyFilter;
+      btnScoped.style.display = showScoped ? "inline-flex" : "none";
+      if (showScoped) {
+        const label = activeRackFilter
+          ? `Override Rack: ${activeRackFilter}`
+          : (activeGroupFilter ? `Override Group: ${activeGroupFilter}` : `Override Tag: #${activeTagFilter}`);
+        btnScoped.textContent = label;
+      }
+    }
+  }
+
+  function focusHostCardFromRack(hostIndex) {
+    activeRackFilter = "";
+    activeGroupFilter = "";
+    activeTagFilter = "";
+    applyViewMode("cards", true);
+    if (latestStatus) renderDashboard(latestStatus);
+    const card = document.getElementById(`server-${hostIndex}`);
+    if (card) {
+      card.scrollIntoView({ behavior: "smooth", block: "center" });
+      card.classList.add("rack-focus-pulse");
+      setTimeout(() => card.classList.remove("rack-focus-pulse"), 1800);
+    }
+  }
+
+  function rackHeatColors(srv) {
+    if (srv.emergency_active || srv.mode === "error") {
+      return { fill: "var(--crit-soft)", stroke: "var(--crit)", badge: "EMERG" };
+    }
+    if (srv.mode === "skip" || srv.chassis_power === "off") {
+      return { fill: "var(--surface-3)", stroke: "var(--border-strong)", badge: "OFF" };
+    }
+    if (srv.group_precool_active || (srv.cpu_temp_c != null && srv.cpu_temp_c >= srv.emergency_threshold_c - 8) || srv.fan_pct >= 60) {
+      return { fill: "var(--warn-soft)", stroke: "var(--warn)", badge: srv.group_precool_active ? "PRE-COOL" : "WARM" };
+    }
+    if (srv.monitor_only) {
+      return { fill: "var(--accent-soft)", stroke: "var(--accent)", badge: "MON" };
+    }
+    return { fill: "var(--ok-soft)", stroke: "var(--ok)", badge: "OK" };
+  }
+
+  function renderRackElevationSvg(rack) {
+    const cap = Math.max(12, Math.min(60, Number(rack.u_capacity) || 24));
+    const slotH = cap > 30 ? 22 : 28;
+    const padT = 18, padB = 18, railW = 46, chassisX = railW + 12, chassisW = 564, W = chassisX + chassisW + railW + 12;
+    const bodyH = cap * slotH;
+    const H = padT + bodyH + padB;
+
+    const uToY = (uPos, uHeight) => {
+      const topU = Math.min(cap, Math.max(1, uPos + uHeight - 1));
+      return padT + (cap - topU) * slotH;
+    };
+
+    const railLines = [];
+    for (let u = cap; u >= 1; u--) {
+      const y = padT + (cap - u) * slotH;
+      railLines.push(`
+        <line x1="${chassisX}" y1="${y}" x2="${chassisX + chassisW}" y2="${y}" stroke="var(--chart-grid)" stroke-width="1"/>
+        <text x="${railW - 6}" y="${y + slotH * 0.66}" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">${u}U</text>
+        <text x="${chassisX + chassisW + 10}" y="${y + slotH * 0.66}" text-anchor="start" fill="var(--text-dim)" font-size="10" font-family="var(--font-mono)">${u}U</text>`);
+    }
+
+    let autoFallbackU = 1;
+    const placed = (rack.servers || []).map(s => {
+      const h = Math.max(1, Math.min(8, Number(s.u_height) || 2));
+      const pos = s.u_position ? Math.max(1, Math.min(cap, Number(s.u_position))) : autoFallbackU;
+      if (!s.u_position) autoFallbackU = Math.min(cap, autoFallbackU + h);
+      return { ...s, _uPos: pos, _uHeight: h };
+    });
+
+    const blocks = placed.map(s => {
+      const y = uToY(s._uPos, s._uHeight) + 2;
+      const bh = Math.max(18, s._uHeight * slotH - 4);
+      const colors = rackHeatColors(s);
+      const uLabel = s._uHeight > 1 ? `U${s._uPos}–${s._uPos + s._uHeight - 1}` : `U${s._uPos}`;
+      const tempTxt = s.cpu_temp_c != null ? fmtTemp(s.cpu_temp_c) : "--";
+      const fanTxt = s.monitor_only ? "Monitor" : (s.mode === "skip" ? "Standby" : `${s.fan_pct}%`);
+      const wattsTxt = s.power_watts != null ? ` · ${s.power_watts}W` : "";
+      const midY = y + bh / 2 + 4;
+      return `
+        <g class="rack-server-block" data-rack-host-idx="${s.index}" data-rack-host-name="${esc(s.name)}" tabindex="0" role="button" aria-label="Focus ${esc(s.name)} (${uLabel})">
+          <rect x="${chassisX + 4}" y="${y}" width="${chassisW - 8}" height="${bh}" rx="6" fill="${colors.fill}" stroke="${colors.stroke}" stroke-width="1.6"/>
+          <text x="${chassisX + 14}" y="${midY}" fill="var(--text-muted)" font-size="10.5" font-weight="600" font-family="var(--font-mono)">${esc(uLabel)}</text>
+          <text x="${chassisX + 68}" y="${midY}" fill="var(--text)" font-size="12" font-weight="700" font-family="var(--font-sans)">${esc(s.name)}</text>
+          <text x="${chassisX + chassisW - 14}" y="${midY}" text-anchor="end" fill="var(--text)" font-size="11" font-family="var(--font-mono)">${esc(tempTxt)} · ${esc(fanTxt)}${esc(wattsTxt)} · ${esc(colors.badge)}</text>
+        </g>`;
+    }).join("");
+
+    return `
+      <svg class="rack-svg" id="rack-elevation-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Rack ${esc(rack.name)} elevation diagram">
+        <rect x="${railW}" y="${padT - 6}" width="${chassisW + 24}" height="${bodyH + 12}" rx="10" fill="var(--surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <rect x="${chassisX}" y="${padT}" width="${chassisW}" height="${bodyH}" fill="var(--surface)" stroke="var(--border)" stroke-width="1"/>
+        ${railLines.join("")}
+        ${blocks}
+      </svg>`;
+  }
+
+  function renderRackViewFromData(rackData) {
+    latestRackData = rackData;
+    const container = document.getElementById("rack-svg-container");
+    const selector = document.getElementById("rack-selector");
+    const metaBadge = document.getElementById("rack-meta-badge");
+    const unassignedEl = document.getElementById("rack-unassigned");
+    const btnRackMaint = document.getElementById("btn-rack-maint");
+    if (!container) return;
+
+    const racks = (rackData && Array.isArray(rackData.racks)) ? rackData.racks : [];
+    const unassigned = (rackData && Array.isArray(rackData.unassigned)) ? rackData.unassigned : [];
+
+    if (!racks.length) {
+      if (selector) selector.style.display = "none";
+      if (btnRackMaint) btnRackMaint.style.display = "none";
+      if (metaBadge) metaBadge.textContent = "No racks assigned";
+      container.innerHTML = `<div class="empty-note">No servers have a <code>rack</code> / <code>u_position</code> configured yet. Edit a server in Enterprise Settings to place it in a rack.</div>`;
+    } else {
+      if (!selectedRackName || !racks.some(r => r.name === selectedRackName)) {
+        selectedRackName = racks[0].name;
+      }
+      if (selector) {
+        if (racks.length > 1) {
+          selector.style.display = "";
+          selector.innerHTML = racks.map(r => `<option value="${esc(r.name)}">${esc(r.name)} (${(r.servers || []).length})</option>`).join("");
+          selector.value = selectedRackName;
+        } else {
+          selector.style.display = "none";
+        }
+      }
+      const activeRack = racks.find(r => r.name === selectedRackName) || racks[0];
+      const parts = [`${activeRack.name}`, `${activeRack.u_capacity}U`, `${(activeRack.servers || []).length} host(s)`];
+      if (activeRack.total_power_watts != null) {
+        parts.push(`${activeRack.total_power_watts} W`);
+        if (activeRack.total_btu_per_hour != null) {
+          parts.push(`${Math.round(activeRack.total_btu_per_hour).toLocaleString()} BTU/hr`);
+        }
+      }
+      if (metaBadge) metaBadge.textContent = parts.join(" · ");
+      if (btnRackMaint) {
+        btnRackMaint.style.display = canOverrideInUi(latestStatus) ? "inline-flex" : "none";
+        btnRackMaint.textContent = `Override ${activeRack.name}`;
+      }
+      container.innerHTML = renderRackElevationSvg(activeRack);
+      container.querySelectorAll(".rack-server-block").forEach(g => {
+        const idx = Number(g.getAttribute("data-rack-host-idx"));
+        g.addEventListener("click", () => focusHostCardFromRack(idx));
+        g.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            focusHostCardFromRack(idx);
+          }
+        });
+      });
+    }
+
+    if (unassignedEl) {
+      if (unassigned.length) {
+        unassignedEl.style.display = "flex";
+        unassignedEl.innerHTML = `<span style="font-size:0.78rem;color:var(--text-muted)">Unassigned hosts:</span>`
+          + unassigned.map(s => `<button type="button" class="btn btn-sm" data-rack-unassigned-idx="${s.index}">${esc(s.name)} (${fmtTemp(s.cpu_temp_c)})</button>`).join("");
+        unassignedEl.querySelectorAll("[data-rack-unassigned-idx]").forEach(btn => {
+          btn.addEventListener("click", () => focusHostCardFromRack(Number(btn.getAttribute("data-rack-unassigned-idx"))));
+        });
+      } else {
+        unassignedEl.style.display = "none";
+        unassignedEl.innerHTML = "";
+      }
+    }
+  }
+
+  async function loadAndRenderRackView() {
+    try {
+      const res = await fetch(apiUrl("api/rack"), { credentials: "same-origin", cache: "no-store" });
+      if (res.ok) {
+        const rackData = await res.json();
+        renderRackViewFromData(rackData);
+      }
+    } catch (_) {}
+  }
+
+  document.getElementById("rack-selector")?.addEventListener("change", (e) => {
+    selectedRackName = e.target.value || "";
+    if (latestRackData) renderRackViewFromData(latestRackData);
+  });
+  document.getElementById("btn-rack-maint")?.addEventListener("click", () => {
+    if (selectedRackName) openScopedOverrideModal("rack", selectedRackName);
+  });
+  ["filter-rack", "filter-group", "filter-tag"].forEach(id => {
+    document.getElementById(id)?.addEventListener("change", () => {
+      activeRackFilter = document.getElementById("filter-rack")?.value || "";
+      activeGroupFilter = document.getElementById("filter-group")?.value || "";
+      activeTagFilter = document.getElementById("filter-tag")?.value || "";
+      if (latestStatus) renderDashboard(latestStatus);
+    });
+  });
+  document.getElementById("btn-clear-filters")?.addEventListener("click", () => {
+    activeRackFilter = "";
+    activeGroupFilter = "";
+    activeTagFilter = "";
+    if (latestStatus) renderDashboard(latestStatus);
+  });
+  document.getElementById("btn-scoped-override")?.addEventListener("click", () => {
+    if (activeRackFilter) openScopedOverrideModal("rack", activeRackFilter);
+    else if (activeGroupFilter) openScopedOverrideModal("group", activeGroupFilter);
+    else if (activeTagFilter) openScopedOverrideModal("tag", activeTagFilter);
+  });
+
   function renderFleetTable(data) {
     const tbody = document.getElementById("fleet-table-body");
     if (!tbody) return;
     const controlEnabled = canOverrideInUi(data);
     const allowProbe = !isViewerOnlySession();
-    tbody.innerHTML = (data.servers || []).map(s => {
+    tbody.innerHTML = (data.servers || []).filter(serverMatchesEnterpriseFilters).map(s => {
       const isMon = Boolean(s.monitor_only || s.mode === "monitor-only");
       const unacked = (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h));
       const hintBadge = unacked.length
@@ -3861,6 +4368,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     const hostsHeader = document.getElementById("hosts-section-header");
     const gridEl = document.getElementById("servers-grid");
     const tableWrap = document.getElementById("fleet-table-wrap");
+    const rackWrap = document.getElementById("rack-view-wrap");
     const eventsCard = document.getElementById("events-card");
     const awaiting = Boolean(data.awaiting_config);
     if (setupPanel) setupPanel.classList.toggle("visible", awaiting);
@@ -3869,8 +4377,9 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (btnMaint) btnMaint.style.display = canOverrideInUi(data) ? "inline-flex" : "none";
     if (kpiGrid) kpiGrid.style.display = awaiting ? "none" : "";
     if (hostsHeader) hostsHeader.style.display = awaiting ? "none" : "";
-    if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "table" ? "none" : "");
-    if (tableWrap) tableWrap.style.display = awaiting ? "none" : (viewMode === "table" ? "" : "none");
+    if (gridEl) gridEl.style.display = awaiting ? "none" : (viewMode === "cards" ? "grid" : "none");
+    if (tableWrap) tableWrap.style.display = awaiting ? "none" : (viewMode === "table" ? "block" : "none");
+    if (rackWrap) rackWrap.style.display = awaiting ? "none" : (viewMode === "rack" ? "block" : "none");
     if (eventsCard) eventsCard.style.display = awaiting ? "none" : "";
     if (awaiting) {
       const cfgPathEl = document.getElementById("setup-config-path");
@@ -3913,8 +4422,27 @@ html[data-ui-profile="standard"] .enterprise-only {
     const fleetSubParts = [];
     if (fleet.monitor_only_servers > 0) fleetSubParts.push(`${fleet.monitor_only_servers} monitor-only`);
     fleetSubParts.push(`${fleet.standby_servers} standby`, `${fleet.error_servers} error`, `${fleet.emergency_servers} emergency`);
-    if (fleet.total_power_watts != null) fleetSubParts.push(`${fleet.total_power_watts} W`);
+    if (fleet.total_power_watts != null) {
+      let pwrText = `${fleet.total_power_watts} W`;
+      if (fleet.total_btu_per_hour != null) {
+        pwrText += ` · ${Math.round(fleet.total_btu_per_hour).toLocaleString()} BTU/hr`;
+      }
+      if (fleet.estimated_monthly_cost != null && fleet.estimated_monthly_cost > 0) {
+        const costStr = fleet.estimated_monthly_cost < 10
+          ? fleet.estimated_monthly_cost.toFixed(2)
+          : Math.round(fleet.estimated_monthly_cost).toLocaleString();
+        pwrText += ` · ~$${costStr}/mo`;
+      }
+      fleetSubParts.push(pwrText);
+    }
     document.getElementById("kpi-fleet-sub").textContent = fleetSubParts.join(" · ");
+
+    // Smart fleet section heading: "Managed Servers" whenever any non-Dell BMC is present.
+    const hostsTitle = document.getElementById("hosts-section-title");
+    if (hostsTitle) {
+      const hasNonDell = (data.servers || []).some(s => s.bmc_vendor && s.bmc_vendor !== "dell");
+      hostsTitle.textContent = hasNonDell ? "Managed Servers" : "Managed Dell PowerEdge Hosts";
+    }
 
     document.getElementById("kpi-temp").textContent = fmtTemp(fleet.peak_cpu_temp_c);
     document.getElementById("kpi-temp-sub").textContent = fleet.peak_cpu_host ? `Hottest: ${fleet.peak_cpu_host}` : "No active CPU readings";
@@ -3931,14 +4459,17 @@ html[data-ui-profile="standard"] .enterprise-only {
     uiProfileFromEnv = Boolean(data.ui_profile_from_env);
     activeEnterpriseFeatures = Array.isArray(data.active_enterprise_features) ? data.active_enterprise_features : [];
     const serverProfile = data.ui_profile === "enterprise" ? "enterprise" : "standard";
+    const urlProfParam = (urlParams.get("ui_profile") || "").toLowerCase();
     const localStoredProfile = (() => {
       try { return localStorage.getItem(UI_PROFILE_STORAGE_KEY); } catch (_) { return null; }
     })();
     const effectiveProfile = uiProfileFromEnv
       ? serverProfile
-      : (data.settings_writable
-          ? serverProfile
-          : ((localStoredProfile === "enterprise" || localStoredProfile === "standard") ? localStoredProfile : serverProfile));
+      : ((urlProfParam === "enterprise" || urlProfParam === "standard")
+          ? urlProfParam
+          : (data.settings_writable
+              ? serverProfile
+              : ((localStoredProfile === "enterprise" || localStoredProfile === "standard") ? localStoredProfile : serverProfile)));
     applyUiProfile(effectiveProfile, false);
 
     // Sync pending Commit-Confirmed banner (visible in BOTH standard and enterprise profiles).
@@ -3977,6 +4508,14 @@ html[data-ui-profile="standard"] .enterprise-only {
               <button type="button" class="btn btn-sm" data-open-enterprise="forward-auth">Open SSO Settings</button>
             </div>
           </div>`);
+      } else if (w.code === "group-precool" && showAdminDeepLinks) {
+        bannerRows.push(`
+          <div class="alert-row ${esc(w.level)}" style="justify-content:space-between;align-items:center">
+            <div><strong>THERMAL GROUP PRE-COOL:</strong> <span>${esc(w.message)}</span></div>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" data-open-enterprise="thermal-groups">Manage in Enterprise Settings</button>
+            </div>
+          </div>`);
       } else {
         bannerRows.push(`
           <div class="alert-row ${esc(w.level)}">
@@ -3985,12 +4524,19 @@ html[data-ui-profile="standard"] .enterprise-only {
           </div>`);
       }
     });
+    const canResetBanner = isOperatorOrAdminSession() || Boolean(data.demo_mode);
     (data.servers || []).forEach(s => {
       (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h)).forEach(h => {
+        const resetBtn = (isBaselineDriftCode(h.code) && canResetBanner)
+          ? `<button type="button" class="btn btn-sm" data-banner-reset-server="${esc(s.name)}" data-banner-reset-code="${esc(h.code)}">Reset Baseline</button>`
+          : "";
         bannerRows.push(`
           <div class="alert-row info" style="justify-content:space-between;align-items:center">
             <div><strong>MAINTENANCE HINT [${esc(s.name)}]:</strong> <span>${esc(h.message)}</span></div>
-            <button type="button" class="btn btn-sm" style="flex-shrink:0" data-banner-ack-server="${esc(s.name)}" data-banner-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
+              ${resetBtn}
+              <button type="button" class="btn btn-sm" data-banner-ack-server="${esc(s.name)}" data-banner-ack-code="${esc(h.code)}">Acknowledge (30d)</button>
+            </div>
           </div>`);
       });
     });
@@ -4004,6 +4550,13 @@ html[data-ui-profile="standard"] .enterprise-only {
           const srv = (data.servers || []).find(x => x.name === sName);
           const h = srv ? (srv.thermal_health_hints || []).find(x => x.code === code) : null;
           if (sName && h) acknowledgeHint(sName, h);
+        });
+      });
+      banner.querySelectorAll("[data-banner-reset-server]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const sName = btn.getAttribute("data-banner-reset-server");
+          const code = btn.getAttribute("data-banner-reset-code");
+          if (sName) resetHostBaseline(sName, code);
         });
       });
       banner.querySelectorAll("[data-open-enterprise]").forEach(btn => {
@@ -4027,6 +4580,8 @@ html[data-ui-profile="standard"] .enterprise-only {
       if (prevVal && data.servers.some(s => String(s.index) === prevVal)) select.value = prevVal;
     }
 
+    updateEnterpriseFilterBar(data);
+
     // Keyed non-destructive card patching
     const grid = document.getElementById("servers-grid");
     const allowOv = canOverrideInUi(data);
@@ -4039,10 +4594,14 @@ html[data-ui-profile="standard"] .enterprise-only {
     }
     data.servers.forEach(s => {
       const card = document.getElementById(`server-${s.index}`);
-      if (card) patchServerCard(card, s, data.now_epoch);
+      if (card) {
+        patchServerCard(card, s, data.now_epoch);
+        card.style.display = serverMatchesEnterpriseFilters(s) ? "" : "none";
+      }
     });
 
     if (viewMode === "table") renderFleetTable(data);
+    if (viewMode === "rack" && uiProfile === "enterprise") loadAndRenderRackView();
   }
 
   async function refreshAll(forceFullHistory = false) {
@@ -4379,9 +4938,41 @@ html[data-ui-profile="standard"] .enterprise-only {
 
   // --- Opt-In Token-Gated Override Modal ---
   const ovModal = document.getElementById("override-modal");
+  function populateOverrideScopeOptions(initialValue = "*") {
+    const row = document.getElementById("ov-scope-row");
+    const sel = document.getElementById("ov-scope-select");
+    if (!row || !sel) return;
+    const servers = (latestStatus && latestStatus.servers) ? latestStatus.servers : [];
+    const racks = Array.from(new Set(servers.map(s => s.rack).filter(Boolean))).sort();
+    const groups = Array.from(new Set(servers.map(s => s.thermal_group).filter(Boolean))).sort();
+    const tags = Array.from(new Set(servers.flatMap(s => s.tags || []).filter(Boolean))).sort();
+    const hasScopes = racks.length > 0 || groups.length > 0 || tags.length > 0;
+    if (uiProfile !== "enterprise" || !hasScopes) {
+      row.style.display = "none";
+      sel.innerHTML = "";
+      return;
+    }
+    const opts = [`<option value="*">All Active Servers (Fleet-Wide)</option>`];
+    racks.forEach(r => opts.push(`<option value="rack:${esc(r)}">Rack: ${esc(r)}</option>`));
+    groups.forEach(g => opts.push(`<option value="group:${esc(g)}">Thermal Group: ${esc(g)}</option>`));
+    tags.forEach(t => opts.push(`<option value="tag:${esc(t)}">Tag: #${esc(t)}</option>`));
+    sel.innerHTML = opts.join("");
+    sel.value = initialValue;
+    row.style.display = "flex";
+  }
+
+  function openScopedOverrideModal(kind, value) {
+    overrideScope = { kind, value };
+    openOverrideModal("*");
+    populateOverrideScopeOptions(`${kind}:${value}`);
+    const titlePrefix = kind === "rack" ? "Rack" : (kind === "group" ? "Thermal Group" : "Tag");
+    document.getElementById("override-title").textContent = `Scoped Maintenance — ${titlePrefix}: ${value}`;
+  }
+
   function openOverrideModal(serverName) {
     lastFocusedTrigger = document.activeElement;
     overrideTargetServer = serverName;
+    if (serverName !== "*") overrideScope = null;
     const isFleet = serverName === "*";
     document.getElementById("override-title").textContent = isFleet
       ? "Fleet Maintenance — All Active Servers"
@@ -4391,9 +4982,13 @@ html[data-ui-profile="standard"] .enterprise-only {
     const useSessionAuth = isOperatorOrAdminSession() && (!latestStatus || !latestStatus.demo_mode);
     if (tokRow) tokRow.style.display = useSessionAuth ? "none" : "flex";
     if (isFleet) {
+      const initVal = overrideScope ? `${overrideScope.kind}:${overrideScope.value}` : "*";
+      populateOverrideScopeOptions(initVal);
       document.getElementById("ov-profile").value = "Dell Auto";
       document.getElementById("ov-ttl").value = 30;
     } else {
+      const scopeRow = document.getElementById("ov-scope-row");
+      if (scopeRow) scopeRow.style.display = "none";
       document.getElementById("ov-ttl").value = (latestStatus && latestStatus.override_ttl_minutes) || 120;
     }
     document.getElementById("ov-status").textContent = "";
@@ -4401,7 +4996,26 @@ html[data-ui-profile="standard"] .enterprise-only {
     const tokenInp = document.getElementById("ov-token");
     if (!useSessionAuth && tokenInp && !tokenInp.value) tokenInp.focus();
   }
-  document.getElementById("btn-fleet-maint")?.addEventListener("click", () => openOverrideModal("*"));
+  document.getElementById("ov-scope-select")?.addEventListener("change", (e) => {
+    const val = e.target.value || "*";
+    if (val === "*") {
+      overrideScope = null;
+      document.getElementById("override-title").textContent = "Fleet Maintenance — All Active Servers";
+    } else {
+      const idx = val.indexOf(":");
+      if (idx > 0) {
+        const kind = val.slice(0, idx);
+        const target = val.slice(idx + 1);
+        overrideScope = { kind, value: target };
+        const label = kind === "rack" ? "Rack" : (kind === "group" ? "Thermal Group" : "Tag");
+        document.getElementById("override-title").textContent = `Scoped Maintenance — ${label}: ${target}`;
+      }
+    }
+  });
+  document.getElementById("btn-fleet-maint")?.addEventListener("click", () => {
+    overrideScope = null;
+    openOverrideModal("*");
+  });
   document.querySelectorAll("[data-ov-ttl]").forEach(btn => {
     btn.addEventListener("click", () => {
       const ttlInp = document.getElementById("ov-ttl");
@@ -4430,15 +5044,21 @@ html[data-ui-profile="standard"] .enterprise-only {
       } else {
         headers["Authorization"] = `Bearer ${token}`;
       }
+      const reqBody = (overrideTargetServer === "*" && overrideScope)
+        ? { [overrideScope.kind]: overrideScope.value, profile, ttl_minutes }
+        : { server: overrideTargetServer, profile, ttl_minutes };
       const res = await fetch(apiUrl("api/override"), {
         method: "POST",
         credentials: "same-origin",
         headers,
-        body: JSON.stringify({ server: overrideTargetServer, profile, ttl_minutes }),
+        body: JSON.stringify(reqBody),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      statusEl.textContent = `Applied '${data.profile}' for ${overrideTargetServer}.`;
+      const targetDesc = (overrideTargetServer === "*" && overrideScope)
+        ? `${overrideScope.kind}:${overrideScope.value}`
+        : overrideTargetServer;
+      statusEl.textContent = `Applied '${data.profile}' for ${targetDesc}.`;
       setTimeout(() => { closeModalEl(ovModal); refreshAll(false); }, 600);
     } catch (err) {
       statusEl.textContent = `Error: ${err.message}`;
@@ -4922,6 +5542,16 @@ html[data-ui-profile="standard"] .enterprise-only {
     document.getElementById("ed-static").checked = srv ? Boolean(srv.force_static_mode) : true;
     document.getElementById("ed-pcie").checked = srv ? Boolean(srv.disable_pcie_response) : false;
     document.getElementById("ed-watts").checked = srv ? Boolean(srv.poll_power_watts) : false;
+    const edRack = document.getElementById("ed-rack");
+    if (edRack) edRack.value = (srv && srv.rack) ? srv.rack : "";
+    const edUPos = document.getElementById("ed-u-pos");
+    if (edUPos) edUPos.value = (srv && srv.u_position != null) ? String(srv.u_position) : "";
+    const edUHeight = document.getElementById("ed-u-height");
+    if (edUHeight) edUHeight.value = (srv && srv.u_height != null) ? String(srv.u_height) : "";
+    const edTg = document.getElementById("ed-thermal-group");
+    if (edTg) edTg.value = (srv && srv.thermal_group) ? srv.thermal_group : "";
+    const edTags = document.getElementById("ed-tags");
+    if (edTags) edTags.value = (srv && Array.isArray(srv.tags)) ? srv.tags.join(", ") : "";
     document.getElementById("ed-probe-result").classList.remove("visible");
     toggleEdIfaceFields();
   }
@@ -5020,6 +5650,11 @@ html[data-ui-profile="standard"] .enterprise-only {
     if (reqAuth) reqAuth.checked = Boolean(view.web_ui_require_auth);
     const pubMet = document.getElementById("gl-public-metrics");
     if (pubMet) pubMet.checked = view.web_ui_public_metrics_health !== false;
+    const tg = view.thermal_groups || {};
+    const tgBoost = document.getElementById("tg-boost-pct");
+    if (tgBoost) tgBoost.value = tg.neighbor_emergency_boost_pct != null ? String(tg.neighbor_emergency_boost_pct) : "0";
+    const tgCost = document.getElementById("tg-cost-kwh");
+    if (tgCost) tgCost.value = (view.electricity_cost_per_kwh != null && view.electricity_cost_per_kwh > 0) ? String(view.electricity_cost_per_kwh) : "";
   }
 
   function parseCsvList(raw) {
@@ -5239,6 +5874,9 @@ html[data-ui-profile="standard"] .enterprise-only {
       if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
     } else if (dest === "forward-auth") {
       const card = document.getElementById("gl-forward-auth-card");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+    } else if (dest === "thermal-groups") {
+      const card = document.getElementById("gl-thermal-groups-card");
       if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }
@@ -5706,7 +6344,7 @@ html[data-ui-profile="standard"] .enterprise-only {
     const inletSensor = (document.getElementById("ed-inlet")?.value || "").trim();
     const exhaustSensor = (document.getElementById("ed-exhaust")?.value || "").trim();
     const useConfirm = uiProfile === "enterprise" && Boolean(document.getElementById("ed-commit-confirm")?.checked);
-    return {
+    const payload = {
       original_name: editingOriginalServer ? editingOriginalServer.name : null,
       name,
       enabled: document.getElementById("ed-enabled").checked,
@@ -5729,6 +6367,17 @@ html[data-ui-profile="standard"] .enterprise-only {
       emergency_threshold_c: Number(document.getElementById("ed-emerg").value || 74),
       confirm_timeout_seconds: useConfirm ? 120 : null,
     };
+    // Preservation rule: only send rack/u-slot/thermal-group/tags when editing in Enterprise mode.
+    if (uiProfile === "enterprise") {
+      const uPosRaw = (document.getElementById("ed-u-pos")?.value || "").trim();
+      const uHeightRaw = (document.getElementById("ed-u-height")?.value || "").trim();
+      payload.rack = (document.getElementById("ed-rack")?.value || "").trim();
+      payload.u_position = uPosRaw ? Number(uPosRaw) : 0;
+      payload.u_height = uHeightRaw ? Number(uHeightRaw) : 0;
+      payload.thermal_group = (document.getElementById("ed-thermal-group")?.value || "").trim();
+      payload.tags = parseCsvList(document.getElementById("ed-tags")?.value);
+    }
+    return payload;
   }
 
   document.getElementById("btn-ed-test")?.addEventListener("click", async () => {
@@ -5782,6 +6431,29 @@ html[data-ui-profile="standard"] .enterprise-only {
       document.getElementById("set-status").textContent = useConfirm
         ? "Global timing saved (2m Commit-Confirmed active)."
         : "Global timing saved.";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-tg-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const boostPct = Math.max(0, Math.min(100, Number(document.getElementById("tg-boost-pct")?.value || 0)));
+      const costRaw = (document.getElementById("tg-cost-kwh")?.value || "").trim();
+      const costVal = costRaw ? Number(costRaw) : 0.0;
+      const existingGroups = (settingsCache && settingsCache.thermal_groups && settingsCache.thermal_groups.groups)
+        ? settingsCache.thermal_groups.groups
+        : {};
+      const res = await apiJson("api/settings/global", "PUT", {
+        thermal_groups: {
+          neighbor_emergency_boost_pct: boostPct,
+          groups: existingGroups,
+        },
+        electricity_cost_per_kwh: Number.isFinite(costVal) && costVal >= 0 ? costVal : 0.0,
+      });
+      settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
+      document.getElementById("set-status").textContent = "Thermal groups & power cost settings saved live.";
+      refreshAll(false);
     } catch (err) { setSettingsError(err.message); }
   });
 

@@ -1543,4 +1543,252 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("Wave C: displays BTU/hr & optional monthly cost in Fleet Status without a 5th KPI card, keeps Standard mode clean, and renders interactive Rack Elevation SVG in Enterprise mode", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    // 1. Standard mode on --demo-ui: 4 KPI cards only, BTU/hr shown right beside Watts, zero rack/tag clutter.
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+    await expect(page.locator("#kpi-grid .kpi-card")).toHaveCount(4);
+    await expect(page.locator("#kpi-fleet-sub")).toContainText("W");
+    await expect(page.locator("#kpi-fleet-sub")).toContainText("BTU/hr");
+    await expect(page.locator("#hosts-section-title")).toHaveText("Managed Dell PowerEdge Hosts");
+    await expect(page.locator("#btn-rack-view")).toBeHidden();
+    await expect(page.locator("#enterprise-filter-bar")).toBeHidden();
+    await expect(page.locator("#rack-view-wrap")).toBeHidden();
+    await expect(page.locator('#server-0 .enterprise-only')).toHaveCount(3);
+    for (const loc of await page.locator('#server-0 .enterprise-only').all()) {
+      await expect(loc).toBeHidden();
+    }
+
+    // 2. Enterprise mode on --demo-ui: Rack View SVG, multi-rack selector, click-to-focus card, and rack/tag filtering.
+    await page.goto("/?ui_profile=enterprise");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
+    await expect(page.locator("#btn-rack-view")).toBeVisible();
+    await expect(page.locator("#enterprise-filter-bar")).toBeVisible();
+
+    // Filter by Rack-A (3 hosts) and Tag 'nvme' (1 host), then clear filters.
+    await page.locator("#filter-rack").selectOption("Rack-A");
+    await expect(page.locator("#servers-grid .server-card:visible")).toHaveCount(3);
+    await expect(page.locator("#filter-count-note")).toContainText("Showing 3 of 4 servers");
+    await page.locator("#filter-tag").selectOption("nvme");
+    await expect(page.locator("#servers-grid .server-card:visible")).toHaveCount(1);
+    await expect(page.locator("#server-1")).toBeVisible();
+    await page.locator("#btn-clear-filters").click();
+    await expect(page.locator("#servers-grid .server-card:visible")).toHaveCount(4);
+
+    // Open visual Rack Elevation SVG, verify multi-rack selector & undistorted SVG, switch racks, click block to focus host card.
+    await page.locator("#btn-rack-view").click();
+    await expect(page.locator("#rack-view-wrap")).toBeVisible();
+    await expect(page.locator("#rack-elevation-svg")).toBeVisible();
+    await expect(page.locator("#rack-selector")).toBeVisible();
+    await expect(page.locator('#rack-elevation-svg .rack-server-block')).toHaveCount(3);
+    expect(await page.locator('svg[preserveAspectRatio="none"]').count()).toBe(0);
+
+    await page.locator("#rack-selector").selectOption("Rack-B");
+    await expect(page.locator('#rack-elevation-svg .rack-server-block')).toHaveCount(1);
+    await expect(page.locator("#rack-elevation-svg")).toContainText("remote-standby-01");
+
+    // Clicking a server block in Rack View switches back to Cards and focuses that server.
+    await page.locator('#rack-elevation-svg .rack-server-block').first().click();
+    await expect(page.locator("#rack-view-wrap")).toBeHidden();
+    await expect(page.locator("#servers-grid")).toBeVisible();
+    await expect(page.locator("#server-3")).toBeVisible();
+
+    health.assertHealthy();
+  });
+
+  test("Wave C: supports scoped maintenance override, smart Managed Servers heading, group-precool Standard alert deep-link, and Baseline Drift Reset", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    const overrideCalls = [];
+    const hintAckCalls = [];
+    let currentProfile = "enterprise";
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.web_ui_control_enabled = true;
+      body.ui_profile = currentProfile;
+      body.fleet.estimated_monthly_cost = 48.5;
+      // Mixed vendor fleet triggers smart "Managed Servers" title
+      body.servers[1].bmc_vendor = "supermicro";
+      body.servers[0].warnings = [
+        ...(body.servers[0].warnings || []),
+        {
+          level: "warn",
+          code: "group-precool",
+          message: "Peer storage-2u-nvme in Rack-A in emergency — neighbor pre-cool floor active (55%)",
+        },
+      ];
+      body.warnings = [
+        ...(body.warnings || []),
+        {
+          level: "warn",
+          code: "group-precool",
+          message: "[compute-1u-01] Peer storage-2u-nvme in Rack-A in emergency — neighbor pre-cool floor active (55%)",
+        },
+      ];
+      body.servers[0].thermal_health_hints = [
+        {
+          code: "fan_bearing_drift",
+          title: "Fan bearing wear / intake drag (-19% RPM on Fan1A)",
+          message: "30-day rolling baseline drift detected over 4h: Fan1A at 20% duty: 3100 RPM vs. 3850 RPM baseline (-19%).",
+          median_skew_c: null,
+          median_delta_c: 19,
+          observation_minutes: 240,
+        },
+      ];
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+          username: "admin",
+          role: "admin",
+          auth_method: "session",
+          multi_user_enabled: false,
+          user_count: 1,
+          require_auth: false,
+          forward_auth_enabled: false,
+        }),
+      });
+    });
+    await page.route("**/api/override", async (route) => {
+      const req = route.request().postDataJSON();
+      overrideCalls.push(req);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, scope: "rack", selector: req.rack, count: 2, profile: "BMC Auto", ttl_minutes: req.ttl_minutes }),
+      });
+    });
+    await page.route("**/api/hints/ack", async (route) => {
+      const req = route.request().postDataJSON();
+      hintAckCalls.push(req);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, server: req.server, code: req.code, baseline_reset: Boolean(req.reset_baseline) }),
+      });
+    });
+    await page.route("**/api/settings**", async (route) => {
+      if (route.request().url().includes("/ui-profile")) {
+        const req = route.request().postDataJSON();
+        currentProfile = req.ui_profile;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          config_path: "/app/config/servers.json",
+          config_exists: true,
+          config_writable: true,
+          encryption_at_rest: true,
+          ui_profile: currentProfile,
+          ui_profile_from_env: false,
+          active_enterprise_features: ["Rack Topology (2 racks)", "Thermal Groups"],
+          loop_interval_seconds: 30,
+          command_timeout_seconds: 20,
+          max_runtime_minutes: 0,
+          config_watch_seconds: 15,
+          debug_log_path: null,
+          audit_log_path: null,
+          audit_log_max_mb: 10,
+          syslog: null,
+          web_ui_require_auth: false,
+          web_ui_public_metrics_health: true,
+          forward_auth: null,
+          thermal_groups: { neighbor_emergency_boost_pct: 55, groups: {} },
+          electricity_cost_per_kwh: 0.14,
+          pending_confirm: null,
+          servers: [],
+          settings: {
+            config_path: "/app/config/servers.json",
+            config_exists: true,
+            config_writable: true,
+            encryption_at_rest: true,
+            ui_profile: currentProfile,
+            ui_profile_from_env: false,
+            active_enterprise_features: ["Rack Topology (2 racks)", "Thermal Groups"],
+            loop_interval_seconds: 30,
+            command_timeout_seconds: 20,
+            max_runtime_minutes: 0,
+            config_watch_seconds: 15,
+            debug_log_path: null,
+            audit_log_path: null,
+            audit_log_max_mb: 10,
+            syslog: null,
+            web_ui_require_auth: false,
+            web_ui_public_metrics_health: true,
+            forward_auth: null,
+            thermal_groups: { neighbor_emergency_boost_pct: 55, groups: {} },
+            electricity_cost_per_kwh: 0.14,
+            pending_confirm: null,
+            servers: [],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/auth/users**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, users: [{ username: "admin", role: "admin", enabled: true }], multi_user_enabled: false }),
+      });
+    });
+
+    // 1. Enterprise mode: verify smart heading "Managed Servers", monthly cost "~$49/mo", scoped Rack override, and Reset Baseline button.
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("#hosts-section-title")).toHaveText("Managed Servers");
+    await expect(page.locator("#kpi-fleet-sub")).toContainText("BTU/hr");
+    await expect(page.locator("#kpi-fleet-sub")).toContainText("~$49/mo");
+
+    // Scoped maintenance override for Rack-A
+    await page.locator("#filter-rack").selectOption("Rack-A");
+    await expect(page.locator("#btn-scoped-override")).toBeVisible();
+    await page.locator("#btn-scoped-override").click();
+    await expect(page.locator("#override-modal")).toHaveClass(/open/);
+    await expect(page.locator("#ov-scope-select")).toHaveValue("rack:Rack-A");
+    await page.locator("#btn-apply-override").click();
+    await expect(page.locator("#ov-status")).toContainText("Applied 'BMC Auto' for rack:Rack-A");
+    expect(overrideCalls[0]).toEqual({ rack: "Rack-A", profile: "Dell Auto", ttl_minutes: 30 });
+    await expect(page.locator("#override-modal")).not.toHaveClass(/open/);
+
+    // Reset Baseline button on fan_bearing_drift hint sends reset_baseline: true
+    const resetBtn = page.locator('#server-0 [data-reset-baseline-server="compute-1u-01"]');
+    await expect(resetBtn).toBeVisible();
+    await resetBtn.click();
+    expect(hintAckCalls.length).toBeGreaterThanOrEqual(1);
+    expect(hintAckCalls[0]).toEqual({ server: "compute-1u-01", code: "fan_bearing_drift", reset_baseline: true });
+
+    // 2. Zero-Dead-End Alert Rule in Standard mode: group-precool warning explains peer & deep-links to Enterprise Settings!
+    currentProfile = "standard";
+    await page.locator("#btn-refresh").click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+    const manageBtn = page.locator('#warnings-banner [data-open-enterprise="thermal-groups"]');
+    await expect(manageBtn).toBeVisible();
+    await expect(page.locator("#warnings-banner")).toContainText("Peer storage-2u-nvme in Rack-A in emergency");
+    await manageBtn.click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#gl-thermal-groups-card")).toBeVisible();
+
+    health.assertHealthy();
+  });
 });

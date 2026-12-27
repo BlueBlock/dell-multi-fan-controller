@@ -18,7 +18,7 @@ use crate::auth::{
 use crate::config::{
     parse_config_str_with_env, BmcVendor, FanBand, ForwardAuthConfig, ForwardAuthDefaultRole,
     IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, SyslogConfig, SyslogProtocol,
-    UiProfile,
+    ThermalGroupsConfig, UiProfile,
 };
 use crate::controller::timestamp_rfc3339_now;
 use crate::telemetry::FanBandDto;
@@ -216,6 +216,29 @@ pub struct ForwardAuthSettingsInput {
     pub default_role: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ThermalGroupsSettingsDto {
+    pub neighbor_emergency_boost_pct: u8,
+    pub groups: std::collections::BTreeMap<String, u8>,
+}
+
+impl From<&ThermalGroupsConfig> for ThermalGroupsSettingsDto {
+    fn from(c: &ThermalGroupsConfig) -> Self {
+        Self {
+            neighbor_emergency_boost_pct: c.neighbor_emergency_boost_pct,
+            groups: c.groups.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThermalGroupsSettingsInput {
+    #[serde(default)]
+    pub neighbor_emergency_boost_pct: u8,
+    #[serde(default)]
+    pub groups: std::collections::BTreeMap<String, u8>,
+}
+
 fn default_syslog_port_u16() -> u16 {
     514
 }
@@ -332,6 +355,11 @@ pub struct ServerSettingsView {
     pub detect_failed_fans: bool,
     pub auto_damp_hunting: bool,
     pub disable_pcie_response: bool,
+    pub rack: Option<String>,
+    pub u_position: Option<u8>,
+    pub u_height: Option<u8>,
+    pub thermal_group: Option<String>,
+    pub tags: Vec<String>,
     pub fan_curve: Vec<FanBandDto>,
 }
 
@@ -355,6 +383,8 @@ pub struct SettingsView {
     pub web_ui_require_auth: bool,
     pub web_ui_public_metrics_health: bool,
     pub forward_auth: Option<ForwardAuthSettingsDto>,
+    pub thermal_groups: ThermalGroupsSettingsDto,
+    pub electricity_cost_per_kwh: Option<f64>,
     pub pending_confirm: Option<PendingConfirmView>,
     pub servers: Vec<ServerSettingsView>,
 }
@@ -365,7 +395,7 @@ pub struct FanBandInput {
     pub fan_pct: u8,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ServerUpsertRequest {
     /// Original server name when editing an existing server (omit when creating a new server).
     #[serde(default)]
@@ -431,6 +461,18 @@ pub struct ServerUpsertRequest {
     #[serde(default)]
     pub disable_pcie_response: Option<bool>,
     #[serde(default)]
+    pub rack: Option<String>,
+    /// `None` preserves existing value; `Some(0)` clears; `Some(1..=60)` sets U-slot.
+    #[serde(default)]
+    pub u_position: Option<i64>,
+    /// `None` preserves existing value; `Some(0)` resets to default; `Some(1..=8)` sets height.
+    #[serde(default)]
+    pub u_height: Option<i64>,
+    #[serde(default)]
+    pub thermal_group: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
     pub fan_curve: Option<Vec<FanBandInput>>,
     /// Opt-in Commit-Confirmed auto-revert timeout (`60..=600` seconds).
     #[serde(default)]
@@ -461,6 +503,11 @@ pub struct GlobalSettingsUpdate {
     pub web_ui_public_metrics_health: Option<bool>,
     #[serde(default)]
     pub forward_auth: Option<ForwardAuthSettingsInput>,
+    #[serde(default)]
+    pub thermal_groups: Option<ThermalGroupsSettingsInput>,
+    /// `None` preserves existing value; `Some(0.0)` clears; `Some(v > 0.0)` sets cost per kWh.
+    #[serde(default)]
+    pub electricity_cost_per_kwh: Option<f64>,
     /// Opt-in Commit-Confirmed auto-revert timeout (`60..=600` seconds).
     #[serde(default)]
     pub confirm_timeout_seconds: Option<u64>,
@@ -1085,6 +1132,11 @@ impl SettingsStore {
                 web_ui_require_auth: false,
                 web_ui_public_metrics_health: true,
                 forward_auth: None,
+                thermal_groups: ThermalGroupsSettingsDto {
+                    neighbor_emergency_boost_pct: 0,
+                    groups: std::collections::BTreeMap::new(),
+                },
+                electricity_cost_per_kwh: None,
                 pending_confirm: self.pending_confirm_view(now_ep),
                 servers: Vec::new(),
             });
@@ -1159,6 +1211,11 @@ impl SettingsStore {
                 detect_failed_fans: srv.detect_failed_fans,
                 auto_damp_hunting: srv.auto_damp_hunting,
                 disable_pcie_response: disable_pcie,
+                rack: srv.rack.clone(),
+                u_position: srv.u_position,
+                u_height: srv.u_height,
+                thermal_group: srv.thermal_group.clone(),
+                tags: srv.tags.clone(),
                 fan_curve: srv
                     .fan_curve
                     .iter()
@@ -1190,6 +1247,8 @@ impl SettingsStore {
             web_ui_require_auth: ctrl.web_ui_require_auth,
             web_ui_public_metrics_health: ctrl.web_ui_public_metrics_health,
             forward_auth: ctrl.forward_auth.as_ref().map(ForwardAuthSettingsDto::from),
+            thermal_groups: ThermalGroupsSettingsDto::from(&ctrl.thermal_groups),
+            electricity_cost_per_kwh: ctrl.electricity_cost_per_kwh,
             pending_confirm: self.pending_confirm_view(now_ep),
             servers: views,
         })
@@ -1680,6 +1739,57 @@ impl SettingsStore {
                 }),
             );
             changed_parts.push("forward_auth");
+        }
+        if let Some(ref tg) = req.thermal_groups {
+            if tg.neighbor_emergency_boost_pct > 100 {
+                return Err(format!(
+                    "thermal_groups.neighbor_emergency_boost_pct must be 0..100, got {}",
+                    tg.neighbor_emergency_boost_pct
+                ));
+            }
+            let mut groups_obj = Map::new();
+            for (gname, &pct) in &tg.groups {
+                let clean = gname.trim();
+                if clean.is_empty() {
+                    continue;
+                }
+                if pct > 100 {
+                    return Err(format!(
+                        "thermal_groups.groups[{clean}] must be 0..100, got {pct}"
+                    ));
+                }
+                groups_obj.insert(
+                    clean.to_string(),
+                    json!({ "neighbor_emergency_boost_pct": pct }),
+                );
+            }
+            if tg.neighbor_emergency_boost_pct == 0 && groups_obj.is_empty() {
+                root.remove("thermal_groups");
+            } else {
+                let mut tg_obj = Map::new();
+                tg_obj.insert(
+                    "neighbor_emergency_boost_pct".into(),
+                    json!(tg.neighbor_emergency_boost_pct),
+                );
+                if !groups_obj.is_empty() {
+                    tg_obj.insert("groups".into(), Value::Object(groups_obj));
+                }
+                root.insert("thermal_groups".into(), Value::Object(tg_obj));
+            }
+            changed_parts.push("thermal_groups");
+        }
+        if let Some(cost) = req.electricity_cost_per_kwh {
+            if !cost.is_finite() || !(0.0..=100.0).contains(&cost) {
+                return Err(format!(
+                    "electricity_cost_per_kwh must be 0..100, got {cost}"
+                ));
+            }
+            if cost > 0.0 {
+                root.insert("electricity_cost_per_kwh".into(), json!(cost));
+            } else {
+                root.remove("electricity_cost_per_kwh");
+            }
+            changed_parts.push("power_cost");
         }
 
         let candidate = serde_json::to_string_pretty(&Value::Object(root))
@@ -2378,6 +2488,48 @@ impl SettingsStore {
             } else {
                 // Only clear if the current list is exclusively our well-known Dell PCIe command.
                 obj.remove("pre_static_raw_commands");
+            }
+        }
+        if let Some(ref rack_raw) = req.rack {
+            let trimmed = rack_raw.trim();
+            if trimmed.is_empty() {
+                obj.remove("rack");
+            } else {
+                obj.insert("rack".into(), json!(trimmed));
+            }
+        }
+        if let Some(u_pos) = req.u_position {
+            if u_pos <= 0 {
+                obj.remove("u_position");
+            } else {
+                obj.insert("u_position".into(), json!(u_pos));
+            }
+        }
+        if let Some(u_h) = req.u_height {
+            if u_h <= 0 {
+                obj.remove("u_height");
+            } else {
+                obj.insert("u_height".into(), json!(u_h));
+            }
+        }
+        if let Some(ref tg_raw) = req.thermal_group {
+            let trimmed = tg_raw.trim();
+            if trimmed.is_empty() {
+                obj.remove("thermal_group");
+            } else {
+                obj.insert("thermal_group".into(), json!(trimmed));
+            }
+        }
+        if let Some(ref tags) = req.tags {
+            let clean: Vec<String> = tags
+                .iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if clean.is_empty() {
+                obj.remove("tags");
+            } else {
+                obj.insert("tags".into(), json!(clean));
             }
         }
         if let Some(ref bands) = req.fan_curve {

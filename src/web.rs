@@ -4,9 +4,10 @@ use crate::auth::{
     ip_matches_any_cidr, parse_cidr_list, verify_csrf_and_origin, AuthManager, IpCidr,
     ResolvedIdentity, Role, CSRF_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
 };
+use crate::baseline::{BaselineStore, FAN_BEARING_DRIFT_CODE, THERMAL_DRIFT_CODE};
 use crate::config::{
     ControlStrategy, ControllerConfig, DebugLogMode, FanBand, ForwardAuthConfig, HaConfig,
-    IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, UiProfile,
+    IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, ThermalGroupsConfig, UiProfile,
 };
 use crate::controller::log_line;
 use crate::external::ExternalSensorStatus;
@@ -163,6 +164,7 @@ pub struct WebContext {
     pub control_token: Option<SecretString>,
     pub override_store: Option<OverrideStore>,
     pub override_ttl_minutes: u64,
+    pub baseline_store: Option<BaselineStore>,
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
     pub acked_hints: Arc<Mutex<HashMap<String, f64>>>,
@@ -191,6 +193,7 @@ impl WebContext {
             control_token: None,
             override_store: None,
             override_ttl_minutes: 120,
+            baseline_store: None,
             stop_flag: None,
             active_probes: Arc::new(Mutex::new(HashMap::new())),
             acked_hints: Arc::new(Mutex::new(HashMap::new())),
@@ -272,6 +275,7 @@ impl WebContext {
             guard.ui_profile = view.ui_profile.clone();
             guard.ui_profile_from_env = view.ui_profile_from_env;
             guard.active_enterprise_features = view.active_enterprise_features.clone();
+            guard.electricity_cost_per_kwh = view.electricity_cost_per_kwh;
             TelemetryState::merge_rbac_enterprise_features(
                 &mut guard.active_enterprise_features,
                 user_count,
@@ -2087,6 +2091,8 @@ pub fn route_request_full<R: IpmiRunner>(
                         && req.forward_auth.is_none()
                         && req.web_ui_require_auth.is_none()
                         && req.web_ui_public_metrics_health.is_none()
+                        && req.thermal_groups.is_none()
+                        && req.electricity_cost_per_kwh.is_none()
                     {
                         "settings.ui_profile"
                     } else {
@@ -2226,11 +2232,50 @@ pub fn route_request_full<R: IpmiRunner>(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
-        if server_name.is_empty() || code.is_empty() {
+        let reset_baseline = parsed
+            .get("reset_baseline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if server_name.is_empty() || (!reset_baseline && code.is_empty()) {
             return HttpResponse::json(
                 400,
                 "Bad Request",
-                &json!({"error": "'server' and 'code' are required"}),
+                &json!({"error": "'server' and 'code' are required (or 'server' with 'reset_baseline': true)"}),
+            );
+        }
+        if reset_baseline {
+            if let Some(ref bs) = ctx.baseline_store {
+                bs.reset_host(server_name, now);
+            }
+            if let Ok(mut tel) = ctx.telemetry.write() {
+                tel.clear_baseline_drift_hints(server_name);
+            }
+            if let Ok(mut map) = ctx.acked_hints.lock() {
+                map.remove(&format!("{server_name}::{FAN_BEARING_DRIFT_CODE}"));
+                map.remove(&format!("{server_name}::{THERMAL_DRIFT_CODE}"));
+                if !code.is_empty() {
+                    map.remove(&format!("{server_name}::{code}"));
+                }
+            }
+            ctx.record_audit_with_role(
+                &op_id.username,
+                Some(op_id.role.as_str()),
+                meta.peer_ip,
+                "baseline.reset",
+                server_name,
+                "ok",
+                "Reset 30-day rolling hardware baseline and cleared drift hints",
+            );
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "server": server_name,
+                    "code": if code.is_empty() { "baseline" } else { code },
+                    "baseline_reset": true,
+                    "acked": false,
+                }),
             );
         }
         let unack = parsed
@@ -2424,6 +2469,21 @@ pub fn route_request_full<R: IpmiRunner>(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
+        let scope_group = parsed
+            .get("group")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope_rack = parsed
+            .get("rack")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope_tag = parsed
+            .get("tag")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let profile_raw = parsed
             .get("profile")
             .and_then(Value::as_str)
@@ -2446,6 +2506,17 @@ pub fn route_request_full<R: IpmiRunner>(
             .unwrap_or(false)
             || server_name == "*"
             || server_name.eq_ignore_ascii_case("all");
+        let scope_count = usize::from(fleet_mode)
+            + usize::from(scope_group.is_some())
+            + usize::from(scope_rack.is_some())
+            + usize::from(scope_tag.is_some());
+        if scope_count > 1 {
+            return HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": "Specify at most one scope selector among 'fleet', 'group', 'rack', or 'tag'"}),
+            );
+        }
         let mode = match OverrideMode::parse_profile(profile_raw) {
             Ok(m) => m,
             Err(err) => {
@@ -2454,6 +2525,111 @@ pub fn route_request_full<R: IpmiRunner>(
         };
 
         let servers = ctx.current_servers();
+        if let Some((scope_kind, scope_val)) = scope_group
+            .map(|v| ("group", v))
+            .or_else(|| scope_rack.map(|v| ("rack", v)))
+            .or_else(|| scope_tag.map(|v| ("tag", v)))
+        {
+            let matched_all: Vec<&ServerConfig> = servers
+                .iter()
+                .filter(|s| s.enabled)
+                .filter(|s| match scope_kind {
+                    "group" => s
+                        .effective_thermal_group()
+                        .is_some_and(|g| g.eq_ignore_ascii_case(scope_val)),
+                    "rack" => s
+                        .rack
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(scope_val)),
+                    "tag" => s.tags.iter().any(|t| t.eq_ignore_ascii_case(scope_val)),
+                    _ => false,
+                })
+                .collect();
+            if matched_all.is_empty() {
+                return HttpResponse::json(
+                    404,
+                    "Not Found",
+                    &json!({"error": format!("No enabled servers matched {scope_kind} '{scope_val}'")}),
+                );
+            }
+            let controllable: Vec<&ServerConfig> = matched_all
+                .into_iter()
+                .filter(|s| !s.monitor_only)
+                .collect();
+            if controllable.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("All servers matching {scope_kind} '{scope_val}' are monitor_only")}),
+                );
+            }
+            let mut applied_names = Vec::with_capacity(controllable.len());
+            for srv in controllable {
+                ov_store.set(
+                    &srv.name,
+                    mode,
+                    ttl_minutes.saturating_mul(60),
+                    now,
+                    format!("web-ui-{scope_kind}"),
+                );
+                applied_names.push(srv.name.clone());
+            }
+            let scoped_label = if mode == OverrideMode::DellAuto {
+                "BMC Auto".to_string()
+            } else {
+                mode.as_label()
+            };
+            let ov_action = if mode == OverrideMode::Normal {
+                "override.clear"
+            } else {
+                "override.set"
+            };
+            let target_str = format!("{scope_kind}:{scope_val}");
+            let eff_ttl = if mode == OverrideMode::Normal {
+                0
+            } else {
+                ttl_minutes
+            };
+            let ov_detail = match reason_note {
+                Some(r) => format!(
+                    "Scoped override ({target_str}) '{}' ({} server(s): {}, ttl={}m, reason={r})",
+                    scoped_label,
+                    applied_names.len(),
+                    applied_names.join(", "),
+                    eff_ttl
+                ),
+                None => format!(
+                    "Scoped override ({target_str}) '{}' ({} server(s): {}, ttl={}m)",
+                    scoped_label,
+                    applied_names.len(),
+                    applied_names.join(", "),
+                    eff_ttl
+                ),
+            };
+            ctx.record_audit_with_role(
+                &ov_actor,
+                ov_role,
+                meta.peer_ip,
+                ov_action,
+                &target_str,
+                "ok",
+                &ov_detail,
+            );
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "scope": scope_kind,
+                    "selector": scope_val,
+                    "server": target_str,
+                    "count": applied_names.len(),
+                    "servers": applied_names,
+                    "profile": scoped_label,
+                    "ttl_minutes": eff_ttl,
+                }),
+            );
+        }
         if fleet_mode {
             let active_targets: Vec<&ServerConfig> = servers
                 .iter()
@@ -2667,6 +2843,10 @@ pub fn route_request_full<R: IpmiRunner>(
         "/api/events" => {
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             HttpResponse::json(200, "OK", &json!({"events": guard.events}))
+        }
+        "/api/rack" => {
+            let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
+            HttpResponse::json(200, "OK", &guard.rack_json())
         }
         "/api/history" => {
             let server_idx = parse_query_param(query, "server")
@@ -2941,6 +3121,13 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         ha: HaConfig::default(),
         syslog: None,
         webhooks: Vec::new(),
+        thermal_groups: ThermalGroupsConfig {
+            neighbor_emergency_boost_pct: 50,
+            groups: BTreeMap::new(),
+        },
+        electricity_cost_per_kwh: None,
+        configured_racks: vec!["Rack-A".to_string(), "Rack-B".to_string()],
+        configured_thermal_groups: Vec::new(),
     };
 
     let servers = vec![
@@ -2957,6 +3144,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
             poll_power_watts: true,
+            rack: Some("Rack-A".to_string()),
+            u_position: Some(10),
+            u_height: Some(1),
+            tags: vec!["compute".to_string(), "prod".to_string()],
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -3004,6 +3195,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
             poll_power_watts: true,
+            rack: Some("Rack-A".to_string()),
+            u_position: Some(6),
+            u_height: Some(2),
+            tags: vec!["storage".to_string(), "nvme".to_string()],
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,
@@ -3036,6 +3231,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             idrac_password: SecretString::new("demo-only"),
             emergency_threshold_c: 76,
             poll_power_watts: true,
+            rack: Some("Rack-A".to_string()),
+            u_position: Some(3),
+            u_height: Some(2),
+            tags: vec!["compute".to_string(), "idrac9".to_string()],
             ..ServerConfig::default()
         },
         ServerConfig {
@@ -3046,6 +3245,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             max_fan_rpm_guard: Some(9000),
             command_timeout_seconds: Some(45),
             control_strategy: ControlStrategy::Curve,
+            rack: Some("Rack-B".to_string()),
+            u_position: Some(4),
+            u_height: Some(2),
+            tags: vec!["standby".to_string(), "dr".to_string()],
             fan_curve: vec![
                 FanBand {
                     temp_gte_c: 0,

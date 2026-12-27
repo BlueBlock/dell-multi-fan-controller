@@ -1,7 +1,7 @@
 use crate::auth::{decrypt_secret_value, parse_cidr_list, Role};
 use crate::schedule::{parse_hhmm, parse_weekday, ScheduleRule};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -569,6 +569,11 @@ pub struct ServerConfig {
     pub poll_power_watts: bool,
     pub thermal_hints_enabled: bool,
     pub thermal_hint_skew_threshold_c: Option<i32>,
+    pub rack: Option<String>,
+    pub u_position: Option<u8>,
+    pub u_height: Option<u8>,
+    pub thermal_group: Option<String>,
+    pub tags: Vec<String>,
     pub fan_curve: Vec<FanBand>,
 }
 
@@ -631,12 +636,35 @@ impl Default for ServerConfig {
             poll_power_watts: false,
             thermal_hints_enabled: true,
             thermal_hint_skew_threshold_c: None,
+            rack: None,
+            u_position: None,
+            u_height: None,
+            thermal_group: None,
+            tags: Vec::new(),
             fan_curve: Vec::new(),
         }
     }
 }
 
 impl ServerConfig {
+    /// Effective rack chassis height in rack units (`1..=8`, defaulting to `2`).
+    pub fn effective_u_height(&self) -> u8 {
+        self.u_height.unwrap_or(2).clamp(1, 8)
+    }
+
+    /// Effective thermal coordination group (explicit `thermal_group`, defaulting to `rack`).
+    pub fn effective_thermal_group(&self) -> Option<&str> {
+        self.thermal_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.rack
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
     /// Supermicro fan zones to write (`[0, 1]` by default when unconfigured).
     pub fn effective_supermicro_zones(&self) -> &[u8] {
         if self.supermicro_zones.is_empty() {
@@ -852,7 +880,33 @@ impl ForwardAuthConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Optional fleet thermal-group coordination settings (neighbor emergency pre-cool).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThermalGroupsConfig {
+    /// Default pre-cool fan floor (`0..=100`; `0` = disabled) applied to active peers in the same
+    /// thermal group whenever any peer enters thermal emergency.
+    pub neighbor_emergency_boost_pct: u8,
+    /// Optional per-group `neighbor_emergency_boost_pct` overrides keyed by group name.
+    pub groups: BTreeMap<String, u8>,
+}
+
+impl ThermalGroupsConfig {
+    pub fn is_active(&self) -> bool {
+        self.neighbor_emergency_boost_pct > 0 || self.groups.values().any(|&v| v > 0)
+    }
+
+    pub fn boost_pct_for_group(&self, group: &str) -> u8 {
+        let needle = group.trim();
+        for (k, &v) in &self.groups {
+            if k.eq_ignore_ascii_case(needle) {
+                return v;
+            }
+        }
+        self.neighbor_emergency_boost_pct
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ControllerConfig {
     pub loop_interval_seconds: u64,
     pub command_timeout_seconds: u64,
@@ -877,6 +931,10 @@ pub struct ControllerConfig {
     pub ha: HaConfig,
     pub syslog: Option<SyslogConfig>,
     pub webhooks: Vec<WebhookConfig>,
+    pub thermal_groups: ThermalGroupsConfig,
+    pub electricity_cost_per_kwh: Option<f64>,
+    pub configured_racks: Vec<String>,
+    pub configured_thermal_groups: Vec<String>,
 }
 
 impl Default for ControllerConfig {
@@ -905,6 +963,10 @@ impl Default for ControllerConfig {
             ha: HaConfig::default(),
             syslog: None,
             webhooks: Vec::new(),
+            thermal_groups: ThermalGroupsConfig::default(),
+            electricity_cost_per_kwh: None,
+            configured_racks: Vec::new(),
+            configured_thermal_groups: Vec::new(),
         }
     }
 }
@@ -934,6 +996,19 @@ impl ControllerConfig {
         std::path::PathBuf::from("/logs/audit.jsonl")
     }
 
+    /// Resolve the effective `baselines.json` path: sibling alongside `debug_log_path`, else
+    /// `/logs/baselines.json`.
+    pub fn effective_baselines_path(&self) -> std::path::PathBuf {
+        if let Some(ref dbg) = self.debug_log_path {
+            let dbg_path = Path::new(dbg);
+            if let Some(parent) = dbg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.join("baselines.json");
+            }
+            return std::path::PathBuf::from("baselines.json");
+        }
+        std::path::PathBuf::from("/logs/baselines.json")
+    }
+
     /// List enterprise backend features that are actively configured and running regardless of
     /// whether the Web UI is currently displayed in `standard` or `enterprise` mode.
     pub fn active_enterprise_features(&self) -> Vec<String> {
@@ -957,6 +1032,16 @@ impl ControllerConfig {
                 )
         }) {
             features.push("Incident Webhooks".to_string());
+        }
+        if !self.configured_racks.is_empty() {
+            let n = self.configured_racks.len();
+            features.push(format!(
+                "Rack Topology ({n} rack{})",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        if self.thermal_groups.is_active() || !self.configured_thermal_groups.is_empty() {
+            features.push("Thermal Groups".to_string());
         }
         features
     }
@@ -1258,6 +1343,12 @@ struct RawServerDefaults {
     #[serde(default)]
     thermal_hint_skew_threshold_c: Option<i32>,
     #[serde(default)]
+    rack: Option<String>,
+    #[serde(default)]
+    thermal_group: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default)]
     fan_curve: Option<Vec<RawFanBand>>,
 }
 
@@ -1353,6 +1444,10 @@ struct RawConfig {
     syslog: Option<RawSyslogConfig>,
     #[serde(default)]
     webhooks: Vec<RawWebhookConfig>,
+    #[serde(default)]
+    thermal_groups: Option<serde_json::Value>,
+    #[serde(default)]
+    electricity_cost_per_kwh: Option<f64>,
     #[serde(default)]
     servers: Vec<RawServer>,
 }
@@ -1474,6 +1569,16 @@ struct RawServer {
     thermal_hints_enabled: Option<bool>,
     #[serde(default)]
     thermal_hint_skew_threshold_c: Option<i32>,
+    #[serde(default)]
+    rack: Option<String>,
+    #[serde(default)]
+    u_position: Option<i64>,
+    #[serde(default)]
+    u_height: Option<i64>,
+    #[serde(default)]
+    thermal_group: Option<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
     #[serde(default)]
     fan_curve: Option<Vec<RawFanBand>>,
 }
@@ -2208,6 +2313,81 @@ fn resolve_forward_auth_config(
     }))
 }
 
+fn parse_boost_pct_value(val: &serde_json::Value, label: &str) -> Result<u8, String> {
+    let Some(n) = val.as_i64() else {
+        return Err(format!("{label} must be an integer 0..100, got {val}"));
+    };
+    if !(0..=100).contains(&n) {
+        return Err(format!("{label} must be 0..100, got {n}"));
+    }
+    Ok(n as u8)
+}
+
+fn resolve_thermal_groups_config(
+    raw: Option<serde_json::Value>,
+) -> Result<ThermalGroupsConfig, String> {
+    let Some(val) = raw else {
+        return Ok(ThermalGroupsConfig::default());
+    };
+    if val.is_null() {
+        return Ok(ThermalGroupsConfig::default());
+    }
+    let Some(obj) = val.as_object() else {
+        return Err("thermal_groups must be a JSON object".to_string());
+    };
+    let mut cfg = ThermalGroupsConfig::default();
+    for (k, v) in obj {
+        if k == "neighbor_emergency_boost_pct" {
+            cfg.neighbor_emergency_boost_pct =
+                parse_boost_pct_value(v, "thermal_groups.neighbor_emergency_boost_pct")?;
+        } else if k == "groups" {
+            if v.is_null() {
+                continue;
+            }
+            let Some(gmap) = v.as_object() else {
+                return Err("thermal_groups.groups must be a JSON object".to_string());
+            };
+            for (gname, gval) in gmap {
+                let clean = gname.trim();
+                if clean.is_empty() {
+                    return Err("thermal_groups.groups contains empty group name".to_string());
+                }
+                let pct = if let Some(sub) = gval.as_object() {
+                    if let Some(bv) = sub.get("neighbor_emergency_boost_pct") {
+                        parse_boost_pct_value(
+                            bv,
+                            &format!("thermal_groups.groups[{clean}].neighbor_emergency_boost_pct"),
+                        )?
+                    } else {
+                        0
+                    }
+                } else {
+                    parse_boost_pct_value(gval, &format!("thermal_groups.groups[{clean}]"))?
+                };
+                cfg.groups.insert(clean.to_string(), pct);
+            }
+        } else if let Some(sub) = v.as_object() {
+            // Shorthand per-group entry: { "Rack-A": { "neighbor_emergency_boost_pct": 55 } }
+            let clean = k.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(bv) = sub.get("neighbor_emergency_boost_pct") {
+                let pct = parse_boost_pct_value(
+                    bv,
+                    &format!("thermal_groups[{clean}].neighbor_emergency_boost_pct"),
+                )?;
+                if clean.eq_ignore_ascii_case("default") {
+                    cfg.neighbor_emergency_boost_pct = pct;
+                } else {
+                    cfg.groups.insert(clean.to_string(), pct);
+                }
+            }
+        }
+    }
+    Ok(cfg)
+}
+
 fn resolve_syslog_config(raw: Option<RawSyslogConfig>) -> Result<Option<SyslogConfig>, String> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -2552,8 +2732,18 @@ where
     let syslog = resolve_syslog_config(raw.syslog)?;
     let forward_auth = resolve_forward_auth_config(raw.forward_auth)?;
     let webhooks = resolve_webhooks(raw.webhooks, &env_lookup, require_credentials)?;
+    let thermal_groups = resolve_thermal_groups_config(raw.thermal_groups)?;
+    let electricity_cost_per_kwh = match raw.electricity_cost_per_kwh {
+        Some(v) if !v.is_finite() || !(0.0..=100.0).contains(&v) => {
+            return Err(format!(
+                "electricity_cost_per_kwh must be a finite number between 0 and 100, got {v}"
+            ));
+        }
+        Some(v) if v > 0.0 => Some(v),
+        _ => None,
+    };
 
-    let controller_config = ControllerConfig {
+    let mut controller_config = ControllerConfig {
         loop_interval_seconds: raw.loop_interval_seconds as u64,
         command_timeout_seconds: raw.command_timeout_seconds as u64,
         max_runtime_minutes: raw.max_runtime_minutes as u64,
@@ -2577,6 +2767,10 @@ where
         ha,
         syslog,
         webhooks,
+        thermal_groups,
+        electricity_cost_per_kwh,
+        configured_racks: Vec::new(),
+        configured_thermal_groups: Vec::new(),
     };
 
     if raw.servers.is_empty() {
@@ -3478,6 +3672,40 @@ where
             }
         }
 
+        let rack = item
+            .rack
+            .as_deref()
+            .or(defs.rack.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let u_position = match item.u_position {
+            Some(v) if (1..=60).contains(&v) => Some(v as u8),
+            Some(v) => return Err(format!("{name}: u_position must be 1..60, got {v}")),
+            None => None,
+        };
+        let u_height = match item.u_height {
+            Some(v) if (1..=8).contains(&v) => Some(v as u8),
+            Some(v) => return Err(format!("{name}: u_height must be 1..8, got {v}")),
+            None => None,
+        };
+        let thermal_group = item
+            .thermal_group
+            .as_deref()
+            .or(defs.thermal_group.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut tags = Vec::new();
+        let mut seen_tags = HashSet::new();
+        let raw_tags = item.tags.as_deref().or(defs.tags.as_deref()).unwrap_or(&[]);
+        for t in raw_tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && seen_tags.insert(trimmed.to_ascii_lowercase()) {
+                tags.push(trimmed.to_string());
+            }
+        }
+
         servers.push(ServerConfig {
             name,
             enabled: item.enabled,
@@ -3535,8 +3763,28 @@ where
             poll_power_watts,
             thermal_hints_enabled,
             thermal_hint_skew_threshold_c,
+            rack,
+            u_position,
+            u_height,
+            thermal_group,
+            tags,
             fan_curve,
         });
+    }
+
+    let mut seen_racks = HashSet::new();
+    let mut seen_groups = HashSet::new();
+    for srv in &servers {
+        if let Some(ref r) = srv.rack {
+            if seen_racks.insert(r.to_ascii_lowercase()) {
+                controller_config.configured_racks.push(r.clone());
+            }
+        }
+        if let Some(ref g) = srv.thermal_group {
+            if seen_groups.insert(g.to_ascii_lowercase()) {
+                controller_config.configured_thermal_groups.push(g.clone());
+            }
+        }
     }
 
     Ok((controller_config, servers))

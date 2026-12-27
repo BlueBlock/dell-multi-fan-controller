@@ -1,6 +1,6 @@
 use crate::advisor::{
-    compute_curve_advice, compute_thermal_health_hints_with_threshold, ThermalHealthSample,
-    ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
+    compute_curve_advice, compute_thermal_health_hints_with_threshold, ThermalHealthHint,
+    ThermalHealthSample, ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
 use crate::config::{ControlStrategy, ServerConfig};
 use crate::controller::{build_hunting_suggestion, rotated_log_path};
@@ -384,6 +384,16 @@ impl LogSummary {
 
     /// Render a compact, scrubbed Markdown summary (real host names are anonymized to `Host #N`).
     pub fn to_markdown(&self, servers: Option<&[ServerConfig]>) -> String {
+        self.to_markdown_with_drift(servers, None)
+    }
+
+    /// Render a compact, scrubbed Markdown summary including optional 30-day rolling baseline
+    /// drift hints (real host names, custom rack/thermal-group names, and tags are scrubbed/omitted).
+    pub fn to_markdown_with_drift(
+        &self,
+        servers: Option<&[ServerConfig]>,
+        baseline_drift_hints: Option<&HashMap<String, Vec<ThermalHealthHint>>>,
+    ) -> String {
         let server_map: HashMap<&str, &ServerConfig> = servers
             .map(|list| list.iter().map(|s| (s.name.as_str(), s)).collect())
             .unwrap_or_default();
@@ -399,7 +409,7 @@ impl LogSummary {
             self.files_read, self.parsed_events, self.malformed_lines
         ));
         out.push_str(
-            "- **Privacy:** Server labels anonymized (`Host #1`, `Host #2`, ...); no IPs, hostnames, credentials, or raw error stderr included.\n",
+            "- **Privacy:** Server labels anonymized (`Host #1`, `Host #2`, ...); custom rack/thermal-group names, tags, IPs, hostnames, credentials, and raw error stderr omitted.\n",
         );
 
         if self.host_order.is_empty() {
@@ -625,8 +635,13 @@ impl LogSummary {
             } else {
                 Vec::new()
             };
+            let drift_hints = baseline_drift_hints
+                .and_then(|m| m.get(real_name))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
             let has_footer_bullets = !stats.band_counts.is_empty()
                 || !health_hints.is_empty()
+                || !drift_hints.is_empty()
                 || server_map.contains_key(real_name.as_str());
             if has_footer_bullets {
                 out.push('\n');
@@ -647,6 +662,9 @@ impl LogSummary {
 
             for hint in &health_hints {
                 out.push_str(&format!("- **Thermal health hint:** {}\n", hint.message));
+            }
+            for hint in drift_hints {
+                out.push_str(&format!("- **Baseline drift hint:** {}\n", hint.message));
             }
 
             if let Some(cfg) = server_map.get(real_name.as_str()) {

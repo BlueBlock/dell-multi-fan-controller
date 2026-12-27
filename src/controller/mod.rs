@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::thread;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +59,76 @@ impl ControlMode {
             ControlMode::DellDynamic => "dell-dynamic",
             ControlMode::MonitorOnly => "monitor-only",
         }
+    }
+}
+
+/// Active peer-emergency pre-cool directive for a host in a shared thermal group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupPrecoolRequest {
+    pub group: String,
+    pub peer_host: String,
+    pub boost_pct: u8,
+}
+
+type ThermalGroupStateMap = HashMap<String, (String, BTreeMap<String, bool>)>;
+
+/// Thread-safe coordinator tracking thermal-emergency states per thermal group across concurrent
+/// per-host worker threads.
+#[derive(Debug, Clone, Default)]
+pub struct ThermalGroupCoordinator {
+    /// `group_lower -> (canonical_group_name, server_name -> in_emergency)`
+    inner: Arc<RwLock<ThermalGroupStateMap>>,
+}
+
+impl ThermalGroupCoordinator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn report_emergency(&self, group: &str, server_name: &str, in_emergency: bool) {
+        let clean = group.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_ascii_lowercase();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| (clean.to_string(), BTreeMap::new()));
+        if in_emergency {
+            entry.1.insert(server_name.to_string(), true);
+        } else {
+            entry.1.remove(server_name);
+        }
+    }
+
+    pub fn clear_server(&self, server_name: &str) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        for (_, members) in guard.values_mut() {
+            members.remove(server_name);
+        }
+    }
+
+    /// Return `Some((canonical_group, peer_server_name))` if any other host in `group` is
+    /// currently in thermal emergency.
+    pub fn peer_in_emergency(
+        &self,
+        group: &str,
+        self_server_name: &str,
+    ) -> Option<(String, String)> {
+        let clean = group.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let key = clean.to_ascii_lowercase();
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (canonical, members) = guard.get(&key)?;
+        for (peer, &emerg) in members {
+            if emerg && peer != self_server_name {
+                return Some((canonical.clone(), peer.clone()));
+            }
+        }
+        None
     }
 }
 
@@ -98,6 +169,8 @@ pub struct ServerState {
     pub exhaust_boost_active: bool,
     /// Pre-override Supermicro fan mode byte captured from `raw 0x30 0x45 0x00` before manual control.
     pub saved_supermicro_mode: Option<u8>,
+    /// True while a thermal-group neighbor emergency pre-cool floor is active or holding dwell.
+    pub group_precool_active: bool,
     /// Per-zone runtime state for independent `fan_zones` curves keyed by `fan_id`.
     pub zone_states: BTreeMap<u8, ZoneState>,
 }
@@ -222,6 +295,7 @@ impl DebugLogger {
             )
             || reason.contains("reassert")
             || reason.contains("failed-fan")
+            || reason.contains("group-precool")
     }
 
     fn rotate_if_needed(path: &Path, max_bytes: u64, max_files: u32) -> io::Result<()> {
@@ -351,6 +425,7 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         inlet_boost_active: false,
         exhaust_boost_active: false,
         saved_supermicro_mode: None,
+        group_precool_active: false,
         zone_states: BTreeMap::new(),
     }
 }
@@ -479,6 +554,33 @@ pub fn control_server_full<R: IpmiRunner>(
     external_store: Option<&ExternalTempStore>,
     override_store: Option<&OverrideStore>,
     local_day_min: Option<(u8, u16)>,
+) -> Result<(ServerState, HostTickSnapshot), String> {
+    control_server_coordinated(
+        runner,
+        server,
+        state,
+        timeout_seconds,
+        debug_logger,
+        now_epoch,
+        external_store,
+        override_store,
+        local_day_min,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn control_server_coordinated<R: IpmiRunner>(
+    runner: &R,
+    server: &ServerConfig,
+    state: &ServerState,
+    timeout_seconds: u64,
+    debug_logger: &mut DebugLogger,
+    now_epoch: f64,
+    external_store: Option<&ExternalTempStore>,
+    override_store: Option<&OverrideStore>,
+    local_day_min: Option<(u8, u16)>,
+    peer_precool: Option<&GroupPrecoolRequest>,
 ) -> Result<(ServerState, HostTickSnapshot), String> {
     // Poll thermal & fan telemetry via Redfish REST (strictly read-only) or IPMI SDR.
     let (cpu_sensors, all_temps, parsed_fans, power_watts, pre_chassis_power) = if server
@@ -784,6 +886,7 @@ pub fn control_server_full<R: IpmiRunner>(
             inlet_boost_active: false,
             exhaust_boost_active: false,
             saved_supermicro_mode: state.saved_supermicro_mode,
+            group_precool_active: false,
             zone_states: state.zone_states.clone(),
         };
         let snap = HostTickSnapshot {
@@ -901,6 +1004,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active: state.inlet_boost_active,
                 exhaust_boost_active: state.exhaust_boost_active,
                 saved_supermicro_mode,
+                group_precool_active: false,
                 zone_states: state.zone_states.clone(),
             };
             let snap = HostTickSnapshot {
@@ -987,6 +1091,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active: false,
                 exhaust_boost_active: false,
                 saved_supermicro_mode,
+                group_precool_active: false,
                 zone_states: state.zone_states.clone(),
             };
             let snap = HostTickSnapshot {
@@ -1215,6 +1320,7 @@ pub fn control_server_full<R: IpmiRunner>(
                 inlet_boost_active,
                 exhaust_boost_active,
                 saved_supermicro_mode,
+                group_precool_active: false,
                 zone_states: zone_eval.next_states.clone(),
             };
             let zone_dtos = build_all_zone_dtos(server, desired_fan, &zone_eval.dtos);
@@ -1464,6 +1570,37 @@ pub fn control_server_full<R: IpmiRunner>(
         }
     }
 
+    // Thermal-group neighbor emergency pre-cool floor (skipped for monitor_only which returned above).
+    // Clears cleanly with normal dwell once the peer recovers.
+    let mut group_precool_active_next = false;
+    let mut group_precool_group_snap: Option<String> = None;
+    let mut group_precool_peer_snap: Option<String> = None;
+    if let Some(pc) = peer_precool.filter(|p| p.boost_pct > 0) {
+        if pc.boost_pct > desired_fan {
+            desired_fan = pc.boost_pct.min(100);
+            reason_parts.push(format!("group-precool:{}", pc.group));
+            group_precool_active_next = true;
+            group_precool_group_snap = Some(pc.group.clone());
+            group_precool_peer_snap = Some(pc.peer_host.clone());
+        }
+        for (fan_id, z_pct) in &mut zone_eval.overrides {
+            if pc.boost_pct > *z_pct {
+                *z_pct = pc.boost_pct.min(100);
+                if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                    dto.fan_pct = *z_pct;
+                    dto.reason = format!("{}+group-precool:{}", dto.reason, pc.group);
+                }
+            }
+        }
+    } else if state.group_precool_active && desired_fan < eval_state.fan_pct {
+        let held_long_enough = (now_epoch - eval_state.last_change_epoch) >= eff_dwell as f64;
+        if !held_long_enough {
+            desired_fan = eval_state.fan_pct;
+            group_precool_active_next = true;
+            reason_parts.push("hold-precool-dwell".to_string());
+        }
+    }
+
     // Hard safety: under force_static_mode, a failed/stalled fan ALWAYS boosts remaining fans.
     if !failed_fans.is_empty() {
         let top = server.fan_curve.last().map_or(50, |b| b.fan_pct);
@@ -1631,6 +1768,7 @@ pub fn control_server_full<R: IpmiRunner>(
             inlet_boost_active,
             exhaust_boost_active,
             saved_supermicro_mode,
+            group_precool_active: group_precool_active_next,
             zone_states: zone_eval.next_states,
         };
         let snap = HostTickSnapshot {
@@ -1666,6 +1804,8 @@ pub fn control_server_full<R: IpmiRunner>(
             active_schedule: active_schedule_name,
             active_override: active_override_label,
             override_remaining_seconds: override_rem_secs,
+            group_precool_group: group_precool_group_snap,
+            group_precool_peer: group_precool_peer_snap,
         };
         return Ok((next, snap));
     }
@@ -1750,6 +1890,7 @@ pub fn control_server_full<R: IpmiRunner>(
         inlet_boost_active,
         exhaust_boost_active,
         saved_supermicro_mode,
+        group_precool_active: group_precool_active_next,
         zone_states: zone_eval.next_states,
     };
     let snap = HostTickSnapshot {
@@ -1785,6 +1926,8 @@ pub fn control_server_full<R: IpmiRunner>(
         active_schedule: active_schedule_name,
         active_override: active_override_label,
         override_remaining_seconds: override_rem_secs,
+        group_precool_group: group_precool_group_snap,
+        group_precool_peer: group_precool_peer_snap,
     };
     Ok((next, snap))
 }

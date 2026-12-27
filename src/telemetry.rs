@@ -2,6 +2,7 @@ use crate::advisor::{
     compute_curve_advice, compute_thermal_health_hints_with_threshold, CurveAdvice,
     ThermalHealthHint, ThermalHealthSample, ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
+use crate::baseline::is_baseline_drift_hint_code;
 use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig, UiProfile};
 use crate::controller::timestamp_now;
 use crate::external::ExternalSensorStatus;
@@ -147,6 +148,8 @@ pub struct HostTickSnapshot {
     pub active_schedule: Option<String>,
     pub active_override: Option<String>,
     pub override_remaining_seconds: Option<u64>,
+    pub group_precool_group: Option<String>,
+    pub group_precool_peer: Option<String>,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -194,6 +197,13 @@ pub struct LiveHostSnapshot {
     pub active_schedule: Option<String>,
     pub active_override: Option<String>,
     pub override_remaining_seconds: Option<u64>,
+    pub rack: Option<String>,
+    pub u_position: Option<u8>,
+    pub u_height: u8,
+    pub thermal_group: Option<String>,
+    pub tags: Vec<String>,
+    pub group_precool_group: Option<String>,
+    pub group_precool_peer: Option<String>,
     pub curve_interpolation: String,
     pub control_strategy: String,
     pub pid_target_temp_c: Option<i32>,
@@ -202,6 +212,8 @@ pub struct LiveHostSnapshot {
     pub pid_max_fan_pct: Option<u8>,
     pub curve_advice: Option<CurveAdvice>,
     pub thermal_health_hints: Vec<ThermalHealthHint>,
+    #[serde(skip_serializing)]
+    pub baseline_drift_hints: Vec<ThermalHealthHint>,
     #[serde(skip_serializing)]
     pub thermal_hints_enabled: bool,
     #[serde(skip_serializing)]
@@ -303,6 +315,13 @@ impl LiveHostSnapshot {
             active_schedule: None,
             active_override: None,
             override_remaining_seconds: None,
+            rack: server.rack.clone(),
+            u_position: server.u_position,
+            u_height: server.effective_u_height(),
+            thermal_group: server.effective_thermal_group().map(str::to_string),
+            tags: server.tags.clone(),
+            group_precool_group: None,
+            group_precool_peer: None,
             curve_interpolation: server.curve_interpolation.as_str().to_string(),
             control_strategy: server.control_strategy.as_str().to_string(),
             pid_target_temp_c: pid_target,
@@ -311,6 +330,7 @@ impl LiveHostSnapshot {
             pid_max_fan_pct: pid_max,
             curve_advice: None,
             thermal_health_hints: Vec::new(),
+            baseline_drift_hints: Vec::new(),
             thermal_hints_enabled: server.thermal_hints_enabled,
             thermal_hint_skew_threshold_c: server.thermal_hint_skew_threshold_c,
             emergency_threshold_c: server.emergency_threshold_c,
@@ -387,6 +407,19 @@ impl LiveHostSnapshot {
                 level: "crit".to_string(),
                 code: "emergency-thermal".to_string(),
                 message: msg,
+            });
+        }
+
+        if !self.monitor_only && self.group_precool_group.is_some() {
+            let grp = self.group_precool_group.as_deref().unwrap_or("group");
+            let peer = self.group_precool_peer.as_deref().unwrap_or("peer");
+            warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "group-precool".to_string(),
+                message: format!(
+                    "Peer {peer} in {grp} in emergency — neighbor pre-cool floor active ({}%)",
+                    self.fan_pct
+                ),
             });
         }
 
@@ -537,8 +570,13 @@ impl LiveHostSnapshot {
         let skew_thresh = self
             .thermal_hint_skew_threshold_c
             .unwrap_or(SOCKET_SKEW_HINT_THRESHOLD_C);
-        self.thermal_health_hints =
-            compute_thermal_health_hints_with_threshold(&samples, skew_thresh);
+        let mut hints = compute_thermal_health_hints_with_threshold(&samples, skew_thresh);
+        for bh in &self.baseline_drift_hints {
+            if !hints.iter().any(|h| h.code == bh.code) {
+                hints.push(bh.clone());
+            }
+        }
+        self.thermal_health_hints = hints;
     }
 }
 
@@ -563,6 +601,7 @@ pub struct TelemetryState {
     pub ui_profile: String,
     pub ui_profile_from_env: bool,
     pub active_enterprise_features: Vec<String>,
+    pub electricity_cost_per_kwh: Option<f64>,
     pub syslog_warning: Option<String>,
     pub forward_auth_spoof_warning: Option<String>,
     pub forward_auth_spoof_count: u64,
@@ -621,6 +660,7 @@ impl TelemetryState {
             ui_profile: controller_config.ui_profile.as_str().to_string(),
             ui_profile_from_env: controller_config.ui_profile_from_env,
             active_enterprise_features: controller_config.active_enterprise_features(),
+            electricity_cost_per_kwh: controller_config.electricity_cost_per_kwh,
             syslog_warning: None,
             forward_auth_spoof_warning: None,
             forward_auth_spoof_count: 0,
@@ -665,6 +705,7 @@ impl TelemetryState {
                 .to_string(),
             ui_profile_from_env: env_ui_profile.is_some(),
             active_enterprise_features: Vec::new(),
+            electricity_cost_per_kwh: None,
             syslog_warning: None,
             forward_auth_spoof_warning: None,
             forward_auth_spoof_count: 0,
@@ -690,8 +731,23 @@ impl TelemetryState {
         self.ui_profile = controller_config.ui_profile.as_str().to_string();
         self.ui_profile_from_env = controller_config.ui_profile_from_env;
         self.active_enterprise_features = controller_config.active_enterprise_features();
+        self.electricity_cost_per_kwh = controller_config.electricity_cost_per_kwh;
         self.loop_interval_seconds = controller_config.loop_interval_seconds;
         self.max_runtime_minutes = controller_config.max_runtime_minutes;
+    }
+
+    /// Update 30-day rolling baseline drift hints for `server_name` and merge them into live hints.
+    pub fn set_baseline_drift_hints(&mut self, server_name: &str, hints: Vec<ThermalHealthHint>) {
+        if let Some(&idx) = self.name_to_index.get(server_name) {
+            let host = &mut self.servers[idx];
+            host.baseline_drift_hints = hints;
+            host.recompute_thermal_health_hints();
+        }
+    }
+
+    /// Clear 30-day rolling baseline drift hints immediately (e.g. after `baseline.reset`).
+    pub fn clear_baseline_drift_hints(&mut self, server_name: &str) {
+        self.set_baseline_drift_hints(server_name, Vec::new());
     }
 
     /// Record a rejected spoofed Forward-Auth header from an untrusted TCP peer so the Web UI
@@ -776,6 +832,7 @@ impl TelemetryState {
         self.ui_profile = controller_config.ui_profile.as_str().to_string();
         self.ui_profile_from_env = controller_config.ui_profile_from_env;
         self.active_enterprise_features = controller_config.active_enterprise_features();
+        self.electricity_cost_per_kwh = controller_config.electricity_cost_per_kwh;
         self.servers = next_servers;
         self.name_to_index = next_index;
         self.apply_hot_reload_configs(enabled_servers, now_epoch);
@@ -980,6 +1037,8 @@ impl TelemetryState {
             host.active_schedule = tick.active_schedule;
             host.active_override = tick.active_override;
             host.override_remaining_seconds = tick.override_remaining_seconds;
+            host.group_precool_group = tick.group_precool_group;
+            host.group_precool_peer = tick.group_precool_peer;
             host.last_error = None;
             host.consecutive_errors = 0;
 
@@ -1202,6 +1261,11 @@ impl TelemetryState {
                 host.monitor_only = srv.monitor_only;
                 host.bmc_vendor = srv.bmc_vendor.as_str().to_string();
                 host.top_level_curve_unused = srv.top_level_curve_unused;
+                host.rack = srv.rack.clone();
+                host.u_position = srv.u_position;
+                host.u_height = srv.effective_u_height();
+                host.thermal_group = srv.effective_thermal_group().map(str::to_string);
+                host.tags = srv.tags.clone();
                 host.thermal_hints_enabled = srv.thermal_hints_enabled;
                 host.thermal_hint_skew_threshold_c = srv.thermal_hint_skew_threshold_c;
                 host.recompute_thermal_health_hints();
@@ -1510,13 +1574,26 @@ impl TelemetryState {
 
         out.push_str("# HELP dmfc_server_power_watts Instantaneous system power consumption in Watts (when poll_power_watts is enabled).\n");
         out.push_str("# TYPE dmfc_server_power_watts gauge\n");
+        let mut fleet_watts_sum: u32 = 0;
+        let mut any_watts = false;
         for host in &self.servers {
             if let Some(w) = host.power_watts {
+                fleet_watts_sum = fleet_watts_sum.saturating_add(w);
+                any_watts = true;
                 out.push_str(&format!(
                     "dmfc_server_power_watts{{server=\"{}\"}} {w}\n",
                     prom_escape(&host.name)
                 ));
             }
+        }
+        if any_watts {
+            let btu_hr = f64::from(fleet_watts_sum) * 3.41214;
+            out.push_str("# HELP dmfc_fleet_power_watts Total instantaneous fleet power consumption in Watts.\n");
+            out.push_str("# TYPE dmfc_fleet_power_watts gauge\n");
+            out.push_str(&format!("dmfc_fleet_power_watts {fleet_watts_sum}\n"));
+            out.push_str("# HELP dmfc_fleet_btu_per_hour Estimated total fleet heat output in BTU/hr (watts * 3.41214).\n");
+            out.push_str("# TYPE dmfc_fleet_btu_per_hour gauge\n");
+            out.push_str(&format!("dmfc_fleet_btu_per_hour {btu_hr:.2}\n"));
         }
 
         out.push_str("# HELP dmfc_server_fan_duty_percent Target static fan duty percentage.\n");
@@ -1820,6 +1897,22 @@ impl TelemetryState {
         }
 
         out.push_str(
+            "# HELP dmfc_server_baseline_drift_hints Number of active 30-day rolling baseline drift hints per host.\n",
+        );
+        out.push_str("# TYPE dmfc_server_baseline_drift_hints gauge\n");
+        for host in &self.servers {
+            let drift_count = host
+                .thermal_health_hints
+                .iter()
+                .filter(|h| is_baseline_drift_hint_code(&h.code))
+                .count();
+            out.push_str(&format!(
+                "dmfc_server_baseline_drift_hints{{server=\"{}\"}} {drift_count}\n",
+                prom_escape(&host.name)
+            ));
+        }
+
+        out.push_str(
             "# HELP dmfc_server_band_transitions_total Total band transitions since startup.\n",
         );
         out.push_str("# TYPE dmfc_server_band_transitions_total counter\n");
@@ -1878,8 +1971,126 @@ impl TelemetryState {
                 }
             }
         }
+        let mut drift_map: HashMap<String, Vec<ThermalHealthHint>> = HashMap::new();
+        for host in &self.servers {
+            let drift: Vec<ThermalHealthHint> = host
+                .thermal_health_hints
+                .iter()
+                .filter(|h| is_baseline_drift_hint_code(&h.code))
+                .cloned()
+                .collect();
+            if !drift.is_empty() {
+                drift_map.insert(host.name.clone(), drift);
+            }
+        }
         let summary = LogSummary::from_jsonl(&jsonl);
-        summary.to_markdown(Some(configs))
+        summary.to_markdown_with_drift(Some(configs), Some(&drift_map))
+    }
+
+    /// Build sanitized visual Rack Elevation metadata (`GET /api/rack`) with zero IPs/credentials.
+    pub fn rack_json(&self) -> Value {
+        let mut by_rack: BTreeMap<String, Vec<&LiveHostSnapshot>> = BTreeMap::new();
+        let mut unassigned: Vec<&LiveHostSnapshot> = Vec::new();
+        let mut groups_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut tags_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+        for host in &self.servers {
+            if let Some(ref g) = host.thermal_group {
+                if !g.trim().is_empty() {
+                    groups_set.insert(g.clone());
+                }
+            }
+            for t in &host.tags {
+                if !t.trim().is_empty() {
+                    tags_set.insert(t.clone());
+                }
+            }
+            if let Some(r) = host
+                .rack
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                by_rack.entry(r.to_string()).or_default().push(host);
+            } else {
+                unassigned.push(host);
+            }
+        }
+
+        let serialize_host = |h: &LiveHostSnapshot| {
+            let emerg = (h.mode == "dell-dynamic" && h.reason != "override-dell-auto")
+                || h.reason.contains("emergency")
+                || h.cpu_temp_c.is_some_and(|t| t >= h.emergency_threshold_c);
+            json!({
+                "index": h.index,
+                "name": h.name,
+                "rack": h.rack,
+                "u_position": h.u_position,
+                "u_height": h.u_height,
+                "thermal_group": h.thermal_group,
+                "tags": h.tags,
+                "mode": h.mode,
+                "reason": h.reason,
+                "bmc_vendor": h.bmc_vendor,
+                "monitor_only": h.monitor_only,
+                "chassis_power": h.chassis_power,
+                "cpu_temp_c": h.cpu_temp_c,
+                "inlet_temp_c": h.inlet_temp_c,
+                "exhaust_temp_c": h.exhaust_temp_c,
+                "fan_pct": h.fan_pct,
+                "max_fan_rpm": h.max_fan_rpm,
+                "power_watts": h.power_watts,
+                "emergency_threshold_c": h.emergency_threshold_c,
+                "emergency_active": emerg,
+                "group_precool_active": h.group_precool_group.is_some(),
+                "group_precool_peer": h.group_precool_peer,
+            })
+        };
+
+        let mut racks_out = Vec::with_capacity(by_rack.len());
+        for (rack_name, hosts) in by_rack {
+            let max_u: u8 = hosts
+                .iter()
+                .map(|h| {
+                    let pos = h.u_position.unwrap_or(1);
+                    pos.saturating_add(h.u_height.saturating_sub(1))
+                })
+                .max()
+                .unwrap_or(12);
+            let u_capacity: u8 = if max_u <= 12 {
+                12
+            } else if max_u <= 24 {
+                24
+            } else if max_u <= 42 {
+                42
+            } else {
+                max_u.min(60)
+            };
+            let rack_watts_vec: Vec<u32> = hosts.iter().filter_map(|h| h.power_watts).collect();
+            let total_power_watts: Option<u32> = if rack_watts_vec.is_empty() {
+                None
+            } else {
+                Some(rack_watts_vec.into_iter().sum())
+            };
+            let total_btu_per_hour =
+                total_power_watts.map(|w| (f64::from(w) * 3.41214 * 10.0).round() / 10.0);
+            let servers_json: Vec<Value> = hosts.into_iter().map(serialize_host).collect();
+            racks_out.push(json!({
+                "name": rack_name,
+                "u_capacity": u_capacity,
+                "total_power_watts": total_power_watts,
+                "total_btu_per_hour": total_btu_per_hour,
+                "servers": servers_json,
+            }));
+        }
+
+        let unassigned_json: Vec<Value> = unassigned.into_iter().map(serialize_host).collect();
+        json!({
+            "racks": racks_out,
+            "unassigned": unassigned_json,
+            "thermal_groups": groups_set.into_iter().collect::<Vec<_>>(),
+            "tags": tags_set.into_iter().collect::<Vec<_>>(),
+        })
     }
 
     pub fn status_json(&self, now_epoch: f64) -> Value {
@@ -1932,6 +2143,17 @@ impl TelemetryState {
                 Some(watts.into_iter().sum())
             }
         };
+        let total_btu_per_hour: Option<f64> =
+            total_power_watts.map(|w| (f64::from(w) * 3.41214 * 10.0).round() / 10.0);
+        let estimated_monthly_kwh: Option<f64> =
+            total_power_watts.map(|w| ((f64::from(w) * 730.0 / 1000.0) * 10.0).round() / 10.0);
+        let estimated_monthly_cost: Option<f64> =
+            match (estimated_monthly_kwh, self.electricity_cost_per_kwh) {
+                (Some(kwh), Some(rate)) if rate > 0.0 => {
+                    Some(((kwh * rate) * 100.0).round() / 100.0)
+                }
+                _ => None,
+            };
         let active_duties: Vec<u64> = self
             .servers
             .iter()
@@ -2056,6 +2278,9 @@ impl TelemetryState {
                 "peak_fan_rpm": peak_fan_rpm,
                 "avg_fan_pct": avg_fan_pct,
                 "total_power_watts": total_power_watts,
+                "total_btu_per_hour": total_btu_per_hour,
+                "estimated_monthly_kwh": estimated_monthly_kwh,
+                "estimated_monthly_cost": estimated_monthly_cost,
                 "warning_count": fleet_warnings.len(),
             },
             "warnings": fleet_warnings,
@@ -2121,6 +2346,7 @@ pub fn is_notable_event(prev_mode: &str, mode: &str, reason: &str) -> bool {
         )
         || reason.contains("rpm-guard-reassert")
         || reason.contains("failed-fan")
+        || reason.contains("group-precool")
 }
 
 fn parse_local_ts_to_epoch(raw: &str) -> Option<f64> {

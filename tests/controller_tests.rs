@@ -5065,6 +5065,7 @@ fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
         ha: HaConfig::default(),
         syslog: None,
         webhooks: Vec::new(),
+        ..ControllerConfig::default()
     };
     let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
     let mut logger = DebugLogger::new(None);
@@ -6585,6 +6586,7 @@ fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
         disable_pcie_response: Some(false),
         fan_curve: None,
         confirm_timeout_seconds: None,
+        ..ServerUpsertRequest::default()
     };
     let view = store.save_server(&upsert).unwrap();
     let saved = &view.servers[0];
@@ -8658,6 +8660,7 @@ fn ui_profile_round_trip_preserves_enterprise_syslog_across_standard_saves() {
         disable_pcie_response: None,
         fan_curve: None,
         confirm_timeout_seconds: None,
+        ..ServerUpsertRequest::default()
     };
     let view_after_srv = store.save_server(&upsert).unwrap();
     assert_eq!(view_after_srv.servers[0].emergency_threshold_c, 76);
@@ -8811,6 +8814,7 @@ fn commit_confirmed_defers_secret_cleanup_and_auto_reverts_on_crash_or_triggers(
         disable_pcie_response: None,
         fan_curve: None,
         confirm_timeout_seconds: None,
+        ..ServerUpsertRequest::default()
     };
     store
         .save_server(&make_upsert("r630-alpha", "192.0.2.10", "AlphaSecret#1"))
@@ -10200,4 +10204,754 @@ fn forward_auth_cidr_matching_spoof_rejection_require_auth_and_standard_preserva
         .status_code,
         200
     );
+}
+
+#[test]
+fn test_wave_c_thermal_group_precool_monitor_isolation_and_dwell_recovery() {
+    use dell_multi_fan_controller::controller::{
+        control_server_coordinated, GroupPrecoolRequest, ThermalGroupCoordinator,
+    };
+
+    let coord = ThermalGroupCoordinator::new();
+
+    let mut active_peer = make_server();
+    active_peer.name = "rack-a-peer-active".to_string();
+    active_peer.rack = Some("Rack-A".to_string());
+    active_peer.min_step_hold_seconds = 180;
+    active_peer.hysteresis_down_c = 2;
+    active_peer.fan_curve = vec![
+        FanBand {
+            temp_gte_c: 0,
+            fan_pct: 15,
+        },
+        FanBand {
+            temp_gte_c: 55,
+            fan_pct: 30,
+        },
+        FanBand {
+            temp_gte_c: 65,
+            fan_pct: 45,
+        },
+    ];
+
+    let mut monitor_peer = active_peer.clone();
+    monitor_peer.name = "rack-a-peer-monitor".to_string();
+    monitor_peer.monitor_only = true;
+
+    let temp_cool =
+        "Temp | 0Eh | ok | 3.1 | 44 degrees C\nInlet Temp | 04h | ok | 7.1 | 22 degrees C\n";
+    let fans_ok = "Fan1 | 30h | ok | 7.1 | 3600 RPM\n";
+
+    // Tick 1 (t=1000): normal startup without peer emergency -> 15% static.
+    let mock1 = MockIpmi::from_outputs(&[temp_cool, fans_ok, "", ""]);
+    let mut dbg = DebugLogger::new(None);
+    let (st1, snap1) = control_server_coordinated(
+        &mock1,
+        &active_peer,
+        &initial_state(&active_peer),
+        10,
+        &mut dbg,
+        1000.0,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap1.fan_pct, 15);
+    assert!(snap1.group_precool_group.is_none());
+
+    // Another server in Rack-A enters thermal emergency!
+    coord.report_emergency("Rack-A", "rack-a-hot-host", true);
+    let (grp, peer) = coord
+        .peer_in_emergency("Rack-A", &active_peer.name)
+        .expect("peer emergency must be visible to other Rack-A hosts");
+    assert_eq!(grp, "Rack-A");
+    assert_eq!(peer, "rack-a-hot-host");
+    // The hot host itself should not self-trigger pre-cool.
+    assert!(coord
+        .peer_in_emergency("Rack-A", "rack-a-hot-host")
+        .is_none());
+
+    let precool = GroupPrecoolRequest {
+        group: grp.clone(),
+        peer_host: peer.clone(),
+        boost_pct: 55,
+    };
+
+    // Tick 2 (t=1030): active peer applies max(15, 55) = 55% with reason group-precool:Rack-A.
+    let mock2 = MockIpmi::from_outputs(&[temp_cool, fans_ok, "", ""]);
+    let (st2, snap2) = control_server_coordinated(
+        &mock2,
+        &active_peer,
+        &st1,
+        10,
+        &mut dbg,
+        1030.0,
+        None,
+        None,
+        None,
+        Some(&precool),
+    )
+    .unwrap();
+    assert_eq!(snap2.fan_pct, 55);
+    assert!(
+        snap2.reason.contains("group-precool:Rack-A"),
+        "expected group-precool:Rack-A, got {}",
+        snap2.reason
+    );
+    assert_eq!(snap2.group_precool_group.as_deref(), Some("Rack-A"));
+    assert_eq!(snap2.group_precool_peer.as_deref(), Some("rack-a-hot-host"));
+    assert!(st2.group_precool_active);
+
+    // Monitor-only peer in the same Rack-A MUST strictly skip fan writes (0 raw commands!).
+    let mock_mon = MockIpmi::from_outputs(&[temp_cool, fans_ok]);
+    let (_st_mon, snap_mon) = control_server_coordinated(
+        &mock_mon,
+        &monitor_peer,
+        &initial_state(&monitor_peer),
+        10,
+        &mut dbg,
+        1030.0,
+        None,
+        None,
+        None,
+        Some(&precool),
+    )
+    .unwrap();
+    assert_eq!(snap_mon.mode, "monitor-only");
+    assert_eq!(snap_mon.fan_pct, 0);
+    assert!(
+        mock_mon
+            .recorded_args()
+            .iter()
+            .all(|cmd| !cmd.iter().any(|arg| arg == "raw")),
+        "monitor_only host must execute zero raw IPMI writes during peer emergency"
+    );
+
+    // Peer recovers at t=1060 (only 30s elapsed < 180s dwell) -> active peer holds 55% during dwell!
+    coord.report_emergency("Rack-A", "rack-a-hot-host", false);
+    assert!(coord
+        .peer_in_emergency("Rack-A", &active_peer.name)
+        .is_none());
+
+    let mock3 = MockIpmi::from_outputs(&[temp_cool, fans_ok]);
+    let (st3, snap3) = control_server_coordinated(
+        &mock3,
+        &active_peer,
+        &st2,
+        10,
+        &mut dbg,
+        1060.0,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        snap3.fan_pct, 55,
+        "must hold pre-cool duty until normal dwell expires"
+    );
+    assert!(st3.group_precool_active);
+
+    // At t=1220 (190s >= 180s dwell elapsed) -> cleanly steps back down to normal 15%!
+    let mock4 = MockIpmi::from_outputs(&[temp_cool, fans_ok, "", ""]);
+    let (st4, snap4) = control_server_coordinated(
+        &mock4,
+        &active_peer,
+        &st3,
+        10,
+        &mut dbg,
+        1220.0,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap4.fan_pct, 15);
+    assert!(!st4.group_precool_active);
+    assert!(snap4.group_precool_group.is_none());
+}
+
+#[test]
+fn test_wave_c_standard_mode_preserves_rack_group_tags_cost_and_active_features() {
+    use dell_multi_fan_controller::config::load_config;
+    use dell_multi_fan_controller::settings::{
+        GlobalSettingsUpdate, ServerUpsertRequest, SettingsStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let raw = r#"{
+        "ui_profile": "enterprise",
+        "loop_interval_seconds": 30,
+        "electricity_cost_per_kwh": 0.16,
+        "thermal_groups": {
+            "neighbor_emergency_boost_pct": 50,
+            "groups": {
+                "Row-1": { "neighbor_emergency_boost_pct": 65 }
+            }
+        },
+        "servers": [
+            {
+                "name": "r630-node-1",
+                "enabled": true,
+                "idrac_host": "192.0.2.10",
+                "idrac_username": "root",
+                "idrac_password": "DemoPassword#1",
+                "rack": "Rack-A",
+                "u_position": 10,
+                "u_height": 1,
+                "thermal_group": "Row-1",
+                "tags": ["compute", "prod"],
+                "poll_power_watts": true,
+                "fan_curve": [{"temp_gte_c": 0, "fan_pct": 15}]
+            }
+        ]
+    }"#;
+    std::fs::write(&cfg_path, raw).unwrap();
+
+    let (ctrl, servers) = load_config(&cfg_path).unwrap();
+    assert_eq!(ctrl.electricity_cost_per_kwh, Some(0.16));
+    assert_eq!(ctrl.thermal_groups.neighbor_emergency_boost_pct, 50);
+    assert_eq!(ctrl.thermal_groups.boost_pct_for_group("Row-1"), 65);
+    assert_eq!(ctrl.thermal_groups.boost_pct_for_group("Rack-B"), 50);
+    assert_eq!(servers[0].rack.as_deref(), Some("Rack-A"));
+    assert_eq!(servers[0].u_position, Some(10));
+    assert_eq!(servers[0].u_height, Some(1));
+    assert_eq!(servers[0].effective_thermal_group(), Some("Row-1"));
+    assert_eq!(servers[0].tags, vec!["compute", "prod"]);
+
+    let feats = ctrl.active_enterprise_features();
+    assert!(
+        feats.iter().any(|f| f.contains("Rack Topology")),
+        "expected Rack Topology in {feats:?}"
+    );
+    assert!(
+        feats.contains(&"Thermal Groups".to_string()),
+        "expected Thermal Groups in {feats:?}"
+    );
+
+    // Switch back to standard mode and save BOTH global timing and server without topology fields.
+    let store = SettingsStore::with_master_key(cfg_path.clone(), true, None);
+    let view_std = store.set_ui_profile("standard").unwrap();
+    assert_eq!(view_std.ui_profile, "standard");
+    assert!(view_std
+        .active_enterprise_features
+        .iter()
+        .any(|f| f.contains("Rack Topology")));
+    assert!(view_std
+        .active_enterprise_features
+        .contains(&"Thermal Groups".to_string()));
+
+    store
+        .save_global_settings(&GlobalSettingsUpdate {
+            loop_interval_seconds: Some(25),
+            ..GlobalSettingsUpdate::default()
+        })
+        .unwrap();
+
+    store
+        .save_server(&ServerUpsertRequest {
+            original_name: Some("r630-node-1".to_string()),
+            name: "r630-node-1".to_string(),
+            enabled: true,
+            monitor_only: false,
+            bmc_vendor: Some("dell".to_string()),
+            ipmi_interface: Some("lanplus".to_string()),
+            idrac_host: "192.0.2.10".to_string(),
+            idrac_username: "root".to_string(),
+            password_mode: Some("keep".to_string()),
+            emergency_threshold_c: Some(75),
+            // rack, u_position, u_height, thermal_group, tags intentionally None (standard mode)
+            ..ServerUpsertRequest::default()
+        })
+        .unwrap();
+
+    // Reload from disk and verify ALL Wave C fields were strictly preserved!
+    let (ctrl2, servers2) = load_config(&cfg_path).unwrap();
+    assert_eq!(ctrl2.loop_interval_seconds, 25);
+    assert_eq!(ctrl2.electricity_cost_per_kwh, Some(0.16));
+    assert_eq!(ctrl2.thermal_groups.neighbor_emergency_boost_pct, 50);
+    assert_eq!(ctrl2.thermal_groups.boost_pct_for_group("Row-1"), 65);
+    assert_eq!(servers2[0].emergency_threshold_c, 75);
+    assert_eq!(servers2[0].rack.as_deref(), Some("Rack-A"));
+    assert_eq!(servers2[0].u_position, Some(10));
+    assert_eq!(servers2[0].u_height, Some(1));
+    assert_eq!(servers2[0].thermal_group.as_deref(), Some("Row-1"));
+    assert_eq!(servers2[0].tags, vec!["compute", "prod"]);
+}
+
+#[test]
+fn test_wave_c_scoped_overrides_rack_endpoint_btu_math_and_rbac_audit() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::{AuthManager, Role};
+    use dell_multi_fan_controller::schedule::{OverrideMode, OverrideStore};
+    use dell_multi_fan_controller::telemetry::HostTickSnapshot;
+    use dell_multi_fan_controller::web::{route_request_full, HttpRequestMeta, WebContext};
+
+    let dir = tempfile::tempdir().unwrap();
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-setup-wavec".to_string()),
+        true,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let _admin_cookie = auth
+        .setup_admin(Some("dmfc-setup-wavec"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-user", Role::Operator, "OpsPass#2026", true)
+        .unwrap();
+    auth.create_user("view-user", Role::Viewer, "ViewPass#2026", true)
+        .unwrap();
+    let (ops_tok, _) = auth
+        .login_user("192.0.2.50", Some("ops-user"), "OpsPass#2026", now)
+        .unwrap();
+    let (view_tok, _) = auth
+        .login_user("192.0.2.51", Some("view-user"), "ViewPass#2026", now)
+        .unwrap();
+    let ops_cookie = format!("dmfc_session={ops_tok}");
+    let view_cookie = format!("dmfc_session={view_tok}");
+
+    let mut s1 = make_server();
+    s1.name = "srv-a1".to_string();
+    s1.rack = Some("Rack-A".to_string());
+    s1.u_position = Some(10);
+    s1.u_height = Some(1);
+    s1.tags = vec!["compute".to_string(), "gpu".to_string()];
+
+    let mut s2 = make_server();
+    s2.name = "srv-a2-mon".to_string();
+    s2.monitor_only = true;
+    s2.rack = Some("Rack-A".to_string());
+    s2.u_position = Some(6);
+    s2.u_height = Some(2);
+    s2.tags = vec!["compute".to_string()];
+
+    let mut s3 = make_server();
+    s3.name = "srv-b1".to_string();
+    s3.rack = Some("Rack-B".to_string());
+    s3.u_position = Some(4);
+    s3.u_height = Some(2);
+    s3.thermal_group = Some("Cooling-Zone-1".to_string());
+    s3.tags = vec!["storage".to_string(), "gpu".to_string()];
+
+    let servers = vec![s1, s2, s3];
+    let ctrl = ControllerConfig {
+        web_ui_require_auth: true,
+        electricity_cost_per_kwh: Some(0.15),
+        configured_racks: vec!["Rack-A".to_string(), "Rack-B".to_string()],
+        ..ControllerConfig::default()
+    };
+
+    let mut tel = TelemetryState::new(&ctrl, &servers, 1000.0, false);
+    tel.record_tick(
+        "srv-a1",
+        HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(55),
+            fan_pct: 20,
+            power_watts: Some(200),
+            ..HostTickSnapshot::default()
+        },
+        1010.0,
+    );
+    tel.record_tick(
+        "srv-b1",
+        HostTickSnapshot {
+            mode: "static".to_string(),
+            reason: "hold band".to_string(),
+            cpu_temp_c: Some(50),
+            fan_pct: 25,
+            power_watts: Some(300),
+            ..HostTickSnapshot::default()
+        },
+        1010.0,
+    );
+
+    let ov_store = OverrideStore::new();
+    let audit = Arc::new(AuditLogger::in_memory());
+    let mut ctx = WebContext::read_only(Arc::new(RwLock::new(tel)), Arc::new(servers), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.set_web_auth_config(true, true, None);
+    ctx.override_store = Some(ov_store.clone());
+    ctx.audit = Some(Arc::clone(&audit));
+
+    let noop = MockIpmi::from_outputs(&[]);
+
+    // 1. GET /api/rack respects web_ui_require_auth (401 anonymous, 200 Viewer) and omits IPs/credentials.
+    let unauth_rack = route_request_full(
+        "GET",
+        "/api/rack",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(unauth_rack.status_code, 401);
+
+    let viewer_rack = route_request_full(
+        "GET",
+        "/api/rack",
+        HttpRequestMeta {
+            cookie_header: Some(&view_cookie),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(viewer_rack.status_code, 200);
+    let rack_text = String::from_utf8(viewer_rack.body).unwrap();
+    assert!(!rack_text.contains("192.0.2."));
+    assert!(!rack_text.contains("password"));
+    let rack_json: serde_json::Value = serde_json::from_str(&rack_text).unwrap();
+    assert_eq!(rack_json["racks"].as_array().unwrap().len(), 2);
+    assert_eq!(rack_json["racks"][0]["name"], "Rack-A");
+    assert_eq!(rack_json["racks"][0]["u_capacity"], 12);
+
+    // 2. BTU/hr (500 W * 3.41214 = 1706.1 BTU/hr) & monthly kWh/cost (500W * 730h / 1000 = 365 kWh * $0.15 = $54.75)
+    let status_resp = route_request_full(
+        "GET",
+        "/api/status",
+        HttpRequestMeta {
+            cookie_header: Some(&view_cookie),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    assert_eq!(status_resp.status_code, 200);
+    let status_json: serde_json::Value = serde_json::from_slice(&status_resp.body).unwrap();
+    assert_eq!(status_json["fleet"]["total_power_watts"], 500);
+    assert_eq!(status_json["fleet"]["total_btu_per_hour"], 1706.1);
+    assert_eq!(status_json["fleet"]["estimated_monthly_kwh"], 365.0);
+    assert_eq!(status_json["fleet"]["estimated_monthly_cost"], 54.75);
+
+    // Prometheus exposes dmfc_fleet_power_watts, dmfc_fleet_btu_per_hour, dmfc_server_baseline_drift_hints.
+    let prom_resp = route_request_full(
+        "GET",
+        "/metrics",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &noop,
+    );
+    let prom_text = String::from_utf8(prom_resp.body).unwrap();
+    assert!(prom_text.contains("dmfc_fleet_power_watts 500"));
+    assert!(prom_text.contains("dmfc_fleet_btu_per_hour 1706.07"));
+    assert!(prom_text.contains("dmfc_server_baseline_drift_hints{server=\"srv-a1\"} 0"));
+
+    // 3. Viewer cannot invoke scoped override (403); Operator CAN invoke rack/group/tag overrides.
+    let viewer_ov = route_request_full(
+        "POST",
+        "/api/override",
+        HttpRequestMeta {
+            cookie_header: Some(&view_cookie),
+            csrf_header: Some("1"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"rack":"Rack-A","profile":"Turbo","ttl_minutes":30}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(viewer_ov.status_code, 403);
+
+    // Operator rack override skips monitor_only srv-a2-mon!
+    let rack_ov = route_request_full(
+        "POST",
+        "/api/override",
+        HttpRequestMeta {
+            cookie_header: Some(&ops_cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"rack":"Rack-A","profile":"Turbo","ttl_minutes":45}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(rack_ov.status_code, 200);
+    let rack_ov_json: serde_json::Value = serde_json::from_slice(&rack_ov.body).unwrap();
+    assert_eq!(rack_ov_json["scope"], "rack");
+    assert_eq!(rack_ov_json["count"], 1);
+    assert_eq!(rack_ov_json["servers"], serde_json::json!(["srv-a1"]));
+    assert_eq!(
+        ov_store.get_active("srv-a1", now + 10.0).map(|o| o.mode),
+        Some(OverrideMode::Turbo)
+    );
+    assert!(ov_store.get_active("srv-a2-mon", now + 10.0).is_none());
+
+    // Operator tag override hits both srv-a1 and srv-b1 (both tagged "gpu").
+    let tag_ov = route_request_full(
+        "POST",
+        "/api/override",
+        HttpRequestMeta {
+            cookie_header: Some(&ops_cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"tag":"gpu","profile":"Quiet","ttl_minutes":20}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(tag_ov.status_code, 200);
+    let tag_ov_json: serde_json::Value = serde_json::from_slice(&tag_ov.body).unwrap();
+    assert_eq!(tag_ov_json["scope"], "tag");
+    assert_eq!(tag_ov_json["count"], 2);
+
+    // Operator thermal-group override hits srv-b1 ("Cooling-Zone-1").
+    let grp_ov = route_request_full(
+        "POST",
+        "/api/override",
+        HttpRequestMeta {
+            cookie_header: Some(&ops_cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.50"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"group":"Cooling-Zone-1","profile":"Normal","ttl_minutes":10}"#),
+        &ctx,
+        &noop,
+    );
+    assert_eq!(grp_ov.status_code, 200);
+    assert!(ov_store.get_active("srv-b1", now + 10.0).is_none());
+
+    let entries = audit.recent(20);
+    assert!(entries.iter().any(|e| e.actor == "ops-user"
+        && e.role.as_deref() == Some("operator")
+        && e.target == "rack:Rack-A"));
+    assert!(entries
+        .iter()
+        .any(|e| e.actor == "ops-user" && e.target == "tag:gpu"));
+    assert!(entries
+        .iter()
+        .any(|e| e.actor == "ops-user" && e.target == "group:Cooling-Zone-1"));
+}
+
+#[test]
+fn test_wave_c_rolling_baseline_compaction_guards_drift_detection_reset_and_unwritable_fallback() {
+    use dell_multi_fan_controller::auth::{AuthManager, Role};
+    use dell_multi_fan_controller::baseline::{
+        BaselineStore, DailyBucketSamples, DailyHostBucket, FAN_BEARING_DRIFT_CODE,
+        MAX_BASELINE_DAYS, THERMAL_DRIFT_CODE,
+    };
+    use dell_multi_fan_controller::telemetry::FanReading;
+    use dell_multi_fan_controller::web::{route_request_full, HttpRequestMeta, WebContext};
+
+    let dir = tempfile::tempdir().unwrap();
+    let bl_path = dir.path().join("baselines.json");
+    let store = BaselineStore::open(Some(bl_path.clone()));
+
+    // 1. 35-day rolling bucket compaction test (seed 42 days -> compacted to 35).
+    for d in 1..=42u32 {
+        let day_key = if d <= 31 {
+            format!("2026-10-{d:02}")
+        } else {
+            format!("2026-11-{:02}", d - 31)
+        };
+        store.seed_day_bucket("compact-host", &day_key, DailyHostBucket::default());
+    }
+    assert_eq!(store.day_count("compact-host"), MAX_BASELINE_DAYS);
+
+    // 2. >= 7 distinct calendar days minimum baseline guard (6 days + 4.5h drift => ZERO hints).
+    let base_day_epoch = 1_760_000_000.0_f64; // 2025-10-09 UTC
+    for d in 1..=6u32 {
+        let mut bucket = DailyHostBucket::default();
+        let mut rpm_s = DailyBucketSamples::default();
+        rpm_s.push(4000);
+        rpm_s.push(4020);
+        bucket
+            .fan_rpm_by_duty
+            .entry("Fan1".to_string())
+            .or_default()
+            .insert(20, rpm_s);
+        let mut rise_s = DailyBucketSamples::default();
+        rise_s.push(28);
+        rise_s.push(29);
+        bucket.thermal_rise_by_watts.insert(150, rise_s);
+        store.seed_day_bucket("r630-drift", &format!("2025-10-{d:02}"), bucket);
+    }
+    let drift_start = base_day_epoch + 10.0 * 86_400.0; // 2025-10-19 UTC
+    let degraded_fans = vec![FanReading::ok("Fan1", 3100)]; // -22.5% slower than 4000 RPM
+    let mut hints_under_7d = Vec::new();
+    for i in 0..16 {
+        let ep = drift_start + (i as f64) * 1100.0; // spans 16,500s > 4h
+        hints_under_7d = store.record_sample(
+            "r630-drift",
+            ep,
+            Some(20),
+            &degraded_fans,
+            Some(59), // rise = 59 - 22 = 37C (+8.5C vs 28.5C baseline)
+            Some(22),
+            Some(155), // 150W bucket
+        );
+    }
+    assert!(
+        hints_under_7d.is_empty(),
+        "must emit ZERO hints when < 7 baseline days exist, got {hints_under_7d:?}"
+    );
+
+    // 3. Add 7th baseline day -> still ZERO hints if trailing span < 4h, BOTH hints once >= 4h!
+    let mut day7 = DailyHostBucket::default();
+    let mut rpm7 = DailyBucketSamples::default();
+    rpm7.push(4000);
+    day7.fan_rpm_by_duty
+        .entry("Fan1".to_string())
+        .or_default()
+        .insert(20, rpm7);
+    let mut rise7 = DailyBucketSamples::default();
+    rise7.push(28);
+    day7.thermal_rise_by_watts.insert(150, rise7);
+    store.seed_day_bucket("r630-drift", "2025-10-07", day7);
+
+    // Now re-evaluate with the 4.5h trailing window already present -> detects BOTH bearing drag & thermal creep!
+    let hints = store.evaluate_host("r630-drift", drift_start + 15.0 * 1100.0);
+    assert!(
+        hints.iter().any(|h| h.code == FAN_BEARING_DRIFT_CODE),
+        "expected fan_bearing_drift hint, got {hints:?}"
+    );
+    assert!(
+        hints.iter().any(|h| h.code == THERMAL_DRIFT_CODE),
+        "expected thermal_drift hint, got {hints:?}"
+    );
+
+    // Verify < 4h guard on a fresh host with 8 baseline days.
+    for d in 1..=8u32 {
+        let mut b = DailyHostBucket::default();
+        let mut r = DailyBucketSamples::default();
+        r.push(5000);
+        b.fan_rpm_by_duty
+            .entry("Fan1".to_string())
+            .or_default()
+            .insert(30, r);
+        store.seed_day_bucket("r730-short-drift", &format!("2025-10-{d:02}"), b);
+    }
+    let short_fans = vec![FanReading::ok("Fan1", 3900)]; // -22% slower
+    let mut short_hints = Vec::new();
+    for i in 0..12 {
+        // Only spans 11 * 600s = 6600s (1.8h < 4h)
+        short_hints = store.record_sample(
+            "r730-short-drift",
+            drift_start + (i as f64) * 600.0,
+            Some(30),
+            &short_fans,
+            Some(50),
+            Some(22),
+            Some(150),
+        );
+    }
+    assert!(
+        short_hints.is_empty(),
+        "must emit ZERO hints when drift span < 4h, got {short_hints:?}"
+    );
+
+    // Flush to disk and verify atomic persistence + --summarize-log drift inclusion & scrubbing.
+    assert!(store.flush_now(drift_start + 20_000.0));
+    assert!(bl_path.is_file());
+    let reopened = BaselineStore::open(Some(bl_path));
+    let drift_all = reopened.evaluate_all(drift_start + 20_000.0);
+    assert!(drift_all.contains_key("r630-drift"));
+
+    let mut srv = make_server();
+    srv.name = "r630-drift".to_string();
+    srv.rack = Some("SecretRack-99".to_string());
+    srv.thermal_group = Some("SecretGroup-99".to_string());
+    srv.tags = vec!["secret-tag-99".to_string()];
+    let summary = dell_multi_fan_controller::summary::LogSummary::from_jsonl(
+        "{\"ts\":\"2025-10-19T12:00:00Z\",\"server\":\"r630-drift\",\"mode\":\"static\",\"reason\":\"group-precool:SecretGroup-99\",\"temp_c\":59,\"fan_pct\":20}\n",
+    );
+    let md = summary.to_markdown_with_drift(Some(std::slice::from_ref(&srv)), Some(&drift_all));
+    assert!(md.contains("Baseline drift hint:"));
+    assert!(!md.contains("r630-drift"));
+    assert!(!md.contains("SecretRack-99"));
+    assert!(!md.contains("SecretGroup-99"));
+    assert!(!md.contains("secret-tag-99"));
+
+    // 4. Baseline reset via POST /api/hints/ack (Operator+ RBAC, audit-logged as baseline.reset).
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-setup-bl".to_string()),
+        true,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let _ = auth
+        .setup_admin(Some("dmfc-setup-bl"), "AdminPass#2026", false, now)
+        .unwrap();
+    auth.create_user("ops-tech", Role::Operator, "OpsPass#2026", true)
+        .unwrap();
+    let (ops_tok, _) = auth
+        .login_user("192.0.2.60", Some("ops-tech"), "OpsPass#2026", now)
+        .unwrap();
+    let ops_cookie = format!("dmfc_session={ops_tok}");
+
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    tel.set_baseline_drift_hints("r630-drift", hints.clone());
+    assert_eq!(tel.servers[0].thermal_health_hints.len(), 2);
+    assert!(tel
+        .prometheus_metrics(1010.0)
+        .contains("dmfc_server_baseline_drift_hints{server=\"r630-drift\"} 2"));
+
+    let audit = Arc::new(dell_multi_fan_controller::audit::AuditLogger::in_memory());
+    let mut ctx = WebContext::read_only(Arc::new(RwLock::new(tel)), Arc::new(vec![srv]), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.audit = Some(Arc::clone(&audit));
+    ctx.baseline_store = Some(store.clone());
+
+    let reset_resp = route_request_full(
+        "POST",
+        "/api/hints/ack",
+        HttpRequestMeta {
+            cookie_header: Some(&ops_cookie),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.60"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"server":"r630-drift","code":"fan_bearing_drift","reset_baseline":true}"#),
+        &ctx,
+        &MockIpmi::from_outputs(&[]),
+    );
+    assert_eq!(reset_resp.status_code, 200);
+    assert_eq!(store.day_count("r630-drift"), 0);
+    assert!(ctx.telemetry.read().unwrap().servers[0]
+        .thermal_health_hints
+        .is_empty());
+    assert!(audit.recent(10).iter().any(|e| e.action == "baseline.reset"
+        && e.actor == "ops-tech"
+        && e.target == "r630-drift"));
+
+    // 5. Graceful unwritable-FS fallback: path whose parent is an existing regular file cannot be created.
+    let blocker_file = dir.path().join("not-a-directory");
+    std::fs::write(&blocker_file, b"x").unwrap();
+    let unwritable_path = blocker_file.join("baselines.json");
+    let mem_fallback = BaselineStore::open(Some(unwritable_path));
+    mem_fallback.record_sample(
+        "fallback-srv",
+        drift_start,
+        Some(20),
+        &degraded_fans,
+        Some(55),
+        Some(22),
+        Some(150),
+    );
+    assert!(!mem_fallback.is_writable());
+    assert_eq!(mem_fallback.day_count("fallback-srv"), 1);
 }
