@@ -5,7 +5,7 @@ use super::ZoneState;
 use crate::config::{CurveInterpolation, FanBand, FanZoneConfig, ServerConfig};
 use crate::external::ExternalSensorStatus;
 use crate::ipmi::compute_zone_fan_pct;
-use crate::telemetry::ZoneStatusDto;
+use crate::telemetry::{FanBandDto, ZoneStatusDto};
 use std::collections::BTreeMap;
 
 pub(crate) fn match_named_sensor(all_temps: &[(String, i32)], pattern: &str) -> Option<i32> {
@@ -305,6 +305,16 @@ pub(crate) fn evaluate_independent_zones(
             stale: stale_flag,
             reason,
             fans: zone.fans.clone(),
+            fan_curve: zone
+                .fan_curve
+                .iter()
+                .map(|b| FanBandDto {
+                    temp_gte_c: b.temp_gte_c,
+                    fan_pct: b.fan_pct,
+                })
+                .collect(),
+            curve_interpolation: Some(interp.as_str().to_string()),
+            emergency_threshold_c: zone.emergency_threshold_c,
         });
     }
 
@@ -337,6 +347,7 @@ pub(crate) fn build_all_zone_dtos(
                 stale: false,
                 reason: "offset".to_string(),
                 fans: zone.fans.clone(),
+                ..ZoneStatusDto::default()
             });
         }
     }

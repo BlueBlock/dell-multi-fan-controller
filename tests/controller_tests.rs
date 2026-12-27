@@ -7714,6 +7714,7 @@ fn history_point_records_and_seeds_zone_and_external_sensor_series() {
                     stale: false,
                     reason: "startup-init".to_string(),
                     fans: vec!["FAN5".to_string()],
+                    ..Default::default()
                 },
                 ZoneStatusDto {
                     fan_id: 1,
@@ -7724,6 +7725,7 @@ fn history_point_records_and_seeds_zone_and_external_sensor_series() {
                     stale: false,
                     reason: "startup-init".to_string(),
                     fans: vec!["FAN2".to_string()],
+                    ..Default::default()
                 },
             ],
             external_sensors: vec![ExternalSensorStatus {
@@ -12945,4 +12947,81 @@ fn wave_e_discover_api_rbac_csrf_readonly_demo_and_audit_logging() {
         &runner,
     );
     assert_eq!(r_ro.status_code, 405);
+}
+
+#[test]
+fn http_responses_send_same_origin_referrer_policy_and_zone_dto_includes_curve() {
+    let resp = dell_multi_fan_controller::web::HttpResponse::html("<html>ok</html>");
+    let wire = String::from_utf8(resp.to_http_bytes(false)).unwrap();
+    assert!(
+        wire.contains("Referrer-Policy: same-origin\r\n"),
+        "expected same-origin Referrer-Policy header, got:\n{wire}"
+    );
+    assert!(!wire.contains("Referrer-Policy: no-referrer"));
+
+    // Verify independent ZoneStatusDto exposes per-zone curve metadata for UI zone curve tabs.
+    let mut srv = supermicro_test_server();
+    srv.name = "sm-zone-curve-ui".to_string();
+    srv.supermicro_zones = vec![0, 1];
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0,
+            name: Some("Drive Bays".to_string()),
+            sensors: vec!["System Temp".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 25,
+                },
+                FanBand {
+                    temp_gte_c: 40,
+                    fan_pct: 55,
+                },
+            ],
+            curve_interpolation: Some(CurveInterpolation::Linear),
+            emergency_threshold_c: Some(58),
+            fans: vec!["FAN2".to_string()],
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 1,
+            name: Some("CPU".to_string()),
+            sensors: vec!["CPU Temp".to_string()],
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 30,
+                },
+                FanBand {
+                    temp_gte_c: 60,
+                    fan_pct: 70,
+                },
+            ],
+            fans: vec!["FAN5".to_string()],
+            ..FanZoneConfig::default()
+        },
+    ];
+    let sdr_temp = "\
+CPU Temp         | 01h | ok  |  3.1 | 48 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 32 degrees C
+";
+    let sdr_fan = "\
+FAN2             | 42h | ok  | 29.2 | 1200 RPM
+FAN5             | 45h | ok  | 29.5 | 2200 RPM
+";
+    let mock = MockIpmi::from_outputs(&[sdr_temp, sdr_fan, " 00\n", " 00\n", "", "", ""]);
+    let st0 = initial_state(&srv);
+    let mut logger = DebugLogger::new(None);
+    let (_st1, snap1) =
+        control_server_full(&mock, &srv, &st0, 20, &mut logger, 1000.0, None, None, None).unwrap();
+    assert_eq!(snap1.zones.len(), 2);
+    assert_eq!(snap1.zones[0].fan_curve.len(), 2);
+    assert_eq!(
+        snap1.zones[0].curve_interpolation.as_deref(),
+        Some("linear")
+    );
+    assert_eq!(snap1.zones[0].emergency_threshold_c, Some(58));
+    assert_eq!(snap1.zones[1].fan_curve.len(), 2);
+    assert_eq!(snap1.zones[1].curve_interpolation.as_deref(), Some("step"));
+    assert_eq!(snap1.zones[1].emergency_threshold_c, None);
 }

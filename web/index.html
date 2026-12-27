@@ -648,6 +648,28 @@ summary:focus-visible,
 
 .chart-wrap { position: relative; width: 100%; }
 .chart-svg { width: 100%; height: 168px; display: block; }
+.curve-zone-tabs { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.curve-zone-tab {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  letter-spacing: 0.02em;
+  text-transform: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+.curve-zone-tab:hover { border-color: var(--accent); color: var(--text); }
+.curve-zone-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
 .chart-legend {
   display: flex;
@@ -3048,6 +3070,7 @@ details.ed-advanced-drawer[open] > summary::before {
   let openAdvisorDetails = new Set();
   let openHealthDetails = new Set();
   let expandedAckedHosts = new Set();
+  let selectedCurveZone = {};
   let sandboxHostIdx = 0;
   let sandboxBands = [];
   let overrideTargetServer = "";
@@ -3492,10 +3515,10 @@ details.ed-advanced-drawer[open] > summary::before {
 
   function idracBadge(server) {
     if (server.idrac_reachable === true) {
-      return `<span class="badge badge-ok" title="iDRAC IPMI interface is reachable and responding">iDRAC ONLINE</span>`;
+      return `<span class="badge badge-ok" title="BMC / IPMI interface is reachable and responding">IPMI ONLINE</span>`;
     }
     if (server.idrac_reachable === false) {
-      return `<span class="badge badge-crit" title="iDRAC IPMI interface is unreachable or failed to respond">iDRAC UNREACHABLE</span>`;
+      return `<span class="badge badge-crit" title="BMC / IPMI interface is unreachable or failed to respond">IPMI UNREACHABLE</span>`;
     }
     return "";
   }
@@ -3603,18 +3626,98 @@ details.ed-advanced-drawer[open] > summary::before {
     }
   }
 
-  function renderCurveSvg(server, customBands = null, customInterp = null, containerWidth = 0) {
+  function getCurveTabOptions(server) {
+    const allZones = server.zones || [];
+    const indepZones = allZones.filter(z => z.independent && Array.isArray(z.fan_curve) && z.fan_curve.length > 0);
+    if (!indepZones.length) return [];
+    const allZonesAreIndep = indepZones.length >= 2 && (server.top_level_curve_unused || indepZones.length === allZones.length);
+    const tabs = [];
+    if (!allZonesAreIndep) {
+      tabs.push({ key: "base", label: "Base" });
+    }
+    indepZones.forEach(z => {
+      tabs.push({ key: `z:${z.fan_id}`, label: `Z${z.fan_id} ${z.name}`, zone: z });
+    });
+    return tabs;
+  }
+
+  function getActiveCurveContext(server) {
+    const tabs = getCurveTabOptions(server);
+    if (!tabs.length) {
+      return {
+        tabs,
+        activeKey: "base",
+        isZone: false,
+        isPid: server.control_strategy === "pid" && server.pid_target_temp_c != null,
+        bands: server.fan_curve || [],
+        interp: server.curve_interpolation || "step",
+        liveTempC: server.cpu_temp_c,
+        liveFanPct: server.fan_pct,
+        emergencyC: server.emergency_threshold_c,
+        label: server.control_strategy === "pid" && server.pid_target_temp_c != null
+          ? "PID Envelope"
+          : (server.curve_interpolation === "linear" ? "Linear Curve" : "Fan Curve"),
+      };
+    }
+    let chosenKey = selectedCurveZone[server.index];
+    if (!tabs.some(t => t.key === chosenKey)) {
+      const cpuTab = tabs.find(t => t.zone && /cpu/i.test(t.zone.name || ""));
+      chosenKey = (cpuTab || tabs[0]).key;
+      selectedCurveZone[server.index] = chosenKey;
+    }
+    const tab = tabs.find(t => t.key === chosenKey) || tabs[0];
+    if (tab.zone) {
+      const z = tab.zone;
+      const interp = z.curve_interpolation || server.curve_interpolation || "step";
+      return {
+        tabs,
+        activeKey: tab.key,
+        isZone: true,
+        isPid: false,
+        bands: z.fan_curve || [],
+        interp,
+        liveTempC: z.temp_c,
+        liveFanPct: z.fan_pct,
+        emergencyC: z.emergency_threshold_c != null ? z.emergency_threshold_c : server.emergency_threshold_c,
+        label: `Z${z.fan_id} ${z.name}`,
+      };
+    }
+    return {
+      tabs,
+      activeKey: "base",
+      isZone: false,
+      isPid: server.control_strategy === "pid" && server.pid_target_temp_c != null,
+      bands: server.fan_curve || [],
+      interp: server.curve_interpolation || "step",
+      liveTempC: server.cpu_temp_c,
+      liveFanPct: server.fan_pct,
+      emergencyC: server.emergency_threshold_c,
+      label: server.control_strategy === "pid" && server.pid_target_temp_c != null
+        ? "PID Envelope"
+        : (server.curve_interpolation === "linear" ? "Linear Curve" : "Fan Curve"),
+    };
+  }
+
+  function renderCurveSvg(server, customBands = null, customInterp = null, containerWidth = 0, curveCtx = null) {
     const W = Math.max(210, Math.round(containerWidth || (customBands ? 680 : 250)));
     const H = 168, padL = 34, padR = 12, padT = 14, padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const isPid = !customBands && server.control_strategy === "pid" && server.pid_target_temp_c != null;
+    const ctx = (!customBands && curveCtx) ? curveCtx : null;
+    const isPid = !customBands && (ctx ? ctx.isPid : (server.control_strategy === "pid" && server.pid_target_temp_c != null));
+    const curve = customBands || (ctx ? ctx.bands : (server.fan_curve || []));
+    const interp = customInterp || (ctx ? ctx.interp : (server.curve_interpolation || "step"));
+    const emergC = ctx ? ctx.emergencyC : server.emergency_threshold_c;
+    const liveTempC = ctx ? ctx.liveTempC : server.cpu_temp_c;
+    const liveFanPct = ctx ? ctx.liveFanPct : server.fan_pct;
 
-    const minT = 25;
-    const maxT = Math.max(server.emergency_threshold_c + 10, 85);
+    const minBandT = curve.length ? Math.min(...curve.map(b => b.temp_gte_c).filter(t => t > 0), 35) : 35;
+    const minT = Math.min(25, Math.max(15, Math.floor((minBandT - 10) / 5) * 5));
+    const maxBandT = curve.length ? Math.max(...curve.map(b => b.temp_gte_c)) : 70;
+    const maxT = Math.max(emergC + 10, maxBandT + 10, 85);
     const x = t => padL + ((Math.max(minT, Math.min(maxT, t)) - minT) / (maxT - minT)) * plotW;
     const y = p => padT + plotH - (Math.max(0, Math.min(100, p)) / 100) * plotH;
-    const emergX = x(server.emergency_threshold_c);
+    const emergX = x(emergC);
     const gridYs = [0, 25, 50, 75, 100];
     const gridTicks = tempUnit === "f"
       ? [80, 110, 140, 170]
@@ -3624,14 +3727,14 @@ details.ed-advanced-drawer[open] > summary::before {
 
     const emergW = Math.max(0, W - padR - emergX);
     const emergLabel = emergW >= 34
-      ? `<text x="${(emergX + emergW / 2).toFixed(1)}" y="${padT + 10}" text-anchor="middle" fill="var(--crit)" font-size="8.5" font-weight="700" font-family="var(--font-mono)" opacity="0.9">${fmtTemp(server.emergency_threshold_c, false)}</text>`
+      ? `<text x="${(emergX + emergW / 2).toFixed(1)}" y="${padT + 10}" text-anchor="middle" fill="var(--crit)" font-size="8.5" font-weight="700" font-family="var(--font-mono)" opacity="0.9">${fmtTemp(emergC, false)}</text>`
       : "";
 
     let liveMarker = "";
-    if (server.cpu_temp_c != null) {
-      const lx = x(server.cpu_temp_c);
-      const ly = y(server.fan_pct);
-      const col = tempColor(server.cpu_temp_c, server.emergency_threshold_c);
+    if (liveTempC != null) {
+      const lx = x(liveTempC);
+      const ly = y(liveFanPct);
+      const col = tempColor(liveTempC, emergC);
       liveMarker = `
         <line x1="${lx.toFixed(1)}" y1="${padT}" x2="${lx.toFixed(1)}" y2="${padT + plotH}" stroke="${col}" stroke-dasharray="3 3" opacity="0.6"/>
         <circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="8" fill="${col}" opacity="0.22"/>
@@ -3672,9 +3775,7 @@ details.ed-advanced-drawer[open] > summary::before {
         </svg>`;
     }
 
-    const curve = customBands || server.fan_curve || [];
     if (!curve.length) return `<div class="empty-note">No curve bands</div>`;
-    const interp = customInterp || server.curve_interpolation || "step";
 
     let d = "";
     if (interp === "linear" && curve.length >= 2) {
@@ -3882,6 +3983,7 @@ details.ed-advanced-drawer[open] > summary::before {
         <div class="panel-box">
           <div class="panel-title">
             <span data-slot="curve-title">Fan Curve</span>
+            <span class="curve-zone-tabs" data-slot="curve-tabs" style="display:none"></span>
             <span style="font-family:var(--font-mono)" data-slot="curve-sub"></span>
           </div>
           <div class="chart-wrap" data-curve-host="${server.index}">
@@ -3937,19 +4039,20 @@ details.ed-advanced-drawer[open] > summary::before {
         const tempC = Math.round(minT + rel * (maxT - minT));
         const crossX = padL + rel * plotW;
 
-        const isEmerg = tempC >= srv.emergency_threshold_c;
-        const isPidSrv = srv.control_strategy === "pid" && srv.pid_target_temp_c != null;
+        const ctx = getActiveCurveContext(srv);
+        const isEmerg = tempC >= ctx.emergencyC;
+        const isPidSrv = ctx.isPid;
         let dutyText = "";
         let dotY = null;
 
         if (isEmerg) {
-          dutyText = server.bmc_vendor === "supermicro" ? "Emergency · BMC Auto" : "Emergency · Dell Auto";
+          dutyText = srv.bmc_vendor === "dell" ? "Emergency · Dell Auto" : "Emergency · BMC Auto";
         } else if (isPidSrv) {
           dutyText = `PID target ${fmtTemp(srv.pid_target_temp_c)} (${srv.pid_min_fan_pct}–${srv.pid_max_fan_pct}%)`;
         } else {
-          const bands = srv.fan_curve || [];
+          const bands = ctx.bands || [];
           if (bands.length) {
-            if (srv.curve_interpolation === "linear" && bands.length >= 2) {
+            if (ctx.interp === "linear" && bands.length >= 2) {
               let pct = bands[bands.length - 1].fan_pct;
               if (tempC <= bands[0].temp_gte_c) pct = bands[0].fan_pct;
               else {
@@ -3962,7 +4065,7 @@ details.ed-advanced-drawer[open] > summary::before {
                   }
                 }
               }
-              dutyText = `Linear: ${pct}%`;
+              dutyText = `${ctx.isZone ? `${ctx.label} · ` : ""}Linear: ${pct}%`;
               dotY = padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
             } else {
               let bIdx = 0;
@@ -3970,7 +4073,7 @@ details.ed-advanced-drawer[open] > summary::before {
                 if (tempC >= bands[i].temp_gte_c) bIdx = i; else break;
               }
               const pct = bands[bIdx].fan_pct;
-              dutyText = `Band ${bIdx}: ${pct}% (≥${fmtTemp(bands[bIdx].temp_gte_c)})`;
+              dutyText = `${ctx.isZone ? `${ctx.label} · ` : ""}Band ${bIdx}: ${pct}% (≥${fmtTemp(bands[bIdx].temp_gte_c)})`;
               dotY = padT + plotH - (Math.max(0, Math.min(100, pct)) / 100) * plotH;
             }
           }
@@ -4383,7 +4486,7 @@ details.ed-advanced-drawer[open] > summary::before {
       const fanControlHtml = isMonitorOnly
         ? `<div class="metric-box">
             <div class="label">Fan Control</div>
-            <div class="val" style="font-size:0.98rem;margin-top:5px;color:var(--accent)">iDRAC Auto</div>
+            <div class="val" style="font-size:0.98rem;margin-top:5px;color:var(--accent)">${server.bmc_vendor === "dell" ? "iDRAC Auto" : "BMC Auto"}</div>
             <div class="sub">Read-only (0 IPMI writes)</div>
           </div>`
         : isPid
@@ -4455,11 +4558,40 @@ details.ed-advanced-drawer[open] > summary::before {
     // Curve & History SVGs (matched to rendered container width to avoid aspect-ratio distortion)
     if (!isMonitorOnly) {
       const curveTitle = article.querySelector('[data-slot="curve-title"]');
+      const curveTabsEl = article.querySelector('[data-slot="curve-tabs"]');
       const curveSub = article.querySelector('[data-slot="curve-sub"]');
       const curveSvg = article.querySelector('[data-slot="curve-svg"]');
-      if (curveTitle) curveTitle.textContent = isPid ? "PID Envelope" : (server.curve_interpolation === "linear" ? "Linear Curve" : "Fan Curve");
-      if (curveSub) curveSub.textContent = isPid ? `${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%` : `${(server.fan_curve || []).length} bands`;
-      if (curveSvg) curveSvg.innerHTML = renderCurveSvg(server, null, null, curveSvg.clientWidth);
+      const curveCtx = getActiveCurveContext(server);
+      if (curveTitle) curveTitle.textContent = curveCtx.tabs.length ? "Fan Curve" : curveCtx.label;
+      if (curveTabsEl) {
+        if (curveCtx.tabs.length > 1) {
+          curveTabsEl.style.display = "inline-flex";
+          const tabsKey = curveCtx.tabs.map(t => `${t.key}:${t.label}:${t.key === curveCtx.activeKey ? 1 : 0}`).join("|");
+          if (curveTabsEl.dataset.lastKey !== tabsKey) {
+            curveTabsEl.innerHTML = curveCtx.tabs.map(t =>
+              `<button type="button" class="curve-zone-tab${t.key === curveCtx.activeKey ? " active" : ""}" data-curve-zone-tab="${esc(t.key)}" aria-pressed="${t.key === curveCtx.activeKey ? "true" : "false"}">${esc(t.label)}</button>`
+            ).join("");
+            curveTabsEl.dataset.lastKey = tabsKey;
+            curveTabsEl.querySelectorAll("[data-curve-zone-tab]").forEach(btn => {
+              btn.addEventListener("click", () => {
+                selectedCurveZone[server.index] = btn.getAttribute("data-curve-zone-tab") || "base";
+                const latestSrv = latestStatus && latestStatus.servers ? latestStatus.servers[server.index] : server;
+                if (latestSrv) patchServerCard(article, latestSrv, nowEpoch);
+              });
+            });
+          }
+        } else {
+          curveTabsEl.style.display = "none";
+          curveTabsEl.innerHTML = "";
+          curveTabsEl.dataset.lastKey = "";
+        }
+      }
+      if (curveSub) {
+        curveSub.textContent = curveCtx.isPid
+          ? `${server.pid_min_fan_pct}–${server.pid_max_fan_pct}%`
+          : `${(curveCtx.bands || []).length} bands`;
+      }
+      if (curveSvg) curveSvg.innerHTML = renderCurveSvg(server, null, null, curveSvg.clientWidth, curveCtx);
     }
     const histTitle = article.querySelector('[data-slot="hist-title"]');
     if (histTitle) histTitle.textContent = `History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})`;
