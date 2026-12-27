@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.17.0
+
+- Added non-destructive **`ui_profile`** (`"standard"` clean homelab default vs. opt-in `"enterprise"` mode) so Home/Standard users keep a clutter-free dashboard while opting into advanced fleet tools whenever needed.
+- Added **Dell iDRAC9 (`>= 3.34`) & iDRAC10 Redfish Thermal Profile Control** (`ipmi_interface: "redfish"` + `redfish_control_mode: "dell_thermal_profile"`), **Automated Fan Calibration** (`--calibrate` + Web UI modal with acoustic/power efficiency knee discovery), and **Dedicated IPMI Password Rotation** (`--rotate-credentials`) with silent external `*_file` secret hot-reload.
+- Added **Chassis PSU / Redundancy & SEL Health Monitoring** (`poll_chassis_health`, `poll_sel_events`, surfaced in Web UI PSU chips, Prometheus, Home Assistant MQTT, and alerts) plus **Read-Only Subnet BMC Auto-Discovery** in the Setup Wizard and Settings.
+- Added **Rack / Thermal-Group Coordination** (`rack`, `u_position`, `u_height`, `thermal_group`, `tags`, neighbor emergency boost), **Visual Rack Elevation**, **BTU/hr & Electricity Cost Rollups** (`electricity_cost_per_kwh`), and **30-Day Rolling Baseline Drift Detection**.
+- Added **Multi-User RBAC** (`Viewer` / `Operator` / `Admin`), **CIDR-Verified Reverse-Proxy Forward-Auth SSO** (Authelia, Authentik, Cloudflare Access, Tailscale Serve), **Commit-Confirmed Auto-Rollback**, **Config History & Rollback**, **Structured Audit Log (`audit.jsonl`)**, **RFC 5424 Syslog Forwarding**, and **PagerDuty / Opsgenie / Alertmanager** incident webhooks.
+
 ## 1.16.0
 
 - Added an **Advanced JSON & Backup** tab inside the Admin-authenticated Settings modal (live dry-run validation, atomic save with live reload, 1-click redacted `servers.backup.json` download, write-only `__REDACTED__` secret handling, and Host-Swap protection).

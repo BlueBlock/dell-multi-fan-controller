@@ -19,19 +19,20 @@ Dell PowerEdge servers equipped with third-party PCIe cards, NVMe adapters, GPUs
 
 **`dell-multi-fan-controller`** manages your entire fleet from **one ~25 MB Alpine container** (a ~700 KB stripped Rust binary + `ipmitool`, running as non-root UID 1000) or as a standalone Linux binary:
 
-- **Built-in Web UI, Prometheus & Home Assistant MQTT Auto-Discovery (embedded, zero Node.js):** Dark mode by default with Light Mode toggle, `°C`/`°F` unit toggle, Card vs. compact Fleet Table view, non-destructive live patching (preserves tooltips & expanded details), live animated SVG fan rotors (with clickable RDP/low-bandwidth pause toggle), stepped/linear curve & PID envelope overlays, dual-axis history charts (`15m`–`24h` with CPU, Inlet, Exhaust, and incremental `?since_epoch=` polling), client-side **Interactive Curve Sandbox** (with `Copy JSON` & `Copy AI Prompt`), optional token-gated timed **Fan Profile Override**, Canary countdown banner, **Tuning & Diagnostics** scrubbed summary/probe & AI-prompt modal, read-only Prometheus `GET /metrics`, loop-liveness `GET /healthz`, and native **Home Assistant MQTT Auto-Discovery** (including optional `select` Fan Profile control when `allow_control: true`).
+- **Built-in Web UI, Prometheus & Home Assistant MQTT Auto-Discovery (embedded, zero Node.js):** Clean **`standard` mode** by default (zero enterprise clutter) with an opt-in **`enterprise` UI profile** (`ui_profile`), Dark/Light Mode toggle, `°C`/`°F` toggle, Card / Fleet Table / **Visual Rack Elevation** views, non-destructive live patching, animated SVG fan rotors (with RDP/low-bandwidth pause toggle), stepped/linear curve & PID overlays, dual-axis history charts (`15m`–`24h`), client-side **Interactive Curve Sandbox** (`Copy JSON` & `Copy AI Prompt`), **Automated Fan Calibration** modal, **BTU/hr & Electricity Cost** rollups, **30-Day Rolling Baseline Drift** detection, **Chassis PSU & SEL Health** chips, **Read-Only Subnet BMC Auto-Discovery**, read-only Prometheus `GET /metrics` (+ ready-to-use alert rules), `GET /healthz`, and native **Home Assistant MQTT Auto-Discovery** (including optional `select` Fan Profile control when `allow_control: true`).
 - **Concurrent per-host polling & multi-arch Docker (`linux/amd64`, `linux/arm64`):** Each enabled server runs on its own independent worker thread so a slow WAN iDRAC or unreachable host timeout never stalls local hosts. Supports remote `lanplus` (with custom cipher suite `-C`, port `-p`, and optional single-session `ipmi_batch_mode`) as well as zero-credential local `-I open` (`/dev/ipmi0`) bare-metal IPMI.
 - **Multi-sensor thermal arbitration (CPU, Exhaust, PCIe/SDR, GPU/NVMe/HDD):** Supports per-host stepped or **linearly interpolated** (`curve_interpolation: "linear"`) curves, built-in **presets** (`quiet-2u`, `balanced-1u`, `nvme-storage`, `tower-quiet`) + top-level `defaults` inheritance, custom `control_sensors` (unlocking iDRAC6 R710), **Exhaust temp & delta-T boost/emergency**, extra SDR sensors (`extra_sdr_sensors`), and **external GPU / NVMe / HDD sensors** via MQTT subscribe or HTTP pull (`plain` / `json` / `prometheus`) with stale-sensor failsafe (`stale_fan_pct`).
 - **Smart anti-oscillation, predictive cooling, schedules, per-fan zones & PID presets:** Step up immediately on heat spikes (with `predictive_lead_seconds`, hysteresis-latched `inlet_temp_boost_threshold_c`, and optional per-fan **zone offsets** `fan_zones`); step down with hysteresis + dwell + `auto_damp_hunting: true`; apply overnight **quiet-hours schedules** (`schedules`, always bypassed by thermal emergencies) or hands-free **Target-Temp PID** with simple presets (`pid_profile`: `"gentle"` | `"balanced"` | `"responsive"`).
-- **Failed/stalled fan detection & power telemetry:** Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans — boosting remaining healthy fans (`failed_fan_boost_pct`) or handing off to Dell dynamic safety and firing alerts. Optional `poll_power_watts: true` tracks live system Watts across the Web UI, Prometheus, MQTT, and `--summarize-log`.
-- **24h Curve Backtest Advisor, per-CPU socket diagnostics & zero-downtime hot-reload:** Surfaces individual CPU socket temperatures and socket skew (`Δ°C`) with zero extra IPMI calls, runs a deterministic 24h **Curve Backtest Advisor** comparing current vs. suggested curves, and hot-reloads validated `servers.json` edits (curves, loop interval, webhooks, and `monitor_only`) in-place (`config_watch_seconds: 15`) with zero downtime.
-- **Built-in HTTP & HTTPS alert webhooks:** Supports `generic`, `ntfy`, `gotify`, `discord`, `pushover`, `slack`, `telegram`, and `apprise` with cooldown deduplication for thermal emergencies, failed fans, RPM-guard events, prolonged IPMI outages, and HA failover/failback — passing HTTPS credentials strictly via stdin (`curl --config -`, never on `argv`). Verify delivery anytime with `--test-webhooks`.
+- **Failed/stalled fan detection, chassis PSU/SEL health & power/BTU telemetry:** Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans — boosting remaining healthy fans (`failed_fan_boost_pct`) or handing off to Dell dynamic safety and firing alerts. Optional `poll_power_watts: true` tracks live Watts, **BTU/hr**, and optional `electricity_cost_per_kwh` across the Web UI, Prometheus, MQTT, and `--summarize-log`; optional `poll_chassis_health` / `poll_sel_events` watches PSU redundancy and critical SEL entries.
+- **Fan Calibration, Dell iDRAC9/10 Redfish Thermal Profiles & Rack Thermal Groups:** Run safety-guarded **Fan Calibration** (`--calibrate` or Web UI modal) to discover the acoustic/power efficiency knee and generate starter curves/RPM guards; opt into **Dell iDRAC9 (`>= 3.34`) / iDRAC10 Redfish Thermal Profiles** (`redfish_control_mode: "dell_thermal_profile"`) with dwell protection and shutdown restore; group hosts into `rack` / `thermal_group` topologies for neighbor emergency airflow boosts; and track **30-day rolling baseline drift**.
+- **24h Curve Backtest Advisor, per-CPU socket diagnostics & zero-downtime hot-reload:** Surfaces individual CPU socket temperatures and socket skew (`Δ°C`) with zero extra IPMI calls, runs a deterministic 24h **Curve Backtest Advisor** comparing current vs. suggested curves, hot-reloads validated `servers.json` edits and externally rotated `*_file` secrets in-place (`config_watch_seconds: 15`) with zero downtime, and supports **Commit-Confirmed** auto-rollback, config snapshot history, structured `audit.jsonl`, and **RFC 5424 Syslog** forwarding.
+- **Built-in HTTP & HTTPS alert webhooks & incident routing:** Supports `generic`, `ntfy`, `gotify`, `discord`, `pushover`, `slack`, `telegram`, `apprise`, **`pagerduty`**, **`opsgenie`**, and **`alertmanager`** with cooldown deduplication and auto-resolve for thermal emergencies, failed fans, PSU/SEL faults, RPM-guard events, prolonged IPMI outages, and HA failover/failback — passing HTTPS credentials strictly via stdin (`curl --config -`, never on `argv`). Verify delivery anytime with `--test-webhooks`.
 - **Third-party hardware safety:** Supports `force_static_mode` (never hand control back to runaway Dell auto curves), safer shutdown preservation (retains active fan % on restart when `shutdown_fan_pct` is omitted, or honors explicit `shutdown_fan_pct`), optional OEM `pre_static_raw_commands`, and a `max_fan_rpm_guard` runaway detector.
 - **Prompt graceful shutdown:** Interruptible sleeps and active `ipmitool` calls wake immediately on `SIGTERM`/`SIGINT` and apply each host's shutdown safety profile in parallel cleanly within Docker's stop grace period.
 - **Optional Hot-Standby High Availability (`ha`):** Run a zero-dependency active-standby pair across two hosts using built-in HTTP `/healthz` peer monitoring (`0` IPMI writes while standing by, automatic failover after `90s`, clean failback without stomping Primary, and shared `servers.json` via `HA_ROLE` / `HA_PRIMARY_URL`).
 - **Real-world fleet resilience & mixed-generation monitoring:** Skips powered-off hosts without error spam, supports per-server read-only `"monitor_only": true` mode for newer iDRAC9 (`>= 3.34`) / iDRAC10 hosts (0 IPMI writes, full Web UI / Prometheus / MQTT / alert telemetry), immediately re-asserts static fan control on the very first poll after a host reboot or iDRAC outage, throttles repetitive offline error logs, supports per-host IPMI timeouts for remote/WAN links, supports bounded canary windows (`max_runtime_minutes`), writes size-capped/rotating JSONL telemetry (including ambient inlet/exhaust temps and sanitized IPMI errors), and exports scrubbed history summaries (`--summarize-log`).
 - **Interactive First-Time Setup Wizard, Settings UI & Auto-Created Dedicated iDRAC Accounts:** When `/app/config` is mounted read-write (default on Unraid, TrueNAS SCALE, and Home Assistant Add-on), boot with **zero passwords in YAML/XML** and configure your entire fleet in the browser — claim the one-time setup token from container logs (or auto-authenticate via verified Home Assistant Ingress), enter each server's `root` password once to automatically create an isolated dedicated iDRAC IPMI user (`ADMINISTRATOR` for active Dell OEM `0x30 0x30` fan control, or read-only `USER` for `monitor_only` servers, with a unique 20-character random password via `ipmitool shell` stdin) and immediately discard `root`, test & auto-detect presets, and live-reload servers anytime with zero container restart. Read-only `:ro` Docker/Kubernetes mounts remain strictly read-only.
-- **Hardened write-only credential handling:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), keeps stored credentials **strictly write-only** (never returned in HTML/JSON/logs/metrics) inside `0600` `.secrets/` files with optional `DMFC_MASTER_KEY` ChaCha20-Poly1305 encryption at rest, defends against Host-Swap credential exfiltration, and still supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
+- **Hardened write-only credential handling, RBAC & Forward-Auth SSO:** Passes passwords via `IPMI_PASSWORD` with `ipmitool -E` (never `-P` on `argv`), wraps credentials in a redacted `SecretString`, forbids `unsafe` Rust (`unsafe_code = "forbid"`), keeps stored credentials **strictly write-only** (never returned in HTML/JSON/logs/metrics) inside `0600` `.secrets/` files with optional `DMFC_MASTER_KEY` ChaCha20-Poly1305 encryption at rest and `--rotate-credentials` verify-before-swap rotation, defends against Host-Swap credential exfiltration, supports opt-in **Multi-User RBAC** and CIDR-verified **Forward-Auth SSO** (Authelia, Authentik, Cloudflare Access, Tailscale Serve), and still supports environment variables (`idrac_password_env`), Docker secrets/files (`idrac_password_file`), and inline fallback (`idrac_password`).
 
 ---
 
@@ -69,7 +70,7 @@ The single Rust binary embeds an offline, zero-CDN Web UI on port **`8080`** (en
 
 ```bash
 # Inside Docker bridge mode, pass --web-ui-bind 0.0.0.0:8080 (since --demo-ui defaults to 127.0.0.1:8080):
-docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.16.0 --demo-ui --web-ui-bind 0.0.0.0:8080
+docker run --rm -p 8080:8080 ghcr.io/blueblock/dell-multi-fan-controller:1.17.0 --demo-ui --web-ui-bind 0.0.0.0:8080
 # or directly from source on localhost:
 cargo run -- --demo-ui
 # Optional: also publish the simulated fleet to Home Assistant MQTT Auto-Discovery:
@@ -231,7 +232,7 @@ Because we do not own every Dell PowerEdge chassis, tower, blade, and iDRAC firm
 
 ```bash
 docker run --rm -e IPMI_PASSWORD='<your-idrac-password>' \
-  ghcr.io/blueblock/dell-multi-fan-controller:1.16.0 \
+  ghcr.io/blueblock/dell-multi-fan-controller:1.17.0 \
   --probe-host 192.0.2.10 --probe-user root
 ```
 
@@ -310,7 +311,7 @@ docker logs -f dell-multi-fan-controller
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.16.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.17.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     ports:
@@ -385,7 +386,7 @@ Remote iDRAC control uses standard Layer-3 IPMI-over-LAN (`ipmitool -I lanplus`,
 ```yaml
 services:
   dell-multi-fan-controller:
-    image: ghcr.io/blueblock/dell-multi-fan-controller:1.16.0
+    image: ghcr.io/blueblock/dell-multi-fan-controller:1.17.0
     container_name: dell-multi-fan-controller
     restart: unless-stopped
     environment:
@@ -419,8 +420,8 @@ networks:
 
 When published via GitHub Container Registry (`ghcr.io/blueblock/dell-multi-fan-controller`), each release tag produces:
 
-- **`:X.Y.Z`** (e.g. `:1.16.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
-- **`:X.Y`** (e.g. `:1.16`) — Receives non-breaking patch updates within a minor release.
+- **`:X.Y.Z`** (e.g. `:1.17.0`) — Exact immutable version pin. **Recommended for production/homelab stability.**
+- **`:X.Y`** (e.g. `:1.17`) — Receives non-breaking patch updates within a minor release.
 - **`:latest`** — Tracks the newest tagged release (may advance across major versions).
 
 ---
@@ -512,9 +513,9 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 - **Docker Compose:** [deploy/docker-compose.yml](deploy/docker-compose.yml) (uses built-in `--healthcheck` Docker `HEALTHCHECK`)
 - **TrueNAS SCALE (24.10+):** Official [TrueNAS Community Apps Catalog](https://apps.truenas.com/catalog/dell-multi-fan-controller_community/) (`Apps -> Discover Apps -> Dell Multi-Fan Controller`, default port `30669`), or Custom App YAML at [deploy/truenas-scale/compose.yaml](deploy/truenas-scale/compose.yaml) & [deploy/truenas-scale/README.md](deploy/truenas-scale/README.md) (runs as `apps` UID/GID `568:568` with First-Time Setup mode)
 - **Unraid Community Applications:** [BlueBlock/unraid-ca-templates](https://github.com/BlueBlock/unraid-ca-templates) (reference copy at [deploy/unraid-template.xml](deploy/unraid-template.xml), runs as `nobody:users` `99:100`)
-- **Grafana Dashboard:** [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json)
+- **Grafana Dashboard & Prometheus Alert Rules:** [deploy/grafana-dashboard.json](deploy/grafana-dashboard.json) & [deploy/prometheus-alerts.yml](deploy/prometheus-alerts.yml)
 - **Bare-Metal Linux (`systemd`):** [deploy/dell-multi-fan-controller.service](deploy/dell-multi-fan-controller.service)
-- **Kubernetes / k3s:** [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml)
+- **Kubernetes / k3s (Hardened Pack):** [deploy/kubernetes/](deploy/kubernetes/) (`deployment.yaml`, `service.yaml`, `servicemonitor.yaml`, `networkpolicy.yaml`, `README.md`) & legacy single-file [deploy/k8s-deployment.yaml](deploy/k8s-deployment.yaml)
 
 ### Useful CLI Subcommands & Flags
 
@@ -548,11 +549,13 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `forward_auth` | object / null | `null` | Optional CIDR-verified Reverse-Proxy Forward-Auth SSO config (see below) |
 | `syslog` | object / null | `null` | Optional non-blocking RFC 5424 Syslog forwarding (`enabled`, `host`, `port`, `protocol`: `"udp"` \| `"tcp"`, `facility`, `app_name`, `include_audit`, `include_alerts`) |
 | `override_ttl_minutes` | integer | `120` | Default auto-expiration TTL (`1..1440` minutes) for temporary Web UI / MQTT profile overrides |
-| `config_watch_seconds` | integer | `15` | Auto-reload validated `servers.json` curve, loop interval, `monitor_only`, and webhook edits in-place (`0` = disabled) |
+| `config_watch_seconds` | integer | `15` | Auto-reload validated `servers.json` edits and externally rotated `*_file` secrets in-place (`0` = disabled) |
+| `electricity_cost_per_kwh` | number / null | `null` | Optional electricity rate (`0..100`) used to compute fleet/server monthly & annual power cost alongside live `BTU/hr` rollups |
+| `thermal_groups` | object / null | `null` | Optional rack/thermal-group neighbor emergency fan boost (`neighbor_emergency_boost_pct` global default and per-group overrides) |
 | `defaults` | object / null | `null` | Optional fleet-wide server defaults inherited by every entry in `servers[]` (per-server fields win) |
 | `mqtt` | object / null | `null` | Optional Home Assistant MQTT Auto-Discovery & external sensor subscribe config (`allow_control: true` enables HA Fan Profile `select`) |
 | `ha` | object / null | `standalone` | Optional Hot-Standby HA config (overridable via `HA_ROLE` and `HA_PRIMARY_URL`) |
-| `webhooks` | array | `[]` | Optional HTTP/HTTPS alert webhooks (`name`, `enabled`, `url`, `format`: `"generic"` \| `"ntfy"` \| `"gotify"` \| `"discord"` \| `"pushover"` \| `"slack"` \| `"telegram"` \| `"apprise"`, `cooldown_seconds`, `min_level`: `"info"` \| `"warn"` \| `"crit"`, `events`, `token_env`/`token_file`/`token`, `user_key_env`, `chat_id`) |
+| `webhooks` | array | `[]` | Optional HTTP/HTTPS alert webhooks (`name`, `enabled`, `url`, `format`: `"generic"` \| `"ntfy"` \| `"gotify"` \| `"discord"` \| `"pushover"` \| `"slack"` \| `"telegram"` \| `"apprise"` \| `"pagerduty"` \| `"opsgenie"` \| `"alertmanager"`, `cooldown_seconds`, `min_level`: `"info"` \| `"warn"` \| `"crit"`, `events`, `token_env`/`token_file`/`token`, `user_key_env`, `chat_id`) |
 | `servers` | array | *required* | List of server objects (unique `name` required; at least one enabled server required) |
 
 ### Optional `mqtt` Settings (Home Assistant Auto-Discovery)
@@ -693,7 +696,9 @@ Single-admin home installs continue to use a single-password login modal with ze
 | `schedules` | array | `[]` | Time-of-day quiet-hours windows (`name`, `days`, `start`/`end` `"HH:MM"` incl. overnight wrap, `fan_offset_pct`, `min_fan_pct`, `max_fan_pct`; always bypassed on emergency) |
 | `fan_zones` | array | `[]` | Per-fan/zone rules (`fan_id` hex/int): either relative offset mode (`offset_pct`, `min_pct`, `max_pct`) or independent per-zone curve mode (`name`, `sensors`, `fan_curve`, `curve_interpolation`, `hysteresis_down_c`, `min_step_hold_seconds`, `stale_fan_pct`, `emergency_threshold_c`), plus optional fan mapping & per-zone RPM guards (`fans`, `min_fan_rpm_guard`, `max_fan_rpm_guard`) |
 | `detect_failed_fans` / `failed_fan_boost_pct` / `min_fan_rpm_guard` | bool / int | `true` / `20` / `null` | Detects `0 RPM`, degraded SDR (`cr`/`nc`/`nr`), or sub-`min_fan_rpm_guard` fans; boosts remaining fans (`+failed_fan_boost_pct`) or triggers Dell dynamic fallback |
-| `poll_power_watts` | boolean | `false` | Optional instantaneous chassis wattage polling (`dcmi power reading` / SDR `Pwr Consumption`) surfaced in Web UI, Prometheus, MQTT & summary |
+| `poll_power_watts` | boolean | `false` | Optional instantaneous chassis wattage polling (`dcmi power reading` / SDR `Pwr Consumption`) surfaced as Watts, `BTU/hr`, and optional electricity cost across Web UI, Prometheus, MQTT & summary |
+| `poll_chassis_health` / `poll_sel_events` / `chassis_health_interval_seconds` | bool / bool / int | `false` / `false` / `300` | Optional periodic PSU redundancy/status & critical SEL watcher (`>= 60s` interval) surfaced as server card PSU chips, SEL diagnostics, Prometheus metrics, MQTT sensors, and alerts |
+| `rack` / `u_position` / `u_height` / `thermal_group` / `tags` | string / int / array | `null` / `2` / `[]` | Optional rack elevation metadata (`u_position` `1..60`, `u_height` `1..8`), neighbor emergency boost `thermal_group`, and fleet filter tags |
 | `thermal_hints_enabled` / `thermal_hint_skew_threshold_c` | bool / int | `true` / `10` | Controls informational thermal maintenance hints (socket skew / high CPU-to-inlet delta); set `false` or raise `thermal_hint_skew_threshold_c` (`4..40`°C) for 1U chassis with permanent front-to-back CPU airflow gradients. Unacknowledged hints can also be acknowledged/snoozed for 30d in the Web UI (auto-resurfacing if the metric worsens by `>= 3°C`) |
 | `reassert_static_every_loops` | integer | `10` | Loops between periodic static refreshes (`1` = every loop) |
 | `emergency_threshold_c` | integer | `72` | CPU temperature (C) triggering emergency handling |

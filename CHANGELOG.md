@@ -4,6 +4,34 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0] - 2026-12-26
+
+### Added
+- **Wave A — `ui_profile`, Config History & Commit-Confirmed Auto-Rollback, Audit Log, RFC 5424 Syslog & Incident Webhooks (`src/audit.rs`, `src/syslog.rs`, `src/settings.rs`, `src/webhooks.rs`, `src/web.rs`, `web/index.html`):**
+  - Added non-destructive `"ui_profile": "standard" | "enterprise"` (overridable via `UI_PROFILE`, default `"standard"`) keeping the Home/Standard Web UI clean and uncluttered while unlocking Enterprise controls on demand without hiding active security warnings or commit-confirmed countdowns.
+  - Added automatic config snapshot history (`.history/`), live rollback (`GET /api/settings/history`, `POST /api/settings/rollback`), and Juniper-style **Commit-Confirmed** (`commit_confirmed_seconds`) timed saves with automatic rollback if unconfirmed before expiration.
+  - Added structured JSONL admin/security audit logging (`audit_log_path`, `audit_log_max_mb`, `GET /api/audit`), non-blocking **RFC 5424 Syslog** forwarding (`syslog`: UDP/TCP, configurable facility, audit & alert streams), and native **PagerDuty**, **Opsgenie**, and **Alertmanager** webhook formats with automatic alert resolution.
+- **Wave B — Multi-User RBAC & CIDR-Verified Reverse-Proxy Forward-Auth SSO (`src/auth.rs`, `src/web.rs`, `web/index.html`, `README.md`):**
+  - Added multi-user local RBAC (`Viewer`, `Operator`, `Admin`) with last-Admin protection (`GET/POST/PUT/DELETE /api/auth/users`), optional `web_ui_require_auth`, and `web_ui_public_metrics_health` controls while preserving single-admin simplicity in `standard` mode.
+  - Added CIDR-verified **Forward-Auth SSO** (`forward_auth`) supporting Authelia, Authentik, Cloudflare Access, and Tailscale Serve — trusting identity headers strictly when the actual TCP socket peer matches `trusted_proxy_cidrs` (never `X-Forwarded-For`), audit-logging and alerting on spoofed headers (`auth.forward_auth_spoof`), and defaulting unmapped users to `"none"`.
+- **Wave C — Rack / Thermal-Group Coordination, Visual Rack Elevation, BTU/hr & Cost Rollups & 30-Day Rolling Baseline Drift (`src/baseline.rs`, `src/controller/mod.rs`, `src/telemetry.rs`, `src/summary.rs`, `src/web.rs`, `web/index.html`):**
+  - Added optional per-server rack metadata (`rack`, `u_position`, `u_height`, `thermal_group`, `tags`) and top-level `thermal_groups` neighbor emergency fan boost (`neighbor_emergency_boost_pct`) so peers in the same thermal group preemptively boost airflow during a neighbor emergency.
+  - Added an interactive **Rack Elevation** view, live fleet & per-server **BTU/hr** heat output and optional `electricity_cost_per_kwh` cost rollups, and **30-Day Rolling Baseline Drift Detection** comparing recent thermal/fan efficiency against historical baselines (with `GET /api/baseline` and Prometheus metrics).
+- **Wave D — Automated Fan Calibration, IPMI Password Rotation, Silent Secret Hot-Reload & Dell iDRAC9/10 Redfish Thermal Profiles (`src/calibrate.rs`, `src/redfish.rs`, `src/ipmi/dell.rs`, `src/settings.rs`, `src/controller/mod.rs`, `src/web.rs`, `web/index.html`):**
+  - Added safety-guarded **Automated Fan Calibration** (`--calibrate <server>` CLI and Admin Web UI modal with offline SVG RPM/Watts chart) stepping Dell and Supermicro fans across duty points to find the acoustic/power efficiency knee (`ΔWatts / ΔRPM`) and generate recommended RPM guards and starter curve JSON, with single-flight isolation and thermal/stall/cancel abort guards.
+  - Added **Dedicated Dell IPMI Password Rotation** (`--rotate-credentials <server>` and Web UI action) verifying a live SDR poll with the new password over `ipmitool shell` stdin before atomically updating `.secrets/` (refusing `root` and slots 1–2, preserving `DMFC_MASTER_KEY` encryption, tracking credential age), plus silent live hot-reload for externally rotated `*_file` secrets without config history churn.
+  - Added opt-in **Dell iDRAC9 (`>= 3.34`) & iDRAC10 Active Redfish Thermal Profile Control** (`ipmi_interface: "redfish"` + `redfish_control_mode: "dell_thermal_profile"`) switching `MinimumPower` / `Default` / `SoundCap` / `MaximumPerformance` (with optional `FanSpeedOffset`), enforcing minimum dwell (`redfish_profile_dwell_seconds >= 60`), automatic `SoundCap` → `Default` fallback, emergency `MaximumPerformance`, and startup capture + graceful shutdown restore.
+- **Wave E — Chassis PSU / Redundancy & SEL Health Watcher & Read-Only Subnet BMC Auto-Discovery (`src/chassis.rs`, `src/discovery.rs`, `src/mqtt.rs`, `src/telemetry.rs`, `src/web.rs`, `web/index.html`):**
+  - Added optional periodic **Chassis PSU / Redundancy & SEL Health Monitoring** (`poll_chassis_health`, `poll_sel_events`, `chassis_health_interval_seconds`, minimum `60s`) surfacing PSU status chips on server cards, recent critical SEL entries, Home Assistant MQTT sensors, Prometheus metrics, and alert webhooks.
+  - Added read-only **Subnet BMC Auto-Discovery** (`POST /api/discover` and **Scan Local Network** in both the Setup Wizard and Settings) probing private RFC 1918/RFC 5737 subnets for Dell iDRAC, Supermicro, and Generic IPMI/Redfish endpoints with 1-click form pre-fill.
+- **Hardened Kubernetes Deployment Pack & Prometheus Alert Rules (`deploy/kubernetes/`, `deploy/prometheus-alerts.yml`):**
+  - Added production-ready Kubernetes manifests (`deployment.yaml`, `service.yaml`, `servicemonitor.yaml`, `networkpolicy.yaml`, `README.md`) with non-root `readOnlyRootFilesystem`, dropped capabilities, and strict egress/ingress policies, alongside `deploy/prometheus-alerts.yml` covering thermal emergencies, failed fans, unreachable BMCs, stale loops, HA failover, and excessive hunting.
+- **Ownership & Supply-Chain Stewardship Policy (`SECURITY.md`, `README.md`):**
+  - Documented explicit maintainer stewardship commitments (no silent handoffs/transfers, public advance notice, clean archive over unvetted handover, CI-only SLSA-attested builds, and SSH-signed commits/tags).
+
+### Changed
+- **Zero Dependency Bloat & Expanded Verification:** Maintained strictly **4 runtime Cargo crates** (`ctrlc`, `jiff`, `serde`, `serde_json`) and 100% safe Rust (`unsafe_code = "forbid"`), while expanding the automated test suite to **165** Rust unit/integration tests and **22** Playwright Web UI E2E tests.
+
 ## [1.16.0] - 2026-12-26
 
 ### Added
