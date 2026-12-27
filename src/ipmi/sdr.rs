@@ -28,7 +28,7 @@ impl ChassisPowerState {
     }
 }
 
-fn parse_sdr_columns_with_status(line: &str) -> Option<(&str, &str, &str, &str)> {
+pub(crate) fn parse_sdr_columns_with_status(line: &str) -> Option<(&str, &str, &str, &str)> {
     let mut parts = line.splitn(5, '|');
     let name = parts.next()?.trim();
     let sensor_id = parts.next()?.trim();
@@ -120,7 +120,7 @@ fn parse_reading_rpm(reading: &str) -> Option<u32> {
     num_str.parse::<u32>().ok()
 }
 
-fn is_degraded_sdr_status(status: &str) -> bool {
+pub(crate) fn is_degraded_sdr_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
         "cr" | "nc" | "nr" | "lcr" | "lnr" | "lnc" | "ucr" | "unr" | "unc"

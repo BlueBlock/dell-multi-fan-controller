@@ -14,6 +14,7 @@ use zones::{
     extract_ambient_temps, find_fan_zone_for_fan,
 };
 
+use crate::chassis::ChassisPollState;
 use crate::config::{
     BmcVendor, ControlStrategy, CurveInterpolation, DebugLogMode, IpmiInterface, ServerConfig,
 };
@@ -192,6 +193,8 @@ pub struct ServerState {
     pub redfish_last_patch_epoch: f64,
     /// Set to true if the iDRAC model rejected `SoundCap` so subsequent ticks map straight to `Default`.
     pub redfish_soundcap_unsupported: bool,
+    /// Decoupled slow-cadence chassis health / SEL polling state.
+    pub chassis_poll: ChassisPollState,
 }
 
 pub fn timestamp_now() -> String {
@@ -454,6 +457,7 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         redfish_current_offset: None,
         redfish_last_patch_epoch: 0.0,
         redfish_soundcap_unsupported: false,
+        chassis_poll: ChassisPollState::default(),
     }
 }
 
@@ -950,6 +954,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             redfish_current_offset: state.redfish_current_offset,
             redfish_last_patch_epoch: state.redfish_last_patch_epoch,
             redfish_soundcap_unsupported: state.redfish_soundcap_unsupported,
+            chassis_poll: state.chassis_poll.clone(),
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -1193,6 +1198,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             redfish_current_offset: rf_current_offset,
             redfish_last_patch_epoch: rf_last_patch_epoch,
             redfish_soundcap_unsupported: rf_soundcap_unsupported,
+            chassis_poll: state.chassis_poll.clone(),
         };
         let snap = HostTickSnapshot {
             mode: "redfish-profile".to_string(),

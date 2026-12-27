@@ -2054,4 +2054,195 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("Wave E: Hardware Health chip & collapsible drawer stays clean in Standard mode and surfaces PSU/SEL faults visibly in Standard mode", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    // 1. Default --demo-ui Standard mode: compact muted chip + collapsed drawer on opted-in hosts, zero drawer on disabled host (#server-3).
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+    await expect(page.locator("#server-0 .server-actions button")).toHaveCount(2);
+    await expect(page.locator("#server-0 .enterprise-only")).toHaveCount(3);
+
+    const healthDrawer0 = page.locator("#server-0 details.health-drawer");
+    await expect(healthDrawer0).toBeVisible();
+    await expect(healthDrawer0).not.toHaveAttribute("open", "");
+    await expect(healthDrawer0.locator('[data-slot="health-chip"]')).toHaveText("PSU 2/2 OK · iDRAC 2.86.86");
+    await expect(page.locator("#server-3 details.health-drawer")).toHaveCount(0);
+
+    // Expanding healthy drawer reveals PSU pills + BMC/BIOS firmware + SEL status.
+    await healthDrawer0.locator("summary").click();
+    await expect(healthDrawer0).toHaveAttribute("open", "");
+    await expect(healthDrawer0).toContainText("PS1 Status");
+    await expect(healthDrawer0).toContainText("PS2 Status");
+    await expect(healthDrawer0).toContainText("2.19.0");
+    await expect(healthDrawer0).toContainText("no new critical hardware faults");
+
+    // 2. Simulate PSU redundancy loss + NEW critical SEL ECC fault in Standard mode -> MUST surface visibly (never silent)!
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.ui_profile = "standard";
+      body.servers[0].chassis_health = {
+        psus: [
+          { name: "PS1 Status", status: "ok", ok: true, present: true, watts: 120, detail: "Presence detected" },
+          { name: "PS2 Status", status: "ac_lost", ok: false, present: true, watts: 0, detail: "Power Supply AC lost" },
+        ],
+        psu_redundancy: { status: "lost", ok: false, ok_count: 1, total_count: 2, detail: "Redundancy Lost" },
+        psu_healthy: false,
+        bmc_firmware: "iDRAC 2.86.86",
+        bios_version: "2.19.0",
+        recent_sel_alerts: [
+          {
+            record_id: 28,
+            timestamp: "12/26/2026 23:10:00",
+            sensor: "Memory DIMM A1",
+            category: "ecc_memory",
+            severity: "crit",
+            message: "Memory DIMM A1: Uncorrectable ECC error",
+          },
+        ],
+        sel_critical_total: 1,
+        last_polled_epoch: body.now_epoch,
+      };
+      body.servers[0].warnings = [
+        ...(body.servers[0].warnings || []),
+        { level: "crit", code: "psu-fault", message: "PSU redundancy lost (1/2 OK)" },
+        { level: "crit", code: "sel-critical", message: "New SEL hardware alert (ecc_memory): Memory DIMM A1: Uncorrectable ECC error" },
+      ];
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+
+    await page.locator("#btn-refresh").click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+    await expect(page.locator("#server-0 details.health-drawer.fault-crit")).toBeVisible();
+    await expect(page.locator('#server-0 details.health-drawer [data-slot="health-chip"]')).toContainText("PSU 1/2 LOST");
+    await expect(page.locator('#server-0 details.health-drawer [data-slot="health-chip"]')).toContainText("SEL 1 alert");
+    await expect(page.locator("#server-0 .host-warn-pill.crit").first()).toContainText("PSU redundancy lost");
+    await expect(page.locator("#server-0 details.health-drawer")).toContainText("Uncorrectable ECC error");
+
+    health.assertHealthy();
+  });
+
+  test("Wave E: Subnet Auto-Discovery works in Settings and Setup Wizard Step 2 with 1-click pre-fill and zero network I/O in demo mode", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    // 1. Settings -> Managed Servers -> Scan Local Network in Standard mode (--demo-ui real backend!)
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#btn-set-discover-toggle")).toBeVisible();
+    await expect(page.locator("#set-discover-panel")).not.toHaveClass(/open/);
+
+    await page.locator("#btn-set-discover-toggle").click();
+    await expect(page.locator("#set-discover-panel")).toHaveClass(/open/);
+    await expect(page.locator("#set-discover-cidr")).toHaveValue("192.0.2.0/24");
+
+    // Run real --demo-ui POST /api/discover -> returns 3 synthetic RFC 5737 hosts with zero network I/O
+    await page.locator("#btn-set-discover-run").click();
+    await expect(page.locator("#set-discover-status")).toContainText("found 3 BMC(s)");
+    await expect(page.locator("#set-discover-results .discover-row")).toHaveCount(3);
+    await expect(page.locator('#set-discover-results [data-discover-host="192.0.2.21"]')).toContainText("Dell iDRAC");
+    await expect(page.locator('#set-discover-results [data-discover-host="192.0.2.22"]')).toContainText("redfish");
+    await expect(page.locator('#set-discover-results [data-discover-host="192.0.2.23"]')).toContainText("Supermicro");
+
+    // 1-click Pre-Fill on Dell iDRAC9 Redfish host (192.0.2.22) populates Server Editor cleanly!
+    await page.locator('#set-discover-results [data-discover-host="192.0.2.22"] [data-discover-pick]').click();
+    await expect(page.locator("#set-server-editor")).toBeVisible();
+    await expect(page.locator("#ed-host")).toHaveValue("192.0.2.22");
+    await expect(page.locator("#ed-vendor")).toHaveValue("dell");
+    await expect(page.locator("#ed-iface")).toHaveValue("redfish");
+    await expect(page.locator("#ed-preset")).toHaveValue("quiet-2u");
+    await expect(page.locator("#ed-redfish-profile-box")).toBeVisible();
+
+    // Close Settings modal
+    await page.locator("#btn-close-settings").click();
+    await expect(page.locator("#settings-modal")).not.toHaveClass(/open/);
+
+    // 2. Setup Wizard Step 2 -> Scan Local Network & 1-click Pre-Fill (Supermicro X12)
+    await page.route("**/api/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          version: "1.16.0",
+          demo_mode: false,
+          awaiting_config: true,
+          config_path: "/app/config/servers.json",
+          settings_writable: true,
+          auth_configured: true,
+          ui_profile: "standard",
+          fleet: { total_servers: 0 },
+          warnings: [],
+          servers: [],
+        }),
+      });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          username: "admin",
+          role: "admin",
+        }),
+      });
+    });
+    await page.route("**/api/discover", async (route) => {
+      const req = route.request().postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          report: {
+            cidr: req.cidr,
+            scanned_hosts: 254,
+            duration_ms: 35,
+            demo_mode: true,
+            discovered: [
+              {
+                host: "192.0.2.23",
+                ipmi_detected: true,
+                redfish_detected: true,
+                bmc_vendor: "supermicro",
+                vendor_label: "Supermicro",
+                product: "Supermicro X12DPi-N6",
+                redfish_version: "1.11.0",
+                recommended_interface: "lanplus",
+                recommended_preset: null,
+                recommended_monitor_only: false,
+              },
+            ],
+          },
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#wiz-step-2")).toBeVisible();
+    await expect(page.locator("#btn-wiz-discover-toggle")).toBeVisible();
+    await page.locator("#btn-wiz-discover-toggle").click();
+    await expect(page.locator("#wiz-discover-panel")).toHaveClass(/open/);
+    await page.locator("#wiz-discover-cidr").fill("192.0.2.0/24");
+    await page.locator("#btn-wiz-discover-run").click();
+    await expect(page.locator('#wiz-discover-results [data-discover-host="192.0.2.23"]')).toBeVisible();
+    await page.locator('#wiz-discover-results [data-discover-host="192.0.2.23"] [data-discover-pick]').click();
+
+    await expect(page.locator("#wiz-srv-host")).toHaveValue("192.0.2.23");
+    await expect(page.locator("#wiz-srv-vendor")).toHaveValue("supermicro");
+    await expect(page.locator("#wiz-srv-iface")).toHaveValue("lanplus");
+    await expect(page.locator("#wiz-sm-row")).toBeVisible();
+
+    health.assertHealthy();
+  });
 });

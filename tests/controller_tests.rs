@@ -12131,3 +12131,818 @@ fn test_wave_d_redfish_patch_stdin_config_and_mock_runner_dwell_soundcap_emergen
     );
     assert_eq!(last_body["Attributes"][DELL_FAN_SPEED_OFFSET_ATTR], "Off");
 }
+
+// =========================================================================
+// Wave E Tests: Chassis Health / PSU Redundancy / SEL Watcher & Subnet BMC Auto-Discovery
+// =========================================================================
+
+#[test]
+fn wave_e_chassis_ipmi_parsers_psu_mc_info_and_scrubbed_sel() {
+    use dell_multi_fan_controller::chassis::{
+        parse_mc_info_firmware, parse_psu_sdr, parse_sel_elist,
+    };
+
+    // 1. Healthy dual-PSU SDR
+    let healthy_sdr = "\
+PS1 Status       | 64h | ok  | 10.1 | Presence detected
+PS2 Status       | 65h | ok  | 10.2 | Presence detected
+PS Redundancy    | 74h | ok  |  7.1 | Fully Redundant
+";
+    let (psus, red) = parse_psu_sdr(healthy_sdr);
+    assert_eq!(psus.len(), 2);
+    assert!(psus.iter().all(|p| p.ok && p.present && p.status == "ok"));
+    let red = red.expect("redundancy parsed");
+    assert!(red.ok);
+    assert_eq!(red.status, "full");
+    assert_eq!(red.ok_count, 2);
+    assert_eq!(red.total_count, 2);
+
+    // 2. Degraded PSU AC lost + Redundancy Lost
+    let fault_sdr = "\
+PS1 Status       | 64h | ok  | 10.1 | Presence detected
+PS2 Status       | 65h | cr  | 10.2 | Presence detected, Power Supply AC lost
+PS Redundancy    | 74h | cr  |  7.1 | Redundancy Lost
+";
+    let (fault_psus, fault_red) = parse_psu_sdr(fault_sdr);
+    assert_eq!(fault_psus.len(), 2);
+    assert!(fault_psus[0].ok);
+    assert!(!fault_psus[1].ok);
+    assert_eq!(fault_psus[1].status, "ac_lost");
+    let fault_red = fault_red.expect("redundancy parsed");
+    assert!(!fault_red.ok);
+    assert_eq!(fault_red.status, "lost");
+    assert_eq!(fault_red.ok_count, 1);
+    assert_eq!(fault_red.total_count, 2);
+
+    // 3. Single healthy PSU (not_redundant, ok=true so single-PSU hosts don't false-alarm)
+    let single_sdr = "PS1 Status | 64h | ok | 10.1 | Presence detected\n";
+    let (single_psus, single_red) = parse_psu_sdr(single_sdr);
+    assert_eq!(single_psus.len(), 1);
+    let single_red = single_red.expect("single PSU redundancy inferred");
+    assert!(single_red.ok);
+    assert_eq!(single_red.status, "not_redundant");
+
+    // 4. mc info firmware extraction
+    let mc_dell = "\
+Device ID                 : 32
+Firmware Revision         : 2.86
+Manufacturer Name         : DELL Inc.
+Product Name              : iDRAC8
+";
+    assert_eq!(
+        parse_mc_info_firmware(mc_dell).as_deref(),
+        Some("iDRAC 2.86")
+    );
+    let mc_sm = "\
+Firmware Revision         : 1.73
+Manufacturer Name         : Super Micro Computer Inc.
+";
+    assert_eq!(
+        parse_mc_info_firmware(mc_sm).as_deref(),
+        Some("Supermicro BMC 1.73")
+    );
+
+    // 5. SEL elist parsing: critical fault categories, Deasserted/boot filtering, and IP/hostname scrubbing
+    let sel_raw = "\
+ 1a | 04/12/2026 | 14:22:10 | Power Supply PS2 Status | Power Supply AC lost on 192.0.2.10 (node01.internal.example.com) | Asserted
+ 1b | 04/12/2026 | 14:22:15 | Memory DIMM A1 | Uncorrectable ECC | Asserted
+ 1c | 04/12/2026 | 14:22:20 | Drive Slot Bay 3 | Drive Fault | Asserted
+ 1d | 04/12/2026 | 14:22:25 | Physical Security | General Chassis intrusion | Asserted
+ 1e | 04/12/2026 | 14:22:30 | Voltage CPU1 Vcore | Lower Critical going low | Asserted
+ 1f | 04/12/2026 | 14:22:35 | System Event | OEM System boot event | Asserted
+ 20 | 04/12/2026 | 14:22:40 | Power Supply PS2 Status | Power Supply AC lost | Deasserted
+";
+    let entries = parse_sel_elist(sel_raw, &["192.0.2.10".to_string()]);
+    assert_eq!(entries.len(), 7);
+    assert_eq!(entries[0].record_id, 0x1a);
+    let psu_alert = entries[0].alert.as_ref().expect("PSU SEL alert");
+    assert_eq!(psu_alert.category, "psu");
+    assert_eq!(psu_alert.severity, "crit");
+    assert!(!psu_alert.message.contains("192.0.2.10"));
+    assert!(!psu_alert.message.contains("node01.internal.example.com"));
+
+    assert_eq!(entries[1].alert.as_ref().unwrap().category, "ecc_memory");
+    assert_eq!(entries[1].alert.as_ref().unwrap().severity, "crit");
+    assert_eq!(entries[2].alert.as_ref().unwrap().category, "drive");
+    assert_eq!(entries[3].alert.as_ref().unwrap().category, "intrusion");
+    assert_eq!(entries[4].alert.as_ref().unwrap().category, "voltage");
+    // Benign boot event & Deasserted event must NOT produce alerts
+    assert!(entries[5].alert.is_none());
+    assert!(entries[6].alert.is_none());
+}
+
+#[test]
+fn wave_e_chassis_redfish_parsers_psu_firmware_bios_and_sel() {
+    use dell_multi_fan_controller::chassis::{
+        parse_redfish_manager_firmware_json, parse_redfish_power_supplies_json,
+        parse_redfish_sel_entries_json, parse_redfish_system_bios_json,
+    };
+
+    let pwr_json = serde_json::json!({
+        "PowerSupplies": [
+            {
+                "Name": "PSU1",
+                "Status": { "State": "Enabled", "Health": "OK" },
+                "LastPowerOutputWatts": 92
+            },
+            {
+                "Name": "PSU2",
+                "Status": { "State": "UnavailableOffline", "Health": "Critical" },
+                "LastPowerOutputWatts": 0
+            }
+        ],
+        "Redundancy": [
+            {
+                "Name": "PSU Redundancy",
+                "Mode": "Failover",
+                "Status": { "State": "Enabled", "Health": "Critical" }
+            }
+        ]
+    });
+    let (psus, red) = parse_redfish_power_supplies_json(&pwr_json);
+    assert_eq!(psus.len(), 2);
+    assert!(psus[0].ok);
+    assert_eq!(psus[0].watts, Some(92));
+    assert!(!psus[1].ok);
+    let red = red.expect("redfish redundancy");
+    assert!(!red.ok);
+    assert_eq!(red.ok_count, 1);
+    assert_eq!(red.total_count, 2);
+
+    let mgr = serde_json::json!({
+        "Id": "iDRAC.Embedded.1",
+        "Model": "14G Monolithic",
+        "FirmwareVersion": "7.00.00.171"
+    });
+    assert_eq!(
+        parse_redfish_manager_firmware_json(&mgr).as_deref(),
+        Some("iDRAC 7.00.00.171")
+    );
+
+    let sys = serde_json::json!({ "BiosVersion": "2.21.2" });
+    assert_eq!(
+        parse_redfish_system_bios_json(&sys).as_deref(),
+        Some("2.21.2")
+    );
+
+    let sel = serde_json::json!({
+        "Members": [
+            {
+                "Id": "101",
+                "Created": "2026-12-26T10:00:00Z",
+                "Severity": "Critical",
+                "SensorType": "Memory",
+                "Message": "Uncorrectable ECC error on host srv01.corp.example.com (198.51.100.12)"
+            },
+            {
+                "Id": "102",
+                "Created": "2026-12-26T10:01:00Z",
+                "Severity": "OK",
+                "SensorType": "System Event",
+                "Message": "OEM System boot event"
+            }
+        ]
+    });
+    let entries = parse_redfish_sel_entries_json(&sel, &[]);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].record_id, 101);
+    let alert = entries[0].alert.as_ref().expect("redfish ECC alert");
+    assert_eq!(alert.category, "ecc_memory");
+    assert!(!alert.message.contains("srv01.corp.example.com"));
+    assert!(!alert.message.contains("198.51.100.12"));
+    assert!(entries[1].alert.is_none());
+}
+
+#[test]
+fn wave_e_sel_startup_baseline_seeding_psu_fault_recovery_and_cadence_throttling() {
+    use dell_multi_fan_controller::chassis::{
+        poll_chassis_health_if_due, ChassisHealthEvent, ChassisPollState,
+    };
+    use dell_multi_fan_controller::mqtt::build_server_discovery_messages_full;
+    use dell_multi_fan_controller::redfish::RedfishRunner;
+    use std::sync::Mutex;
+
+    struct ChassisMockIpmi {
+        psu_out: Mutex<String>,
+        mc_out: Mutex<String>,
+        sel_out: Mutex<String>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl IpmiRunner for ChassisMockIpmi {
+        fn run(
+            &self,
+            _server: &ServerConfig,
+            args: &[&str],
+            _timeout_seconds: u64,
+        ) -> Result<String, String> {
+            let joined = args.join(" ");
+            self.calls.lock().unwrap().push(joined.clone());
+            match args {
+                ["sdr", "type", "Power Supply"] => Ok(self.psu_out.lock().unwrap().clone()),
+                ["mc", "info"] => Ok(self.mc_out.lock().unwrap().clone()),
+                ["sel", "elist"] => Ok(self.sel_out.lock().unwrap().clone()),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+    struct NoopRedfish;
+    impl RedfishRunner for NoopRedfish {
+        fn get_json(&self, _: &ServerConfig, _: &str, _: u64) -> Result<serde_json::Value, String> {
+            Err("unused".to_string())
+        }
+        fn patch_json(
+            &self,
+            _: &ServerConfig,
+            _: &str,
+            _: &serde_json::Value,
+            _: u64,
+        ) -> Result<serde_json::Value, String> {
+            Err("unused".to_string())
+        }
+    }
+
+    let mut srv = make_server();
+    srv.name = "r730-health".to_string();
+    let ipmi = ChassisMockIpmi {
+        psu_out: Mutex::new(
+            "PS1 Status | 64h | ok | 10.1 | Presence detected\n\
+             PS2 Status | 65h | ok | 10.2 | Presence detected\n\
+             PS Redundancy | 74h | ok | 7.1 | Fully Redundant\n"
+                .to_string(),
+        ),
+        mc_out: Mutex::new("Firmware Revision : 2.86\nManufacturer Name : DELL Inc.\n".to_string()),
+        sel_out: Mutex::new(
+            " 10 | 01/01/2026 | 08:00:00 | Memory ECC | Uncorrectable ECC | Asserted\n\
+             11 | 01/02/2026 | 09:00:00 | Drive Slot Bay 1 | Drive Fault | Asserted\n"
+                .to_string(),
+        ),
+        calls: Mutex::new(Vec::new()),
+    };
+    let rf = NoopRedfish;
+    let mut poll_state = ChassisPollState::default();
+
+    // 1. Both flags default false -> ZERO IPMI calls!
+    assert!(!srv.poll_chassis_health);
+    assert!(!srv.poll_sel_events);
+    assert!(poll_chassis_health_if_due(&ipmi, &rf, &srv, &mut poll_state, 15, 1000.0).is_none());
+    assert!(ipmi.calls.lock().unwrap().is_empty());
+
+    // 2. Enable chassis health + SEL watcher (interval 300s).
+    // First poll at t=1000 seeds SEL baseline (0x11) -> ZERO historical SEL alerts fired!
+    srv.poll_chassis_health = true;
+    srv.poll_sel_events = true;
+    srv.chassis_health_interval_seconds = 300;
+    let (snap1, events1) =
+        poll_chassis_health_if_due(&ipmi, &rf, &srv, &mut poll_state, 15, 1000.0)
+            .expect("first poll executes");
+    assert_eq!(snap1.psu_healthy, Some(true));
+    assert_eq!(snap1.bmc_firmware.as_deref(), Some("iDRAC 2.86"));
+    assert!(
+        events1.is_empty(),
+        "historical SEL entries must NOT fire alerts on startup baseline seed"
+    );
+    assert!(snap1.recent_sel_alerts.is_empty());
+    assert_eq!(snap1.sel_critical_total, 0);
+    assert_eq!(poll_state.last_sel_record_id, Some(0x11));
+    assert_eq!(ipmi.calls.lock().unwrap().len(), 3);
+
+    // 3. Throttled at t=1200 (< 300s elapsed) -> ZERO extra IPMI calls!
+    assert!(poll_chassis_health_if_due(&ipmi, &rf, &srv, &mut poll_state, 15, 1200.0).is_none());
+    assert_eq!(ipmi.calls.lock().unwrap().len(), 3);
+
+    // 4. At t=1305 (>= 300s): PSU2 loses AC AND a genuinely NEW SEL critical event (0x12) arrives!
+    *ipmi.psu_out.lock().unwrap() = "\
+PS1 Status | 64h | ok | 10.1 | Presence detected
+PS2 Status | 65h | cr | 10.2 | Presence detected, Power Supply AC lost
+PS Redundancy | 74h | cr | 7.1 | Redundancy Lost
+"
+    .to_string();
+    *ipmi.sel_out.lock().unwrap() = "\
+ 10 | 01/01/2026 | 08:00:00 | Memory ECC | Uncorrectable ECC | Asserted
+ 11 | 01/02/2026 | 09:00:00 | Drive Slot Bay 1 | Drive Fault | Asserted
+ 12 | 12/26/2026 | 23:00:00 | Memory DIMM B2 | Uncorrectable ECC | Asserted
+"
+    .to_string();
+    let (snap2, events2) =
+        poll_chassis_health_if_due(&ipmi, &rf, &srv, &mut poll_state, 15, 1305.0)
+            .expect("second poll executes after interval");
+    assert_eq!(snap2.psu_healthy, Some(false));
+    assert_eq!(snap2.sel_critical_total, 1);
+    assert_eq!(snap2.recent_sel_alerts.len(), 1);
+    assert_eq!(snap2.recent_sel_alerts[0].record_id, 0x12);
+    assert!(events2
+        .iter()
+        .any(|e| matches!(e, ChassisHealthEvent::PsuFault { .. })));
+    assert!(events2
+        .iter()
+        .any(|e| matches!(e, ChassisHealthEvent::SelCritical(a) if a.record_id == 0x12)));
+
+    // Verify TelemetryState /api/status, warnings, timeline, and Prometheus metrics
+    let ctrl = ControllerConfig::default();
+    let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 900.0, false);
+    tel.record_chassis_health(&srv.name, snap2.clone(), &events2, 1305.0);
+    let status_val = tel.status_json(1306.0);
+    assert_eq!(
+        status_val["servers"][0]["chassis_health"]["psu_healthy"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        status_val["servers"][0]["chassis_health"]["sel_critical_total"],
+        serde_json::json!(1)
+    );
+    let prom = tel.prometheus_metrics(1306.0);
+    assert!(prom.contains("dmfc_server_psu_ok{server=\"r730-health\"} 0"));
+    assert!(prom.contains("dmfc_server_sel_critical_total{server=\"r730-health\"} 1"));
+
+    // Verify Home Assistant MQTT PSU health binary sensor discovery
+    let mqtt_cfg = MqttConfig {
+        enabled: true,
+        host: "192.0.2.50".to_string(),
+        port: 1883,
+        username: None,
+        password: None,
+        discovery_prefix: "homeassistant".to_string(),
+        topic_prefix: "dell_fan_controller".to_string(),
+        client_id: "dmfc-test".to_string(),
+        publish_individual_fans: false,
+        allow_control: false,
+    };
+    let disc_off = build_server_discovery_messages_full(
+        &mqtt_cfg,
+        &srv.name,
+        false,
+        false,
+        false,
+        BmcVendor::Dell,
+    );
+    assert!(!disc_off.iter().any(|(t, _)| t.contains("psu_health")));
+    let disc_on = build_server_discovery_messages_full(
+        &mqtt_cfg,
+        &srv.name,
+        false,
+        false,
+        true,
+        BmcVendor::Dell,
+    );
+    let (_, psu_payload) = disc_on
+        .iter()
+        .find(|(t, _)| t.ends_with("/binary_sensor/dmfc_r730_health/psu_health/config"))
+        .expect("HA PSU health binary_sensor discovery emitted");
+    assert!(psu_payload.contains("\"device_class\":\"problem\""));
+    assert!(psu_payload.contains("value_json.psu_problem"));
+
+    // 5. At t=1610: PSU2 AC restored -> emits PsuRecovered (and zero duplicate SEL alerts)!
+    *ipmi.psu_out.lock().unwrap() = "\
+PS1 Status | 64h | ok | 10.1 | Presence detected
+PS2 Status | 65h | ok | 10.2 | Presence detected
+PS Redundancy | 74h | ok | 7.1 | Fully Redundant
+"
+    .to_string();
+    let (snap3, events3) =
+        poll_chassis_health_if_due(&ipmi, &rf, &srv, &mut poll_state, 15, 1610.0)
+            .expect("third poll executes");
+    assert_eq!(snap3.psu_healthy, Some(true));
+    assert_eq!(events3.len(), 1);
+    assert!(matches!(
+        events3[0],
+        ChassisHealthEvent::PsuRecovered { .. }
+    ));
+    tel.record_chassis_health(&srv.name, snap3, &events3, 1610.0);
+    let prom_ok = tel.prometheus_metrics(1611.0);
+    assert!(prom_ok.contains("dmfc_server_psu_ok{server=\"r730-health\"} 1"));
+}
+
+#[test]
+fn wave_e_config_validation_and_standard_mode_save_preserves_chassis_health_fields() {
+    let bad_cfg = r#"{
+        "servers": [{
+            "name": "r630-bad",
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "secret",
+            "poll_chassis_health": true,
+            "chassis_health_interval_seconds": 30,
+            "fan_curve": [{"temp_gte_c": 0, "fan_pct": 20}]
+        }]
+    }"#;
+    let err = dell_multi_fan_controller::config::parse_config_str_with_env(
+        bad_cfg,
+        "test.json",
+        |_| None,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.contains("chassis_health_interval_seconds must be >= 60"));
+
+    // Standard-mode save preservation via SettingsStore
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let store = SettingsStore::with_master_key(cfg_path.clone(), true, None);
+
+    // Create server with chassis health & SEL enabled + 180s interval
+    let create_req = ServerUpsertRequest {
+        name: "r730-ch".to_string(),
+        enabled: true,
+        idrac_host: "192.0.2.15".to_string(),
+        idrac_username: "dmfc-fanctrl".to_string(),
+        password_mode: Some("secret_file".to_string()),
+        password: Some("InitialPass#2026".to_string()),
+        preset: Some("quiet-2u".to_string()),
+        poll_chassis_health: Some(true),
+        poll_sel_events: Some(true),
+        chassis_health_interval_seconds: Some(180),
+        ..ServerUpsertRequest::default()
+    };
+    let view1 = store.save_server(&create_req).unwrap();
+    assert!(view1.servers[0].poll_chassis_health);
+    assert!(view1.servers[0].poll_sel_events);
+    assert_eq!(view1.servers[0].chassis_health_interval_seconds, 180);
+
+    // Edit server in Standard mode (omits poll_chassis_health, poll_sel_events, chassis_health_interval_seconds)
+    let std_edit_req = ServerUpsertRequest {
+        original_name: Some("r730-ch".to_string()),
+        name: "r730-ch".to_string(),
+        enabled: true,
+        idrac_host: "192.0.2.15".to_string(),
+        idrac_username: "dmfc-fanctrl".to_string(),
+        password_mode: Some("keep".to_string()),
+        emergency_threshold_c: Some(76),
+        poll_chassis_health: None,
+        poll_sel_events: None,
+        chassis_health_interval_seconds: None,
+        ..ServerUpsertRequest::default()
+    };
+    let view2 = store.save_server(&std_edit_req).unwrap();
+    assert_eq!(view2.servers[0].emergency_threshold_c, 76);
+    assert!(
+        view2.servers[0].poll_chassis_health,
+        "poll_chassis_health must be preserved untouched in standard mode"
+    );
+    assert!(
+        view2.servers[0].poll_sel_events,
+        "poll_sel_events must be preserved untouched in standard mode"
+    );
+    assert_eq!(
+        view2.servers[0].chassis_health_interval_seconds, 180,
+        "chassis_health_interval_seconds must be preserved untouched in standard mode"
+    );
+}
+
+#[test]
+fn wave_e_discovery_rmcp_asf_packet_framing_pong_and_redfish_vendor_detection() {
+    use dell_multi_fan_controller::discovery::{
+        build_asf_presence_ping, build_discovery_redfish_curl_stdin, parse_asf_presence_pong,
+        parse_redfish_root_json, vendor_from_iana_enterprise,
+    };
+    use std::net::Ipv4Addr;
+
+    // 1. 28-byte RMCP+ ASF Presence Ping framing
+    let ping = build_asf_presence_ping(0x5A);
+    assert_eq!(ping.len(), 28);
+    assert_eq!(&ping[0..4], &[0x06, 0x00, 0xFF, 0x06]);
+    assert_eq!(&ping[4..8], &[0x00, 0x00, 0x11, 0xBE]);
+    assert_eq!(ping[8], 0x80);
+    assert_eq!(ping[9], 0x5A);
+    assert_eq!(ping[11], 0x00);
+
+    // 2. 28-byte ASF Presence Pong parsing (Dell IANA 674 + IPMI supported bit 0x80)
+    let mut pong = [0u8; 28];
+    pong[0..4].copy_from_slice(&[0x06, 0x00, 0xFF, 0x06]);
+    pong[4..8].copy_from_slice(&[0x00, 0x00, 0x11, 0xBE]);
+    pong[8] = 0x40; // Presence Pong
+    pong[9] = 0x5A; // Tag echo
+    pong[11] = 0x10; // 16-byte payload
+    pong[12..16].copy_from_slice(&674u32.to_be_bytes()); // Dell IANA
+    pong[20] = 0x81; // IPMI supported bit
+    let parsed = parse_asf_presence_pong(&pong, Some(0x5A)).expect("valid Dell pong");
+    assert_eq!(parsed.iana_enterprise_id, 674);
+    assert!(parsed.ipmi_supported);
+    assert_eq!(
+        vendor_from_iana_enterprise(parsed.iana_enterprise_id),
+        ("dell", "Dell iDRAC")
+    );
+    assert_eq!(
+        vendor_from_iana_enterprise(10876),
+        ("supermicro", "Supermicro")
+    );
+    assert_eq!(vendor_from_iana_enterprise(232), ("generic", "HPE iLO"));
+
+    // Reject wrong tag & truncated packets
+    assert!(parse_asf_presence_pong(&pong, Some(0x5B)).is_none());
+    assert!(parse_asf_presence_pong(&pong[..20], Some(0x5A)).is_none());
+
+    // 3. Redfish root vendor detection across Dell, Supermicro, HPE, Lenovo, Cisco, OpenBMC
+    let dell_root = serde_json::json!({
+        "@odata.type": "#ServiceRoot.v1_15_0.ServiceRoot",
+        "RedfishVersion": "1.18.0",
+        "Name": "Root Service",
+        "Product": "Integrated Dell Remote Access Controller",
+        "Vendor": "Dell Inc.",
+        "Oem": { "Dell": { "ManagerType": "iDRAC9" } }
+    });
+    let dell_info = parse_redfish_root_json(&dell_root).unwrap();
+    assert_eq!(dell_info.bmc_vendor, "dell");
+    assert_eq!(dell_info.redfish_version.as_deref(), Some("1.18.0"));
+
+    let sm_root = serde_json::json!({
+        "RedfishVersion": "1.11.0",
+        "Product": "Supermicro X12DPi-N6",
+        "Oem": { "Supermicro": {} }
+    });
+    assert_eq!(
+        parse_redfish_root_json(&sm_root).unwrap().bmc_vendor,
+        "supermicro"
+    );
+
+    let hpe_root = serde_json::json!({
+        "RedfishVersion": "1.6.0",
+        "Product": "ProLiant DL380 Gen10",
+        "Oem": { "Hpe": { "Manager": [] } }
+    });
+    let hpe_info = parse_redfish_root_json(&hpe_root).unwrap();
+    assert_eq!(hpe_info.bmc_vendor, "generic");
+    assert_eq!(hpe_info.vendor_label, "HPE iLO");
+
+    let lenovo_root = serde_json::json!({
+        "RedfishVersion": "1.9.0",
+        "Product": "ThinkSystem SR650",
+        "Oem": { "Lenovo": {} }
+    });
+    assert_eq!(
+        parse_redfish_root_json(&lenovo_root).unwrap().vendor_label,
+        "Lenovo XCC"
+    );
+
+    let openbmc_root = serde_json::json!({
+        "RedfishVersion": "1.15.0",
+        "Name": "OpenBMC Root Service"
+    });
+    assert_eq!(
+        parse_redfish_root_json(&openbmc_root).unwrap().vendor_label,
+        "OpenBMC"
+    );
+
+    // Non-Redfish JSON rejected
+    assert!(parse_redfish_root_json(&serde_json::json!({"hello": "world"})).is_none());
+
+    // Curl stdin config enforces no redirects, 2s timeout, max-filesize, and zero credentials
+    let curl_cfg = build_discovery_redfish_curl_stdin(Ipv4Addr::new(192, 0, 2, 22), true);
+    assert!(curl_cfg.contains("max-time = 2"));
+    assert!(curl_cfg.contains("max-filesize = 262144"));
+    assert!(curl_cfg.contains("insecure"));
+    assert!(!curl_cfg.contains("location"));
+    assert!(!curl_cfg.contains("user ="));
+}
+
+#[test]
+fn wave_e_discovery_cidr_ssrf_guardrails_and_24_cap() {
+    use dell_multi_fan_controller::discovery::validate_discovery_cidr;
+
+    // Allowed private & RFC 5737 ranges
+    let r24 = validate_discovery_cidr("192.0.2.0/24").unwrap();
+    assert_eq!(r24.hosts.len(), 254);
+    assert_eq!(r24.cidr, "192.0.2.0/24");
+    assert_eq!(
+        validate_discovery_cidr("198.51.100.10/32")
+            .unwrap()
+            .hosts
+            .len(),
+        1
+    );
+    assert_eq!(
+        validate_discovery_cidr("203.0.113.0/30")
+            .unwrap()
+            .hosts
+            .len(),
+        2
+    );
+    assert_eq!(
+        validate_discovery_cidr("10.20.30.0/24")
+            .unwrap()
+            .hosts
+            .len(),
+        254
+    );
+    assert_eq!(
+        validate_discovery_cidr("172.16.5.0/24")
+            .unwrap()
+            .hosts
+            .len(),
+        254
+    );
+    assert_eq!(
+        validate_discovery_cidr("192.168.50.0/24")
+            .unwrap()
+            .hosts
+            .len(),
+        254
+    );
+    assert_eq!(
+        validate_discovery_cidr("100.64.10.0/24")
+            .unwrap()
+            .hosts
+            .len(),
+        254
+    );
+
+    // Reject oversized (> /24) subnets
+    let err_cap = validate_discovery_cidr("10.20.0.0/23").unwrap_err();
+    assert!(err_cap.contains("/24"));
+    assert!(validate_discovery_cidr("192.168.0.0/16").is_err());
+
+    // Reject public IPs, loopback, link-local / cloud metadata SSRF, and IPv6
+    for blocked in [
+        "8.8.8.0/24",
+        "1.1.1.1/32",
+        "127.0.0.0/24",
+        "169.254.169.254/32",
+        "172.32.0.0/24",
+        "224.0.0.0/24",
+        "2001:db8::/64",
+    ] {
+        assert!(
+            validate_discovery_cidr(blocked).is_err(),
+            "expected SSRF block for {blocked}"
+        );
+    }
+}
+
+#[test]
+fn wave_e_discover_api_rbac_csrf_readonly_demo_and_audit_logging() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+    use dell_multi_fan_controller::auth::{AuthManager, Role};
+    use dell_multi_fan_controller::web::{
+        build_demo_fixture, route_request_full, HttpRequestMeta, WebContext,
+    };
+    use std::sync::{Arc, RwLock};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("setup-tok-wave-e".to_string()),
+        false,
+        false,
+    ));
+    let now_ep = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let admin_tok = auth
+        .setup_admin(Some("setup-tok-wave-e"), "AdminPass#2026!", false, now_ep)
+        .unwrap();
+    auth.create_user("ops-user", Role::Operator, "OpsPass#2026!", true)
+        .unwrap();
+    auth.create_user("view-user", Role::Viewer, "ViewPass#2026!", true)
+        .unwrap();
+    let (ops_tok, _) = auth
+        .login_user("192.0.2.5", Some("ops-user"), "OpsPass#2026!", now_ep)
+        .unwrap();
+    let (view_tok, _) = auth
+        .login_user("192.0.2.6", Some("view-user"), "ViewPass#2026!", now_ep)
+        .unwrap();
+
+    let audit = Arc::new(AuditLogger::in_memory());
+    let (_ctrl, servers, tel_state) = build_demo_fixture();
+    let mut ctx = WebContext::read_only(
+        Arc::new(RwLock::new(tel_state)),
+        Arc::new(servers),
+        20,
+        true, // demo_mode=true -> zero network I/O, still enforces RBAC because auth is Some!
+    );
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::new(SettingsStore::new(cfg_path.clone(), true)));
+    ctx.audit = Some(Arc::clone(&audit));
+
+    let runner = MockIpmi::from_outputs(&[]);
+    let body = r#"{"cidr":"192.0.2.0/24","insecure_tls":true}"#;
+
+    // 1. Missing CSRF header -> 403
+    let r_csrf = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={admin_tok}")),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_csrf.status_code, 403);
+
+    // 2. Unauthenticated -> 401
+    let r_unauth = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_unauth.status_code, 401);
+
+    // 3. Operator -> 403 Forbidden
+    let r_ops = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={ops_tok}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_ops.status_code, 403);
+
+    // 4. Viewer -> 403 Forbidden
+    let r_view = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={view_tok}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.6"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_view.status_code, 403);
+
+    // 5. Admin with public IP CIDR -> 400 SSRF rejected + audit logged
+    let r_ssrf = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={admin_tok}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(r#"{"cidr":"8.8.8.0/24"}"#),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_ssrf.status_code, 400);
+
+    // 6. Admin with valid RFC 5737 CIDR -> 200 OK with 3 synthetic hosts & zero network I/O + audit logged!
+    let r_ok = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={admin_tok}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_ok.status_code, 200);
+    let parsed: serde_json::Value = serde_json::from_slice(&r_ok.body).unwrap();
+    assert_eq!(parsed["ok"], serde_json::json!(true));
+    assert_eq!(parsed["report"]["cidr"], serde_json::json!("192.0.2.0/24"));
+    assert_eq!(parsed["report"]["demo_mode"], serde_json::json!(true));
+    assert_eq!(parsed["report"]["discovered"].as_array().unwrap().len(), 3);
+
+    // Verify audit log recorded discovery.scan with CIDR + discovered count
+    let entries = audit.recent(20);
+    assert!(
+        entries.iter().any(|e| e.action == "discovery.scan"
+            && e.result == "ok"
+            && e.target == "192.0.2.0/24"
+            && e.detail.contains("discovered 3 BMC(s)")),
+        "expected discovery.scan audit entry, got: {entries:?}"
+    );
+
+    // 7. Read-only mount (non-demo, settings writable=false) -> 405 Method Not Allowed
+    ctx.demo_mode = false;
+    ctx.settings = Some(Arc::new(SettingsStore::new(cfg_path, false)));
+    let r_ro = route_request_full(
+        "POST",
+        "/api/discover",
+        HttpRequestMeta {
+            cookie_header: Some(&format!("dmfc_session={admin_tok}")),
+            csrf_header: Some("1"),
+            peer_ip: Some("192.0.2.5"),
+            ..HttpRequestMeta::default()
+        },
+        Some(body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(r_ro.status_code, 405);
+}

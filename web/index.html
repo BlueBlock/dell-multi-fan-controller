@@ -793,6 +793,171 @@ summary:focus-visible,
   color: var(--text-muted);
 }
 
+.health-drawer {
+  font-size: 0.77rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.health-drawer:hover {
+  border-color: var(--accent-border);
+}
+
+.health-drawer.fault-warn {
+  border-color: var(--warn-border);
+  background: var(--warn-soft);
+}
+
+.health-drawer.fault-crit {
+  border-color: var(--crit-border);
+  background: var(--crit-soft);
+}
+
+.health-drawer summary {
+  list-style: none;
+  padding: 6px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.health-drawer summary::-webkit-details-marker { display: none; }
+
+.health-drawer[open] .health-chevron {
+  transform: rotate(90deg);
+}
+
+.health-chevron {
+  display: inline-block;
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  transition: transform 0.15s ease;
+  flex-shrink: 0;
+}
+
+.health-drawer.fault-crit .health-chevron { color: var(--crit); }
+.health-drawer.fault-warn .health-chevron { color: var(--warn); }
+
+.health-chip {
+  font-size: 0.69rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  padding: 1px 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.health-chip.fault-warn {
+  color: var(--warn);
+  background: var(--surface);
+  border-color: var(--warn-border);
+}
+
+.health-chip.fault-crit {
+  color: var(--crit);
+  background: var(--surface);
+  border-color: var(--crit-border);
+}
+
+.health-body {
+  padding: 8px 11px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: var(--text-muted);
+}
+
+.health-psu-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.health-psu-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text);
+}
+
+.health-psu-pill.fault {
+  border-color: var(--crit-border);
+  color: var(--crit);
+}
+
+.health-sel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.health-sel-item {
+  font-size: 0.73rem;
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  line-height: 1.35;
+}
+
+.health-sel-item.crit { border-left: 3px solid var(--crit); }
+.health-sel-item.warn { border-left: 3px solid var(--warn); }
+
+.discover-panel {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 10px 12px;
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.discover-panel.open {
+  display: flex;
+}
+
+.discover-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.discover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  font-size: 0.78rem;
+}
+
 .ext-sensors-row {
   display: flex;
   flex-wrap: wrap;
@@ -1596,6 +1761,27 @@ details.ed-advanced-drawer[open] > summary::before {
         <div class="privacy-note">
           <strong>Least-Privilege Tip:</strong> Use a dedicated iDRAC <strong>Operator</strong> account for active fan control (or <strong>User / Read-Only</strong> for iDRAC9/10 <code>monitor_only</code>) instead of <code>root</code>. Each server stores its own independent write-only secret — never returned to the browser.
         </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span style="font-size:0.78rem;color:var(--text-muted)">Need to locate BMC IPs on your management VLAN?</span>
+          <button type="button" class="btn btn-sm" id="btn-wiz-discover-toggle">Scan Local Network</button>
+        </div>
+        <div class="discover-panel" id="wiz-discover-panel">
+          <div style="font-size:0.77rem;color:var(--text-muted)">
+            Scans a private IPv4 subnet (max <code>/24</code>) for IPMI (UDP 623) &amp; unauthenticated Redfish (<code>/redfish/v1</code>) BMCs with zero credentials.
+          </div>
+          <div class="form-row">
+            <div class="field-group">
+              <label for="wiz-discover-cidr">Subnet CIDR (private IPv4, max /24)</label>
+              <input class="input" id="wiz-discover-cidr" placeholder="e.g. 192.0.2.0/24">
+            </div>
+            <div class="field-group" style="justify-content:flex-end">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-wiz-discover-run">Scan Subnet</button>
+            </div>
+          </div>
+          <label class="check-row"><input type="checkbox" id="wiz-discover-insecure" checked><span>Skip TLS verification for self-signed Redfish LAN certificates</span></label>
+          <div id="wiz-discover-status" style="font-size:0.77rem;color:var(--text-muted)"></div>
+          <div class="discover-results" id="wiz-discover-results"></div>
+        </div>
         <div id="wiz-servers-list" style="display:flex;flex-direction:column;gap:8px"></div>
         <div class="form-row-3">
           <div class="field-group">
@@ -1615,6 +1801,7 @@ details.ed-advanced-drawer[open] > summary::before {
             <select class="select" id="wiz-srv-iface">
               <option value="lanplus">Remote BMC (IPMI-over-LAN)</option>
               <option value="open">Local Bare-Metal (/dev/ipmi0, no password)</option>
+              <option value="redfish">Redfish HTTPS (iDRAC9/10 / Modern BMC)</option>
             </select>
           </div>
         </div>
@@ -2123,7 +2310,27 @@ details.ed-advanced-drawer[open] > summary::before {
         <div id="set-pane-servers" style="display:flex;flex-direction:column;gap:12px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <span style="font-size:0.82rem;color:var(--text-muted)">Passwords are <strong>write-only</strong> and never sent back to the browser. Changes reload workers live.</span>
-            <button type="button" class="btn btn-sm btn-primary" id="btn-set-new-srv">+ Add Server</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" id="btn-set-discover-toggle">Scan Local Network</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btn-set-new-srv">+ Add Server</button>
+            </div>
+          </div>
+          <div class="discover-panel" id="set-discover-panel">
+            <div style="font-size:0.77rem;color:var(--text-muted)">
+              Scans a private IPv4 subnet (max <code>/24</code>) for IPMI (UDP 623) &amp; unauthenticated Redfish (<code>/redfish/v1</code>) BMCs. Click any discovered host to pre-fill the server editor.
+            </div>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="set-discover-cidr">Subnet CIDR (private IPv4, max /24)</label>
+                <input class="input" id="set-discover-cidr" placeholder="e.g. 192.0.2.0/24">
+              </div>
+              <div class="field-group" style="justify-content:flex-end">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-set-discover-run">Scan Subnet</button>
+              </div>
+            </div>
+            <label class="check-row"><input type="checkbox" id="set-discover-insecure" checked><span>Skip TLS verification for self-signed Redfish LAN certificates</span></label>
+            <div id="set-discover-status" style="font-size:0.77rem;color:var(--text-muted)"></div>
+            <div class="discover-results" id="set-discover-results"></div>
           </div>
           <div id="set-servers-list" style="display:flex;flex-direction:column;gap:8px"></div>
 
@@ -2364,6 +2571,25 @@ details.ed-advanced-drawer[open] > summary::before {
                 <div class="field-group">
                   <label for="ed-tags">Tags (comma-separated)</label>
                   <input class="input" id="ed-tags" placeholder="e.g. compute, prod, nvme">
+                </div>
+              </div>
+            </div>
+            <div class="wizard-card enterprise-only" id="ed-chassis-health-section" style="background:var(--surface)">
+              <strong style="font-size:0.82rem">Hardware Health, Dual-PSU Redundancy &amp; IPMI SEL Watcher</strong>
+              <div style="font-size:0.76rem;color:var(--text-muted)">
+                Decoupled slow-cadence poller (never stalls fan control). Seeds SEL baseline on startup so only genuinely new critical faults trigger alerts.
+              </div>
+              <div style="display:flex;gap:14px;flex-wrap:wrap">
+                <label class="check-row"><input type="checkbox" id="ed-poll-chassis"><span>Poll PSU Redundancy &amp; BMC Firmware</span></label>
+                <label class="check-row"><input type="checkbox" id="ed-poll-sel"><span>Watch IPMI / Redfish SEL Critical Faults</span></label>
+              </div>
+              <div class="form-row">
+                <div class="field-group">
+                  <label for="ed-chassis-interval">Chassis Health Poll Interval (seconds, min 60)</label>
+                  <input class="input" id="ed-chassis-interval" type="number" min="60" max="86400" value="300">
+                </div>
+                <div class="field-group" style="justify-content:flex-end;font-size:0.76rem;color:var(--text-muted)">
+                  Fault alerts always surface visibly in both Standard and Enterprise profiles.
                 </div>
               </div>
             </div>
@@ -2820,6 +3046,7 @@ details.ed-advanced-drawer[open] > summary::before {
   let currentPollMs = 5000;
   let renderedServerKey = "";
   let openAdvisorDetails = new Set();
+  let openHealthDetails = new Set();
   let expandedAckedHosts = new Set();
   let sandboxHostIdx = 0;
   let sandboxBands = [];
@@ -3956,6 +4183,51 @@ details.ed-advanced-drawer[open] > summary::before {
           });
         }
       }
+      if (server.chassis_health) {
+        const ch = server.chassis_health;
+        const psus = Array.isArray(ch.psus) ? ch.psus : [];
+        const red = ch.psu_redundancy || null;
+        const selAlerts = Array.isArray(ch.recent_sel_alerts) ? ch.recent_sel_alerts : [];
+        const psuFault = ch.psu_healthy === false || Boolean(red && !red.ok) || psus.some(p => p.present && !p.ok);
+        const selCrit = selAlerts.some(a => a.severity === "crit");
+        const hasFault = psuFault || selAlerts.length > 0;
+        const faultCls = psuFault || selCrit ? " fault-crit" : (hasFault ? " fault-warn" : "");
+        const chipParts = [];
+        if (red) {
+          chipParts.push(red.ok ? `PSU ${red.ok_count}/${red.total_count} OK` : `PSU ${red.ok_count}/${red.total_count} ${String(red.status || "FAULT").toUpperCase()}`);
+        } else if (psus.length) {
+          const okCount = psus.filter(p => p.present && p.ok).length;
+          const totCount = psus.filter(p => p.present).length || psus.length;
+          chipParts.push(`PSU ${okCount}/${totCount} ${psuFault ? "FAULT" : "OK"}`);
+        }
+        if (ch.bmc_firmware) chipParts.push(ch.bmc_firmware);
+        if (selAlerts.length) chipParts.push(`SEL ${selAlerts.length} alert${selAlerts.length === 1 ? "" : "s"}`);
+        const chipLabel = chipParts.join(" · ") || "Hardware Health";
+        const isHealthOpen = openHealthDetails.has(server.index) ? "open" : "";
+        const psuHtml = psus.length
+          ? `<div class="health-psu-grid">${psus.map(p => `<span class="health-psu-pill${p.present && !p.ok ? " fault" : ""}" title="${esc(p.detail || p.status)}"><strong>${esc(p.name)}</strong><span>${esc(String(p.status || "ok").toUpperCase())}</span>${p.watts != null ? `<span>${p.watts}W</span>` : ""}</span>`).join("")}</div>`
+          : `<div style="font-size:0.74rem">No PSU SDR readings reported.</div>`;
+        const invParts = [];
+        if (ch.bmc_firmware) invParts.push(`BMC: <code>${esc(ch.bmc_firmware)}</code>`);
+        if (ch.bios_version) invParts.push(`BIOS: <code>${esc(ch.bios_version)}</code>`);
+        if (red && red.detail) invParts.push(`Redundancy: <code>${esc(red.detail)}</code>`);
+        const invHtml = invParts.length ? `<div style="font-size:0.74rem;display:flex;gap:12px;flex-wrap:wrap">${invParts.join("")}</div>` : "";
+        const selHtml = selAlerts.length
+          ? `<div class="health-sel-list">${selAlerts.slice(0, 6).map(a => `<div class="health-sel-item ${esc(a.severity || "crit")}"><span class="badge ${a.severity === "warn" ? "badge-warn" : "badge-crit"}">${esc(String(a.category || "sel").toUpperCase())}</span><span>${a.timestamp ? `<span style="color:var(--text-dim)">${esc(a.timestamp)}</span> · ` : ""}${esc(a.message)}</span></div>`).join("")}</div>`
+          : `<div style="font-size:0.73rem;color:var(--text-dim)">SEL Watcher: no new critical hardware faults since startup.</div>`;
+        warnItems.push(`
+          <details class="health-drawer${faultCls}" data-health-idx="${server.index}" ${isHealthOpen}>
+            <summary>
+              <span class="advisor-summary-left"><span class="health-chevron" aria-hidden="true">▸</span><span>${hasFault ? "Hardware Health Fault" : "Hardware Health"}</span></span>
+              <span class="health-chip${faultCls}" data-slot="health-chip">${esc(chipLabel)}</span>
+            </summary>
+            <div class="health-body">
+              ${psuHtml}
+              ${invHtml}
+              ${selHtml}
+            </div>
+          </details>`);
+      }
       if (server.curve_advice) {
         const isOpen = openAdvisorDetails.has(server.index) ? "open" : "";
         warnItems.push(`
@@ -3984,6 +4256,13 @@ details.ed-advanced-drawer[open] > summary::before {
           det.addEventListener("toggle", () => {
             if (det.open) openAdvisorDetails.add(server.index);
             else openAdvisorDetails.delete(server.index);
+          });
+        }
+        const healthDet = warnContainer.querySelector("details[data-health-idx]");
+        if (healthDet) {
+          healthDet.addEventListener("toggle", () => {
+            if (healthDet.open) openHealthDetails.add(server.index);
+            else openHealthDetails.delete(server.index);
           });
         }
         warnContainer.querySelectorAll("[data-copy-curve]").forEach(btn => {
@@ -5905,6 +6184,12 @@ details.ed-advanced-drawer[open] > summary::before {
     if (edTg) edTg.value = (srv && srv.thermal_group) ? srv.thermal_group : "";
     const edTags = document.getElementById("ed-tags");
     if (edTags) edTags.value = (srv && Array.isArray(srv.tags)) ? srv.tags.join(", ") : "";
+    const edPollCh = document.getElementById("ed-poll-chassis");
+    if (edPollCh) edPollCh.checked = Boolean(srv && srv.poll_chassis_health);
+    const edPollSel = document.getElementById("ed-poll-sel");
+    if (edPollSel) edPollSel.checked = Boolean(srv && srv.poll_sel_events);
+    const edChInt = document.getElementById("ed-chassis-interval");
+    if (edChInt) edChInt.value = String((srv && srv.chassis_health_interval_seconds) ? srv.chassis_health_interval_seconds : 300);
     document.getElementById("ed-probe-result").classList.remove("visible");
     toggleEdIfaceFields();
   }
@@ -5913,6 +6198,10 @@ details.ed-advanced-drawer[open] > summary::before {
     const list = document.getElementById("set-servers-list");
     if (!list || !settingsCache) return;
     const isDemoRO = Boolean(latestStatus && latestStatus.demo_mode && !settingsCache.config_writable);
+    const discBtn = document.getElementById("btn-set-discover-toggle");
+    if (discBtn) {
+      discBtn.style.display = (settingsCache.config_writable || (latestStatus && latestStatus.demo_mode)) ? "inline-flex" : "none";
+    }
     list.innerHTML = (settingsCache.servers || []).map((s, idx) => {
       const pwBadge = s.ipmi_interface === "open"
         ? `<span class="badge badge-muted">Local /dev/ipmi0</span>`
@@ -6743,7 +7032,7 @@ details.ed-advanced-drawer[open] > summary::before {
       payload.redfish_profile_dwell_seconds = Math.max(60, Number(document.getElementById("ed-rf-dwell")?.value || 120));
       payload.redfish_insecure_tls = Boolean(document.getElementById("ed-rf-insecure")?.checked);
     }
-    // Preservation rule: only send rack/u-slot/thermal-group/tags when editing in Enterprise mode.
+    // Preservation rule: only send rack/u-slot/thermal-group/tags & chassis-health settings when editing in Enterprise mode.
     if (uiProfile === "enterprise") {
       const uPosRaw = (document.getElementById("ed-u-pos")?.value || "").trim();
       const uHeightRaw = (document.getElementById("ed-u-height")?.value || "").trim();
@@ -6752,6 +7041,9 @@ details.ed-advanced-drawer[open] > summary::before {
       payload.u_height = uHeightRaw ? Number(uHeightRaw) : 0;
       payload.thermal_group = (document.getElementById("ed-thermal-group")?.value || "").trim();
       payload.tags = parseCsvList(document.getElementById("ed-tags")?.value);
+      payload.poll_chassis_health = Boolean(document.getElementById("ed-poll-chassis")?.checked);
+      payload.poll_sel_events = Boolean(document.getElementById("ed-poll-sel")?.checked);
+      payload.chassis_health_interval_seconds = Math.max(60, Number(document.getElementById("ed-chassis-interval")?.value || 300));
     }
     return payload;
   }
@@ -7509,6 +7801,138 @@ details.ed-advanced-drawer[open] > summary::before {
       }
     });
   }
+
+  // --- Subnet / VLAN BMC Auto-Discovery (Setup Wizard Step 2 & Settings -> Managed Servers) ---
+  function suggestedNameFromDiscovered(bmc) {
+    const raw = (bmc.product || `${bmc.bmc_vendor || "bmc"}-${(bmc.host || "").split(".").pop() || "01"}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32);
+    return raw || `bmc-${(bmc.host || "01").split(".").pop()}`;
+  }
+
+  function applyDiscoveredToWizard(bmc) {
+    const nameEl = document.getElementById("wiz-srv-name");
+    if (nameEl && !nameEl.value.trim()) nameEl.value = suggestedNameFromDiscovered(bmc);
+    const hostEl = document.getElementById("wiz-srv-host");
+    if (hostEl) hostEl.value = bmc.host || "";
+    const vendorEl = document.getElementById("wiz-srv-vendor");
+    if (vendorEl && bmc.bmc_vendor) vendorEl.value = bmc.bmc_vendor;
+    const ifaceEl = document.getElementById("wiz-srv-iface");
+    if (ifaceEl && bmc.recommended_interface) ifaceEl.value = bmc.recommended_interface;
+    const presetEl = document.getElementById("wiz-srv-preset");
+    if (presetEl && bmc.recommended_preset) presetEl.value = bmc.recommended_preset;
+    const monEl = document.getElementById("wiz-srv-monitor");
+    if (monEl) monEl.checked = Boolean(bmc.recommended_monitor_only);
+    toggleWizIfaceFields();
+    if (nameEl) nameEl.focus();
+  }
+
+  function applyDiscoveredToSettingsEditor(bmc) {
+    openServerEditor(null);
+    const nameEl = document.getElementById("ed-name");
+    if (nameEl) nameEl.value = suggestedNameFromDiscovered(bmc);
+    const hostEl = document.getElementById("ed-host");
+    if (hostEl) hostEl.value = bmc.host || "";
+    const vendorEl = document.getElementById("ed-vendor");
+    if (vendorEl && bmc.bmc_vendor) vendorEl.value = bmc.bmc_vendor;
+    const ifaceEl = document.getElementById("ed-iface");
+    if (ifaceEl && bmc.recommended_interface) ifaceEl.value = bmc.recommended_interface;
+    const presetEl = document.getElementById("ed-preset");
+    if (presetEl && bmc.recommended_preset) presetEl.value = bmc.recommended_preset;
+    const monEl = document.getElementById("ed-monitor");
+    if (monEl) {
+      edUserMonitorChecked = Boolean(bmc.recommended_monitor_only);
+      monEl.checked = edUserMonitorChecked;
+    }
+    toggleEdIfaceFields();
+    if (nameEl) nameEl.focus();
+  }
+
+  function wireDiscoveryPanel(prefix, onSelectBmc) {
+    const toggleBtn = document.getElementById(`btn-${prefix}-discover-toggle`);
+    const panel = document.getElementById(`${prefix}-discover-panel`);
+    const cidrInput = document.getElementById(`${prefix}-discover-cidr`);
+    const insecureChk = document.getElementById(`${prefix}-discover-insecure`);
+    const runBtn = document.getElementById(`btn-${prefix}-discover-run`);
+    const statusEl = document.getElementById(`${prefix}-discover-status`);
+    const resultsEl = document.getElementById(`${prefix}-discover-results`);
+    if (!toggleBtn || !panel || !cidrInput || !runBtn) return;
+
+    toggleBtn.addEventListener("click", () => {
+      const opening = !panel.classList.contains("open");
+      panel.classList.toggle("open", opening);
+      if (opening && !cidrInput.value.trim() && latestStatus && latestStatus.demo_mode) {
+        cidrInput.value = "192.0.2.0/24";
+      }
+      if (opening) cidrInput.focus();
+    });
+
+    runBtn.addEventListener("click", async () => {
+      const cidr = cidrInput.value.trim();
+      if (!cidr) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:var(--crit)">Enter a private IPv4 CIDR (e.g. <code>192.0.2.0/24</code>).</span>`;
+        return;
+      }
+      runBtn.disabled = true;
+      if (statusEl) statusEl.textContent = `Scanning ${cidr} for IPMI (UDP 623) & Redfish (/redfish/v1)...`;
+      if (resultsEl) resultsEl.innerHTML = "";
+      try {
+        const res = await apiJson("api/discover", "POST", {
+          cidr,
+          insecure_tls: Boolean(insecureChk && insecureChk.checked),
+        });
+        const report = res.report || {};
+        const hosts = Array.isArray(report.discovered) ? report.discovered : [];
+        if (statusEl) {
+          statusEl.textContent = `Scanned ${report.scanned_hosts || 0} host(s) in ${report.cidr || cidr} (${report.duration_ms || 0}ms)${report.demo_mode ? " [demo]" : ""} — found ${hosts.length} BMC(s).`;
+        }
+        if (resultsEl) {
+          if (!hosts.length) {
+            resultsEl.innerHTML = `<div style="font-size:0.76rem;color:var(--text-dim)">No IPMI or Redfish BMCs responded in ${esc(report.cidr || cidr)}.</div>`;
+          } else {
+            resultsEl.innerHTML = hosts.map((bmc, idx) => {
+              const protos = [];
+              if (bmc.ipmi_detected) protos.push("IPMI");
+              if (bmc.redfish_detected) protos.push("Redfish");
+              return `
+                <div class="discover-row" data-discover-host="${esc(bmc.host)}">
+                  <div style="display:flex;flex-direction:column;gap:2px;min-width:0">
+                    <div>
+                      <code style="font-weight:700">${esc(bmc.host)}</code>
+                      <span class="badge badge-accent">${esc(bmc.vendor_label || bmc.bmc_vendor || "BMC")}</span>
+                      <span class="badge badge-muted">${esc(protos.join(" + ") || "BMC")}</span>
+                      ${bmc.redfish_version ? `<span class="badge badge-muted">RF ${esc(bmc.redfish_version)}</span>` : ""}
+                    </div>
+                    <div style="font-size:0.74rem;color:var(--text-muted)">
+                      ${esc(bmc.product || "Detected BMC")} · Suggested: <code>${esc(bmc.bmc_vendor)}</code> / <code>${esc(bmc.recommended_interface)}</code>${bmc.recommended_preset ? ` · preset <code>${esc(bmc.recommended_preset)}</code>` : ""}
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-primary" data-discover-pick="${idx}">Pre-Fill</button>
+                </div>`;
+            }).join("");
+            resultsEl.querySelectorAll("[data-discover-pick]").forEach(btn => {
+              btn.addEventListener("click", () => {
+                const picked = hosts[Number(btn.getAttribute("data-discover-pick"))];
+                if (picked) {
+                  onSelectBmc(picked);
+                  if (statusEl) statusEl.textContent = `Pre-filled ${picked.host} (${picked.vendor_label || picked.bmc_vendor} / ${picked.recommended_interface}).`;
+                }
+              });
+            });
+          }
+        }
+      } catch (err) {
+        if (statusEl) statusEl.innerHTML = `<span style="color:var(--crit)"><strong>Scan failed:</strong> ${esc(err.message)}</span>`;
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+  }
+
+  wireDiscoveryPanel("wiz", applyDiscoveredToWizard);
+  wireDiscoveryPanel("set", applyDiscoveredToSettingsEditor);
 
   refreshAll(true);
   refreshTimer = setInterval(() => refreshAll(false), currentPollMs);

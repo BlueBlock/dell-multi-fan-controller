@@ -5,6 +5,9 @@ use dell_multi_fan_controller::calibrate::{
     parse_steps_csv, run_fan_calibration, CalibrationManager, CalibrationOptions, CalibrationState,
     DEFAULT_CALIBRATION_STEPS, DEFAULT_SETTLE_SECONDS, HARD_MIN_DUTY_PCT,
 };
+use dell_multi_fan_controller::chassis::{
+    poll_chassis_health_if_due, ChassisHealthEvent, ChassisHealthSnapshot, ChassisPollState,
+};
 use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, mqtt_config_from_env, BmcVendor, ControllerConfig,
     FanBand, HaRole, MqttConfig, SecretString, ServerConfig, ThermalGroupsConfig,
@@ -14,6 +17,7 @@ use dell_multi_fan_controller::controller::{
     mark_state_for_reinit, timestamp_now, DebugLogger, GroupPrecoolRequest, ServerState,
     ThermalGroupCoordinator,
 };
+use dell_multi_fan_controller::discovery::scan_subnet;
 use dell_multi_fan_controller::external::{spawn_http_sensor_poller, ExternalTempStore};
 use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
 use dell_multi_fan_controller::ipmi::{apply_bmc_dynamic, IpmitoolRunner};
@@ -102,6 +106,7 @@ Usage:\n  \
   IPMI_PASSWORD='<password>' {name} --probe-host <host> [--probe-user <user>] [--probe-vendor dell|supermicro|generic] [--probe-timeout <sec>] [--generate-config]\n  \
   {name} --calibrate <server_name> [--config <path>] [--steps 15,25,40,60,80] [--settle-seconds 20] [--min-pct 10]\n  \
   {name} --rotate-credentials <server_name> [--config <path>]\n  \
+  {name} --discover <cidr> [--insecure-tls] [--json]\n  \
   {name} --summarize-log <path> [--config <path>]\n  \
   {name} --demo-ui [--web-ui-bind <addr>]\n\n\
 Options:\n  \
@@ -124,6 +129,9 @@ Options:\n  \
   --settle-seconds <sec>   Seconds to settle at each calibration step (default: 20)\n  \
   --min-pct <pct>          Explicit minimum duty % floor for CLI --calibrate (default: 10)\n  \
   --rotate-credentials <s> Rotate dedicated Dell iDRAC IPMI user password with verify-before-swap (optional $IDRAC_ROOT_PASSWORD for USER accounts)\n  \
+  --discover <cidr>        Scan a private/RFC 5737 IPv4 subnet (max /24) for IPMI (UDP 623) and Redfish BMCs\n  \
+  --insecure-tls           Skip TLS certificate verification during --discover Redfish root probing\n  \
+  --json                   Emit machine-readable JSON output for --discover\n  \
   --summarize-log <path>   Summarize JSONL fan history (incl. rotated backups) into scrubbed Markdown\n  \
   -V, --version            Print version and exit\n  \
   -h, --help               Print this help message"
@@ -841,6 +849,38 @@ fn run_cli_rotate_credentials(config_path: &Path, server_name: &str) -> ExitCode
     }
 }
 
+fn run_cli_discover(cidr: &str, insecure_tls: bool, as_json: bool) -> ExitCode {
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    install_signal_handler(&stop_requested, &wake_pair);
+
+    if !as_json {
+        eprintln!(
+            "Scanning subnet '{cidr}' for IPMI (UDP 623) & Redfish (/redfish/v1) BMCs (insecure_tls={insecure_tls})..."
+        );
+    }
+    match scan_subnet(cidr, insecure_tls, Some(&stop_requested)) {
+        Ok(report) => {
+            if as_json {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(txt) => println!("{txt}"),
+                    Err(err) => {
+                        eprintln!("Failed serializing discovery JSON: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                print!("{}", report.to_markdown());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("Discovery error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut check_only = false;
@@ -858,6 +898,9 @@ fn main() -> ExitCode {
     let mut calibrate_settle: u64 = DEFAULT_SETTLE_SECONDS;
     let mut calibrate_min_pct: u8 = HARD_MIN_DUTY_PCT;
     let mut rotate_server: Option<String> = None;
+    let mut discover_cidr: Option<String> = None;
+    let mut discover_insecure_tls = false;
+    let mut discover_json = false;
     let mut summarize_log: Option<PathBuf> = None;
     let mut cli_config_path: Option<PathBuf> = None;
     let mut cli_no_web_ui = false;
@@ -1007,6 +1050,23 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            "--discover" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    discover_cidr = Some(val.clone());
+                } else {
+                    eprintln!(
+                        "Fatal CLI error: --discover requires an IPv4 CIDR (e.g. 192.0.2.0/24)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            "--insecure-tls" => {
+                discover_insecure_tls = true;
+            }
+            "--json" => {
+                discover_json = true;
+            }
             "--summarize-log" => {
                 i += 1;
                 if let Some(val) = args.get(i) {
@@ -1035,6 +1095,10 @@ fn main() -> ExitCode {
 
     if demo_ui {
         return run_demo_ui(cli_web_ui_bind);
+    }
+
+    if let Some(cidr) = discover_cidr {
+        return run_cli_discover(&cidr, discover_insecure_tls, discover_json);
     }
 
     if let Some(log_path) = summarize_log {
@@ -1938,6 +2002,7 @@ fn try_hot_reload_config(
                             || prev.ipmi_port != srv.ipmi_port
                             || prev.bmc_vendor != srv.bmc_vendor
                             || prev.external_sensors != srv.external_sensors
+                            || prev.poll_chassis_health != srv.poll_chassis_health
                         {
                             topology_changed = true;
                         }
@@ -2106,6 +2171,7 @@ struct ActiveWorkers {
     stop_flag: Arc<AtomicBool>,
     wake_pair: Arc<(Mutex<bool>, Condvar)>,
     worker_handles: Vec<std::thread::JoinHandle<()>>,
+    chassis_handle: Option<std::thread::JoinHandle<()>>,
     mqtt_publish_offline: Arc<AtomicBool>,
     mqtt_handle: Option<std::thread::JoinHandle<()>>,
     ext_http_handle: Option<std::thread::JoinHandle<()>>,
@@ -2122,6 +2188,9 @@ impl ActiveWorkers {
             cvar.notify_all();
         }
         for handle in self.worker_handles {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.chassis_handle {
             let _ = handle.join();
         }
         if let Some(handle) = self.mqtt_handle {
@@ -2190,7 +2259,125 @@ fn spawn_active_workers(
     );
 
     let loop_runner = Arc::new(IpmitoolRunner::with_stop_flag(Arc::clone(&cycle_stop)));
+    let chassis_cache: Arc<RwLock<HashMap<String, ChassisHealthSnapshot>>> =
+        Arc::new(RwLock::new(HashMap::new()));
     let default_timeout = controller_config.command_timeout_seconds;
+
+    // Decoupled slow-cadence Chassis Health & SEL poller thread so slow `sel elist` or Redfish
+    // log queries NEVER block or delay the 15-30s thermal fan control workers.
+    let chassis_handle = {
+        let stop = Arc::clone(&cycle_stop);
+        let wake = Arc::clone(&cycle_wake);
+        let runner = Arc::clone(&loop_runner);
+        let shared_configs = Arc::clone(live_configs);
+        let cache = Arc::clone(&chassis_cache);
+        let telemetry = telemetry_store.clone();
+        let webhooks = webhook_dispatcher.clone();
+        let initial_list = (**enabled_servers).clone();
+        Some(std::thread::spawn(move || {
+            let mut poll_states: HashMap<String, ChassisPollState> = HashMap::new();
+            let rf_runner = CurlRedfishRunner;
+            // Small initial delay so thermal startup sweeps complete first.
+            wait_interruptible(Duration::from_secs(2), &stop, &wake);
+            while !stop.load(Ordering::SeqCst) {
+                let servers_now: Vec<ServerConfig> = shared_configs
+                    .read()
+                    .map(|m| m.values().cloned().collect())
+                    .unwrap_or_else(|_| initial_list.clone());
+                for srv in servers_now {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if !srv.poll_chassis_health && !srv.poll_sel_events {
+                        poll_states.remove(&srv.name);
+                        if let Ok(mut c) = cache.write() {
+                            c.remove(&srv.name);
+                        }
+                        continue;
+                    }
+                    let state = poll_states.entry(srv.name.clone()).or_default();
+                    let host_timeout = srv.effective_timeout(default_timeout);
+                    let now = now_epoch_seconds();
+                    if let Some((snap, events)) = poll_chassis_health_if_due(
+                        runner.as_ref(),
+                        &rf_runner,
+                        &srv,
+                        state,
+                        host_timeout,
+                        now,
+                    ) {
+                        if let Ok(mut c) = cache.write() {
+                            c.insert(srv.name.clone(), snap.clone());
+                        }
+                        if let Some(ref store) = telemetry {
+                            if let Ok(mut guard) = store.write() {
+                                guard.record_chassis_health(&srv.name, snap, &events, now);
+                            }
+                        }
+                        if let Some(ref wh) = webhooks {
+                            for ev in events {
+                                match ev {
+                                    ChassisHealthEvent::PsuFault { detail } => {
+                                        log_line(&format!(
+                                            "[{}] chassis-health psu_fault: {detail}",
+                                            srv.name
+                                        ));
+                                        wh.send(AlertEvent {
+                                            event_key: "psu_fault".to_string(),
+                                            level: "crit".to_string(),
+                                            server: srv.name.clone(),
+                                            title: format!(
+                                                "[{}] PSU Redundancy / Power Supply Fault",
+                                                srv.name
+                                            ),
+                                            message: detail,
+                                            bypass_cooldown: false,
+                                        });
+                                    }
+                                    ChassisHealthEvent::PsuRecovered { detail } => {
+                                        log_line(&format!(
+                                            "[{}] chassis-health psu_recovered: {detail}",
+                                            srv.name
+                                        ));
+                                        wh.send(AlertEvent {
+                                            event_key: "psu_fault".to_string(),
+                                            level: "info".to_string(),
+                                            server: srv.name.clone(),
+                                            title: format!(
+                                                "[{}] PSU Redundancy Restored",
+                                                srv.name
+                                            ),
+                                            message: detail,
+                                            bypass_cooldown: true,
+                                        });
+                                    }
+                                    ChassisHealthEvent::SelCritical(alert) => {
+                                        log_line(&format!(
+                                            "[{}] chassis-health sel_critical [{}]: {}",
+                                            srv.name, alert.category, alert.message
+                                        ));
+                                        wh.send(AlertEvent {
+                                            event_key: "sel_critical".to_string(),
+                                            level: alert.severity,
+                                            server: srv.name.clone(),
+                                            title: format!(
+                                                "[{}] Hardware SEL Alert ({})",
+                                                srv.name, alert.category
+                                            ),
+                                            message: alert.message,
+                                            bypass_cooldown: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                wait_interruptible(Duration::from_secs(5), &stop, &wake);
+            }
+        }))
+    };
+
     let server_count = enabled_servers.len();
     let stagger_step_secs = if server_count > 1 {
         (controller_config.loop_interval_seconds / server_count as u64).clamp(1, 3)
@@ -2216,6 +2403,7 @@ fn spawn_active_workers(
         let webhooks = webhook_dispatcher.clone();
         let ext_store = external_store.clone();
         let ov_store = override_store.clone();
+        let ch_cache = Arc::clone(&chassis_cache);
         let startup_micro_stagger = Duration::from_millis((idx as u64).saturating_mul(250));
         let steady_phase_offset =
             Duration::from_secs((idx as u64).saturating_mul(stagger_step_secs));
@@ -2480,9 +2668,14 @@ fn spawn_active_workers(
                             true
                         };
                         if let Some(ref pub_handle) = mqtt_pub {
+                            let mut mqtt_snap = snapshot.clone();
+                            if mqtt_snap.chassis_health.is_none() {
+                                mqtt_snap.chassis_health =
+                                    ch_cache.read().ok().and_then(|c| c.get(&server_name).cloned());
+                            }
                             pub_handle.publish_tick(
                                 &server_name,
-                                &snapshot,
+                                &mqtt_snap,
                                 server.emergency_threshold_c,
                             );
                         }
@@ -2618,6 +2811,7 @@ fn spawn_active_workers(
         stop_flag: cycle_stop,
         wake_pair: cycle_wake,
         worker_handles,
+        chassis_handle,
         mqtt_publish_offline,
         mqtt_handle,
         ext_http_handle,

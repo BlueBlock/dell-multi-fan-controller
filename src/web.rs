@@ -10,11 +10,13 @@ use crate::calibrate::{
     validate_calibration_target, CalibrationManager, CalibrationOptions, CalibrationState,
     CalibrationStatus, DEFAULT_CALIBRATION_STEPS, DEFAULT_SETTLE_SECONDS, HARD_MIN_DUTY_PCT,
 };
+use crate::chassis::{ChassisHealthSnapshot, PsuReading, PsuRedundancy};
 use crate::config::{
     ControlStrategy, ControllerConfig, DebugLogMode, FanBand, ForwardAuthConfig, HaConfig,
     IpmiInterface, IpmiPrivilegeLevel, SecretString, ServerConfig, ThermalGroupsConfig, UiProfile,
 };
 use crate::controller::{log_line, timestamp_rfc3339_now};
+use crate::discovery::{demo_discovery_report, scan_subnet, DiscoveryManager};
 use crate::external::ExternalSensorStatus;
 use crate::ipmi::{provision_dedicated_idrac_user, IpmiRunner, IpmitoolRunner};
 use crate::probe::{run_probe, ProbeReport};
@@ -175,6 +177,7 @@ pub struct WebContext {
     pub override_ttl_minutes: u64,
     pub baseline_store: Option<BaselineStore>,
     pub calibration: Arc<CalibrationManager>,
+    pub discovery: Arc<DiscoveryManager>,
     pub stop_flag: Option<Arc<AtomicBool>>,
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
     pub acked_hints: Arc<Mutex<HashMap<String, f64>>>,
@@ -206,6 +209,7 @@ impl WebContext {
             override_ttl_minutes: 120,
             baseline_store: None,
             calibration: Arc::new(CalibrationManager::new()),
+            discovery: Arc::new(DiscoveryManager::new()),
             stop_flag: None,
             active_probes: Arc::new(Mutex::new(HashMap::new())),
             acked_hints: Arc::new(Mutex::new(HashMap::new())),
@@ -409,6 +413,9 @@ fn build_demo_settings_view(ctx: &WebContext) -> SettingsView {
                 min_fan_rpm_guard: srv.min_fan_rpm_guard,
                 max_fan_rpm_guard: srv.max_fan_rpm_guard,
                 poll_power_watts: srv.poll_power_watts,
+                poll_chassis_health: srv.poll_chassis_health,
+                poll_sel_events: srv.poll_sel_events,
+                chassis_health_interval_seconds: srv.chassis_health_interval_seconds,
                 detect_failed_fans: srv.detect_failed_fans,
                 auto_damp_hunting: srv.auto_damp_hunting,
                 disable_pcie_response: !srv.pre_static_raw_commands.is_empty(),
@@ -1828,6 +1835,116 @@ pub fn route_request_full<R: IpmiRunner>(
             "Method Not Allowed",
             &json!({"error": "Method not allowed"}),
         );
+    }
+
+    // --- Admin-Only Subnet / VLAN BMC Auto-Discovery Endpoint (POST /api/discover) ---
+    if path == "/api/discover" {
+        if method != "POST" {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "POST method required"}),
+            );
+        }
+        if let Err(err) =
+            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
+        {
+            return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
+        }
+        let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        let demo_open = ctx.demo_mode && ctx.auth.is_none() && !forward_auth_enabled;
+        let settings_writable = ctx.settings.as_ref().is_some_and(|s| s.is_writable());
+
+        if !ctx.demo_mode && !settings_writable {
+            return HttpResponse::json(
+                405,
+                "Method Not Allowed",
+                &json!({"error": "Subnet discovery is disabled on read-only (:ro) config mounts"}),
+            );
+        }
+
+        let (actor, actor_role): (String, Option<&'static str>) = if demo_open {
+            ("demo-admin".to_string(), Some("admin"))
+        } else {
+            let admin_id = match require_role(
+                identity.as_ref(),
+                Role::Admin,
+                ctx,
+                &meta,
+                "discovery.scan",
+                "/api/discover",
+            ) {
+                Ok(id) => id,
+                Err(resp) => return resp,
+            };
+            (admin_id.username.clone(), Some(admin_id.role.as_str()))
+        };
+
+        let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+            Ok(v) => v,
+            Err(e) => {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": format!("Invalid JSON body: {e}")}),
+                );
+            }
+        };
+        let cidr = parsed
+            .get("cidr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let insecure_tls = parsed
+            .get("insecure_tls")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let _scan_guard = match ctx.discovery.try_begin_scan() {
+            Ok(g) => g,
+            Err(err) => {
+                return HttpResponse::json(409, "Conflict", &json!({"error": err}));
+            }
+        };
+
+        let scan_res = if ctx.demo_mode {
+            demo_discovery_report(cidr)
+        } else {
+            scan_subnet(cidr, insecure_tls, ctx.stop_flag.as_ref())
+        };
+
+        return match scan_res {
+            Ok(report) => {
+                ctx.record_audit_with_role(
+                    &actor,
+                    actor_role,
+                    meta.peer_ip,
+                    "discovery.scan",
+                    &report.cidr,
+                    "ok",
+                    &format!(
+                        "Scanned {} ({} host(s), demo={}): discovered {} BMC(s)",
+                        report.cidr,
+                        report.scanned_hosts,
+                        report.demo_mode,
+                        report.discovered.len()
+                    ),
+                );
+                HttpResponse::json(200, "OK", &json!({"ok": true, "report": report}))
+            }
+            Err(err) => {
+                ctx.record_audit_with_role(
+                    &actor,
+                    actor_role,
+                    meta.peer_ip,
+                    "discovery.scan",
+                    if cidr.is_empty() { "empty" } else { cidr },
+                    "denied",
+                    &err,
+                );
+                HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+            }
+        };
     }
 
     // --- Authenticated Settings & Setup Wizard Endpoints (Admin-Only) ---
@@ -3744,6 +3861,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
             poll_power_watts: true,
+            poll_chassis_health: true,
+            poll_sel_events: true,
             rack: Some("Rack-A".to_string()),
             u_position: Some(10),
             u_height: Some(1),
@@ -3795,6 +3914,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             predictive_lead_seconds: 30,
             inlet_temp_boost_threshold_c: Some(30),
             poll_power_watts: true,
+            poll_chassis_health: true,
+            poll_sel_events: true,
             rack: Some("Rack-A".to_string()),
             u_position: Some(6),
             u_height: Some(2),
@@ -3831,6 +3952,8 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
             idrac_password: SecretString::new("demo-only"),
             emergency_threshold_c: 76,
             poll_power_watts: true,
+            poll_chassis_health: true,
+            poll_sel_events: true,
             rack: Some("Rack-A".to_string()),
             u_position: Some(3),
             u_height: Some(2),
@@ -4124,6 +4247,39 @@ pub fn tick_demo_state_with_overrides(
         temp_slope_c_per_min: 0.4,
         active_override: c1_active_override,
         override_remaining_seconds: c1_override_rem,
+        chassis_health: Some(ChassisHealthSnapshot {
+            psus: vec![
+                PsuReading {
+                    name: "PS1 Status".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(64),
+                    detail: Some("Presence detected".to_string()),
+                },
+                PsuReading {
+                    name: "PS2 Status".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(58),
+                    detail: Some("Presence detected".to_string()),
+                },
+            ],
+            psu_redundancy: Some(PsuRedundancy {
+                status: "full".to_string(),
+                ok: true,
+                ok_count: 2,
+                total_count: 2,
+                detail: Some("Fully Redundant".to_string()),
+            }),
+            psu_healthy: Some(true),
+            bmc_firmware: Some("iDRAC 2.86.86".to_string()),
+            bios_version: Some("2.19.0".to_string()),
+            recent_sel_alerts: Vec::new(),
+            sel_critical_total: 0,
+            last_polled_epoch: now,
+        }),
         ..HostTickSnapshot::default()
     };
     state.record_tick("compute-1u-01", c1_snap.clone(), now);
@@ -4231,6 +4387,39 @@ pub fn tick_demo_state_with_overrides(
         ],
         active_override: c2_active_override,
         override_remaining_seconds: c2_override_rem,
+        chassis_health: Some(ChassisHealthSnapshot {
+            psus: vec![
+                PsuReading {
+                    name: "PS1 Status".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(112),
+                    detail: Some("Presence detected".to_string()),
+                },
+                PsuReading {
+                    name: "PS2 Status".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(114),
+                    detail: Some("Presence detected".to_string()),
+                },
+            ],
+            psu_redundancy: Some(PsuRedundancy {
+                status: "full".to_string(),
+                ok: true,
+                ok_count: 2,
+                total_count: 2,
+                detail: Some("Fully Redundant".to_string()),
+            }),
+            psu_healthy: Some(true),
+            bmc_firmware: Some("iDRAC 2.86.86".to_string()),
+            bios_version: Some("2.19.0".to_string()),
+            recent_sel_alerts: Vec::new(),
+            sel_critical_total: 0,
+            last_polled_epoch: now,
+        }),
         ..HostTickSnapshot::default()
     };
     state.record_tick("storage-2u-nvme", c2_snap.clone(), now);
@@ -4264,6 +4453,39 @@ pub fn tick_demo_state_with_overrides(
         effective_hysteresis_c: 2,
         effective_dwell_seconds: 180,
         temp_slope_c_per_min: 0.2,
+        chassis_health: Some(ChassisHealthSnapshot {
+            psus: vec![
+                PsuReading {
+                    name: "PSU1".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(78),
+                    detail: Some("State=Enabled, Health=OK".to_string()),
+                },
+                PsuReading {
+                    name: "PSU2".to_string(),
+                    status: "ok".to_string(),
+                    ok: true,
+                    present: true,
+                    watts: Some(78),
+                    detail: Some("State=Enabled, Health=OK".to_string()),
+                },
+            ],
+            psu_redundancy: Some(PsuRedundancy {
+                status: "full".to_string(),
+                ok: true,
+                ok_count: 2,
+                total_count: 2,
+                detail: Some("Failover (OK)".to_string()),
+            }),
+            psu_healthy: Some(true),
+            bmc_firmware: Some("iDRAC 7.00.00.171".to_string()),
+            bios_version: Some("2.21.2".to_string()),
+            recent_sel_alerts: Vec::new(),
+            sel_critical_total: 0,
+            last_polled_epoch: now,
+        }),
         ..HostTickSnapshot::default()
     };
     state.record_tick("compute-14g-idrac9", c4_snap.clone(), now);

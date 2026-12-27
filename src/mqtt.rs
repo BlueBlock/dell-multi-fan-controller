@@ -321,6 +321,25 @@ pub fn build_server_discovery_messages_for_vendor(
     poll_power_watts: bool,
     vendor: BmcVendor,
 ) -> Vec<(String, String)> {
+    build_server_discovery_messages_full(
+        cfg,
+        server_name,
+        monitor_only,
+        poll_power_watts,
+        false,
+        vendor,
+    )
+}
+
+/// Build HA discovery messages including optional chassis PSU health binary sensor.
+pub fn build_server_discovery_messages_full(
+    cfg: &MqttConfig,
+    server_name: &str,
+    monitor_only: bool,
+    poll_power_watts: bool,
+    poll_chassis_health: bool,
+    vendor: BmcVendor,
+) -> Vec<(String, String)> {
     let slug = slugify(server_name);
     let node_id = format!("dmfc_{slug}");
     let state_topic = server_state_topic(cfg, server_name);
@@ -586,6 +605,29 @@ pub fn build_server_discovery_messages_for_vendor(
         messages.push((topic, payload.to_string()));
     }
 
+    if poll_chassis_health {
+        let topic = format!(
+            "{}/binary_sensor/{}/psu_health/config",
+            cfg.discovery_prefix, node_id
+        );
+        let payload = json!({
+            "name": "PSU Health",
+            "has_entity_name": true,
+            "unique_id": format!("{node_id}_psu_health"),
+            "state_topic": state_topic,
+            "value_template": "{{ value_json.psu_problem }}",
+            "device_class": "problem",
+            "entity_category": "diagnostic",
+            "payload_on": "ON",
+            "payload_off": "OFF",
+            "availability_topic": avail_topic,
+            "payload_available": "online",
+            "payload_not_available": "offline",
+            "device": device,
+        });
+        messages.push((topic, payload.to_string()));
+    }
+
     if cfg.allow_control && !monitor_only {
         let topic = format!("{}/select/{}/profile/config", cfg.discovery_prefix, node_id);
         let cmd_topic = server_profile_command_topic(cfg, server_name);
@@ -786,6 +828,13 @@ impl MqttPublisher {
             );
         }
 
+        let (psu_ok, psu_problem): (Option<&str>, Option<&str>) =
+            match snapshot.chassis_health.as_ref().and_then(|c| c.psu_healthy) {
+                Some(true) => (Some("ON"), Some("OFF")),
+                Some(false) => (Some("OFF"), Some("ON")),
+                None => (None, None),
+            };
+
         let mut payload = json!({
             "cpu_temp_c": snapshot.cpu_temp_c,
             "cpu_temps_c": snapshot.cpu_temps_c,
@@ -807,6 +856,8 @@ impl MqttPublisher {
             "online": "ON",
             "chassis_power": snapshot.chassis_power,
             "chassis_power_on": chassis_power_on,
+            "psu_ok": psu_ok,
+            "psu_problem": psu_problem,
             "fans": fans_map,
         });
         if !zones_map.is_empty() {
@@ -1008,6 +1059,7 @@ pub fn spawn_mqtt_client_full(
         name: String,
         monitor_only: bool,
         poll_power_watts: bool,
+        poll_chassis_health: bool,
         bmc_vendor: BmcVendor,
     }
     let server_metas: Vec<ServerMeta> = servers
@@ -1016,6 +1068,7 @@ pub fn spawn_mqtt_client_full(
             name: s.name.clone(),
             monitor_only: s.monitor_only,
             poll_power_watts: s.poll_power_watts,
+            poll_chassis_health: s.poll_chassis_health,
             bmc_vendor: s.bmc_vendor,
         })
         .collect();
@@ -1089,11 +1142,12 @@ pub fn spawn_mqtt_client_full(
             return false;
         }
         for meta in server_metas {
-            for (topic, payload) in build_server_discovery_messages_for_vendor(
+            for (topic, payload) in build_server_discovery_messages_full(
                 cfg,
                 &meta.name,
                 meta.monitor_only,
                 meta.poll_power_watts,
+                meta.poll_chassis_health,
                 meta.bmc_vendor,
             ) {
                 if sess.publish(&topic, &payload, true).is_err() {

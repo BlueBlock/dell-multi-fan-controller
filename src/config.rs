@@ -603,6 +603,9 @@ pub struct ServerConfig {
     pub fan_zones: Vec<FanZoneConfig>,
     pub top_level_curve_unused: bool,
     pub poll_power_watts: bool,
+    pub poll_chassis_health: bool,
+    pub poll_sel_events: bool,
+    pub chassis_health_interval_seconds: u64,
     pub thermal_hints_enabled: bool,
     pub thermal_hint_skew_threshold_c: Option<i32>,
     pub rack: Option<String>,
@@ -672,6 +675,9 @@ impl Default for ServerConfig {
             fan_zones: Vec::new(),
             top_level_curve_unused: false,
             poll_power_watts: false,
+            poll_chassis_health: false,
+            poll_sel_events: false,
+            chassis_health_interval_seconds: 300,
             thermal_hints_enabled: true,
             thermal_hint_skew_threshold_c: None,
             rack: None,
@@ -1389,6 +1395,12 @@ struct RawServerDefaults {
     #[serde(default)]
     poll_power_watts: Option<bool>,
     #[serde(default)]
+    poll_chassis_health: Option<bool>,
+    #[serde(default)]
+    poll_sel_events: Option<bool>,
+    #[serde(default)]
+    chassis_health_interval_seconds: Option<i64>,
+    #[serde(default)]
     thermal_hints_enabled: Option<bool>,
     #[serde(default)]
     thermal_hint_skew_threshold_c: Option<i32>,
@@ -1619,6 +1631,12 @@ struct RawServer {
     fan_zones: Vec<RawFanZone>,
     #[serde(default)]
     poll_power_watts: Option<bool>,
+    #[serde(default)]
+    poll_chassis_health: Option<bool>,
+    #[serde(default)]
+    poll_sel_events: Option<bool>,
+    #[serde(default)]
+    chassis_health_interval_seconds: Option<i64>,
     #[serde(default)]
     thermal_hints_enabled: Option<bool>,
     #[serde(default)]
@@ -3787,6 +3805,24 @@ where
             .poll_power_watts
             .or(defs.poll_power_watts)
             .unwrap_or(false);
+        let poll_chassis_health = item
+            .poll_chassis_health
+            .or(defs.poll_chassis_health)
+            .unwrap_or(false);
+        let poll_sel_events = item
+            .poll_sel_events
+            .or(defs.poll_sel_events)
+            .unwrap_or(false);
+        let chassis_health_interval_raw = item
+            .chassis_health_interval_seconds
+            .or(defs.chassis_health_interval_seconds)
+            .unwrap_or(300);
+        if chassis_health_interval_raw < 60 {
+            return Err(format!(
+                "{name}: chassis_health_interval_seconds must be >= 60, got {chassis_health_interval_raw}"
+            ));
+        }
+        let chassis_health_interval_seconds = chassis_health_interval_raw as u64;
         let thermal_hints_enabled = item
             .thermal_hints_enabled
             .or(defs.thermal_hints_enabled)
@@ -3893,6 +3929,9 @@ where
             fan_zones,
             top_level_curve_unused,
             poll_power_watts,
+            poll_chassis_health,
+            poll_sel_events,
+            chassis_health_interval_seconds,
             thermal_hints_enabled,
             thermal_hint_skew_threshold_c,
             rack,

@@ -3,6 +3,7 @@ use crate::advisor::{
     ThermalHealthHint, ThermalHealthSample, ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
 use crate::baseline::is_baseline_drift_hint_code;
+use crate::chassis::{ChassisHealthEvent, ChassisHealthSnapshot};
 use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig, UiProfile};
 use crate::controller::timestamp_now;
 use crate::external::ExternalSensorStatus;
@@ -152,6 +153,7 @@ pub struct HostTickSnapshot {
     pub group_precool_peer: Option<String>,
     pub redfish_profile: Option<String>,
     pub redfish_fan_speed_offset: Option<String>,
+    pub chassis_health: Option<ChassisHealthSnapshot>,
 }
 
 /// Screenshot-safe live host state (never stores or serializes iDRAC IPs, usernames, or passwords).
@@ -210,6 +212,8 @@ pub struct LiveHostSnapshot {
     pub redfish_profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub redfish_fan_speed_offset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chassis_health: Option<ChassisHealthSnapshot>,
     pub curve_interpolation: String,
     pub control_strategy: String,
     pub pid_target_temp_c: Option<i32>,
@@ -330,6 +334,7 @@ impl LiveHostSnapshot {
             group_precool_peer: None,
             redfish_profile: None,
             redfish_fan_speed_offset: None,
+            chassis_health: None,
             curve_interpolation: server.curve_interpolation.as_str().to_string(),
             control_strategy: server.control_strategy.as_str().to_string(),
             pid_target_temp_c: pid_target,
@@ -392,6 +397,39 @@ impl LiveHostSnapshot {
                     self.failed_fans.join(", ")
                 ),
             });
+        }
+
+        if let Some(ref ch) = self.chassis_health {
+            if ch.psu_healthy == Some(false)
+                || ch.psu_redundancy.as_ref().is_some_and(|r| !r.ok)
+                || ch.psus.iter().any(|p| p.present && !p.ok)
+            {
+                let detail = ch
+                    .psu_redundancy
+                    .as_ref()
+                    .map(|r| {
+                        format!(
+                            "PSU redundancy {} ({}/{} OK)",
+                            r.status, r.ok_count, r.total_count
+                        )
+                    })
+                    .unwrap_or_else(|| "Chassis power supply fault detected".to_string());
+                warnings.push(HostWarning {
+                    level: "crit".to_string(),
+                    code: "psu-fault".to_string(),
+                    message: detail,
+                });
+            }
+            if let Some(latest) = ch.recent_sel_alerts.first() {
+                warnings.push(HostWarning {
+                    level: latest.severity.clone(),
+                    code: "sel-critical".to_string(),
+                    message: format!(
+                        "New SEL hardware alert ({}): {}",
+                        latest.category, latest.message
+                    ),
+                });
+            }
         }
 
         if self.mode == "dell-dynamic"
@@ -1049,6 +1087,9 @@ impl TelemetryState {
             host.group_precool_peer = tick.group_precool_peer;
             host.redfish_profile = tick.redfish_profile;
             host.redfish_fan_speed_offset = tick.redfish_fan_speed_offset;
+            if let Some(ch) = tick.chassis_health {
+                host.chassis_health = Some(ch);
+            }
             host.last_error = None;
             host.consecutive_errors = 0;
 
@@ -1237,6 +1278,49 @@ impl TelemetryState {
         });
     }
 
+    /// Record a decoupled slow-cadence chassis health / SEL poll snapshot and emit timeline events
+    /// for edge-triggered PSU faults, PSU recoveries, and NEW critical SEL alerts.
+    pub fn record_chassis_health(
+        &mut self,
+        server_name: &str,
+        snapshot: ChassisHealthSnapshot,
+        events: &[ChassisHealthEvent],
+        now_epoch: f64,
+    ) {
+        let Some(&idx) = self.name_to_index.get(server_name) else {
+            return;
+        };
+        let ts = timestamp_now();
+        {
+            let host = &mut self.servers[idx];
+            host.chassis_health = Some(snapshot);
+            host.recompute_warnings();
+        }
+        for ev in events {
+            let (level, reason, detail) = match ev {
+                ChassisHealthEvent::PsuFault { detail } => ("crit", "psu-fault", detail.clone()),
+                ChassisHealthEvent::PsuRecovered { detail } => {
+                    ("info", "psu-recovered", detail.clone())
+                }
+                ChassisHealthEvent::SelCritical(alert) => (
+                    alert.severity.as_str(),
+                    "sel-critical",
+                    format!("SEL [{}] {}", alert.category, alert.message),
+                ),
+            };
+            self.push_event(TimelineEvent {
+                ts: ts.clone(),
+                epoch: now_epoch,
+                server_index: idx,
+                server: server_name.to_string(),
+                level: level.to_string(),
+                mode: self.servers[idx].mode.clone(),
+                reason: reason.to_string(),
+                detail,
+            });
+        }
+    }
+
     pub fn push_event(&mut self, event: TimelineEvent) {
         if self.events.len() >= MAX_FLEET_EVENTS {
             self.events.pop_back();
@@ -1290,6 +1374,9 @@ impl TelemetryState {
                 host.tags = srv.tags.clone();
                 host.thermal_hints_enabled = srv.thermal_hints_enabled;
                 host.thermal_hint_skew_threshold_c = srv.thermal_hint_skew_threshold_c;
+                if !srv.poll_chassis_health && !srv.poll_sel_events {
+                    host.chassis_health = None;
+                }
                 host.recompute_thermal_health_hints();
                 if srv.monitor_only || srv.control_strategy == ControlStrategy::Pid {
                     host.curve_advice = None;
@@ -1949,6 +2036,45 @@ impl TelemetryState {
                 "dmfc_server_band_transitions_total{{server=\"{srv_label}\",direction=\"down\"}} {}\n",
                 host.band_downs_total
             ));
+        }
+
+        let has_any_psu = self.servers.iter().any(|h| {
+            h.chassis_health
+                .as_ref()
+                .and_then(|c| c.psu_healthy)
+                .is_some()
+        });
+        if has_any_psu {
+            out.push_str(
+                "# HELP dmfc_server_psu_ok Whether chassis power supplies and redundancy are healthy (1=ok, 0=fault).\n",
+            );
+            out.push_str("# TYPE dmfc_server_psu_ok gauge\n");
+            for host in &self.servers {
+                if let Some(ok) = host.chassis_health.as_ref().and_then(|c| c.psu_healthy) {
+                    out.push_str(&format!(
+                        "dmfc_server_psu_ok{{server=\"{}\"}} {}\n",
+                        prom_escape(&host.name),
+                        i32::from(ok)
+                    ));
+                }
+            }
+        }
+
+        let has_any_chassis = self.servers.iter().any(|h| h.chassis_health.is_some());
+        if has_any_chassis {
+            out.push_str(
+                "# HELP dmfc_server_sel_critical_total Total NEW critical/degraded hardware SEL alerts observed since startup.\n",
+            );
+            out.push_str("# TYPE dmfc_server_sel_critical_total counter\n");
+            for host in &self.servers {
+                if let Some(ref ch) = host.chassis_health {
+                    out.push_str(&format!(
+                        "dmfc_server_sel_critical_total{{server=\"{}\"}} {}\n",
+                        prom_escape(&host.name),
+                        ch.sel_critical_total
+                    ));
+                }
+            }
         }
 
         out

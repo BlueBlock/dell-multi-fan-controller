@@ -712,6 +712,16 @@ impl IpCidr {
         }
     }
 
+    /// Return the normalized network address of this CIDR block.
+    pub fn network(&self) -> IpAddr {
+        self.network
+    }
+
+    /// Return the prefix length of this CIDR block (`0..=32` for IPv4, `0..=128` for IPv6).
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
     /// Return true when `ip` falls inside this CIDR (normalizing IPv4-mapped IPv6 addresses
     /// like `::ffff:192.0.2.1` cleanly for dual-stack sockets).
     pub fn contains(&self, ip: IpAddr) -> bool {

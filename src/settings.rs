@@ -461,6 +461,9 @@ pub struct ServerSettingsView {
     pub min_fan_rpm_guard: Option<u32>,
     pub max_fan_rpm_guard: Option<u32>,
     pub poll_power_watts: bool,
+    pub poll_chassis_health: bool,
+    pub poll_sel_events: bool,
+    pub chassis_health_interval_seconds: u64,
     pub detect_failed_fans: bool,
     pub auto_damp_hunting: bool,
     pub disable_pcie_response: bool,
@@ -573,6 +576,12 @@ pub struct ServerUpsertRequest {
     pub max_fan_rpm_guard: Option<u32>,
     #[serde(default)]
     pub poll_power_watts: Option<bool>,
+    #[serde(default)]
+    pub poll_chassis_health: Option<bool>,
+    #[serde(default)]
+    pub poll_sel_events: Option<bool>,
+    #[serde(default)]
+    pub chassis_health_interval_seconds: Option<u64>,
     #[serde(default)]
     pub detect_failed_fans: Option<bool>,
     #[serde(default)]
@@ -1584,6 +1593,9 @@ impl SettingsStore {
                 min_fan_rpm_guard: srv.min_fan_rpm_guard,
                 max_fan_rpm_guard: srv.max_fan_rpm_guard,
                 poll_power_watts: srv.poll_power_watts,
+                poll_chassis_health: srv.poll_chassis_health,
+                poll_sel_events: srv.poll_sel_events,
+                chassis_health_interval_seconds: srv.chassis_health_interval_seconds,
                 detect_failed_fans: srv.detect_failed_fans,
                 auto_damp_hunting: srv.auto_damp_hunting,
                 disable_pcie_response: disable_pcie,
@@ -2934,6 +2946,29 @@ impl SettingsStore {
         }
         if let Some(pw_poll) = req.poll_power_watts {
             obj.insert("poll_power_watts".into(), json!(pw_poll));
+        }
+        // Preserve existing chassis health / SEL fields untouched when omitted (e.g. saving in standard mode).
+        if let Some(ch_poll) = req.poll_chassis_health {
+            if ch_poll {
+                obj.insert("poll_chassis_health".into(), json!(true));
+            } else {
+                obj.remove("poll_chassis_health");
+            }
+        }
+        if let Some(sel_poll) = req.poll_sel_events {
+            if sel_poll {
+                obj.insert("poll_sel_events".into(), json!(true));
+            } else {
+                obj.remove("poll_sel_events");
+            }
+        }
+        if let Some(ch_interval) = req.chassis_health_interval_seconds {
+            if ch_interval < 60 {
+                return Err(format!(
+                    "{name}: chassis_health_interval_seconds must be >= 60, got {ch_interval}"
+                ));
+            }
+            obj.insert("chassis_health_interval_seconds".into(), json!(ch_interval));
         }
         if let Some(df) = req.detect_failed_fans {
             obj.insert("detect_failed_fans".into(), json!(df));
