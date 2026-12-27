@@ -1,0 +1,15 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: dell-multi-fan-controller
+  labels:
+    app.kubernetes.io/name: dell-multi-fan-controller
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dell-multi-fan-controller
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+      scrapeTimeout: 10s

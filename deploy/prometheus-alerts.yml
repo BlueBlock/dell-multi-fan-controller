@@ -1,0 +1,62 @@
+groups:
+  - name: dell-multi-fan-controller
+    rules:
+      - alert: ThermalEmergency
+        expr: dmfc_server_emergency_active == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "Thermal emergency active on {{ $labels.server }}"
+          description: "Server {{ $labels.server }} reached its emergency thermal threshold (dmfc_server_emergency_active=1) for over 1 minute."
+
+      - alert: FailedFan
+        expr: dmfc_server_failed_fans > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "Chassis fan failure detected on {{ $labels.server }}"
+          description: "Server {{ $labels.server }} reports {{ $value }} failed, stalled (0 RPM), or degraded chassis fan(s)."
+
+      - alert: IpmiUnreachable
+        expr: dmfc_server_idrac_reachable == 0
+        for: 3m
+        labels:
+          severity: critical
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "BMC/iDRAC unreachable for {{ $labels.server }}"
+          description: "dell-multi-fan-controller cannot reach the IPMI/BMC endpoint for {{ $labels.server }} for more than 3 minutes."
+
+      - alert: ControlLoopStale
+        expr: dmfc_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "dell-multi-fan-controller control loop is stale"
+          description: "Instance {{ $labels.instance }} reports dmfc_up=0; active thermal control sweeps have stalled."
+
+      - alert: HaFailover
+        expr: dmfc_ha_role{role="standby"} == 1 and dmfc_ha_active == 1
+        for: 1m
+        labels:
+          severity: warning
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "HA standby promoted to active fan control"
+          description: "Standby controller {{ $labels.instance }} took over active IPMI fan control because the primary controller became unhealthy."
+
+      - alert: ExcessiveHunting
+        expr: dmfc_server_reversals_1h >= 6
+        for: 15m
+        labels:
+          severity: warning
+          service: dell-multi-fan-controller
+        annotations:
+          summary: "Excessive fan curve hunting on {{ $labels.server }}"
+          description: "Server {{ $labels.server }} logged {{ $value }} up/down band reversals in the last hour. Consider raising hysteresis_down_c, min_step_hold_seconds, or enabling auto_damp_hunting."

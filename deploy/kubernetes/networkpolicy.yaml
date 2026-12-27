@@ -1,0 +1,42 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dell-multi-fan-controller
+  labels:
+    app.kubernetes.io/name: dell-multi-fan-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: dell-multi-fan-controller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # DNS resolution (CoreDNS / kube-dns)
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # IPMI-over-LAN (RMCP+ UDP 623) to BMC/iDRAC management subnet (replace RFC 5737 example CIDR)
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.0/24
+      ports:
+        - protocol: UDP
+          port: 623
+    # Optional: Redfish / HTTPS webhooks / Syslog collector (replace RFC 5737 example CIDR)
+    - to:
+        - ipBlock:
+            cidr: 198.51.100.0/24
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: UDP
+          port: 514
+        - protocol: TCP
+          port: 514
