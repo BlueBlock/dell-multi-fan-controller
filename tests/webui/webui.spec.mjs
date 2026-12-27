@@ -92,10 +92,10 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("#server-1 .host-warn-pill.tip")).toBeVisible();
     await expect(page.locator("#server-0 details.advisor-drawer")).toBeVisible();
 
-    // iDRAC reachability & host power status badges are explicit on active and powered-off hosts.
-    await expect(page.locator('#server-0 [data-slot="badges"]')).toContainText("iDRAC ONLINE");
+    // BMC/IPMI reachability & host power status badges are explicit on active and powered-off hosts.
+    await expect(page.locator('#server-0 [data-slot="badges"]')).toContainText("IPMI ONLINE");
     await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("HOST OFF");
-    await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("iDRAC ONLINE");
+    await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("IPMI ONLINE");
     await expect(page.locator("#server-3 .host-warn-pill.info")).toContainText("Host is powered off");
 
     // Subtle zero-telemetry footer links to Quick Guide, GitHub, Docs, and Feedback/Issues.
@@ -262,6 +262,16 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(histTip).toBeHidden();
     await expect(histWrap.locator(".chart-crosshair")).toHaveCSS("display", "none");
     await expect(histWrap.locator(".chart-hover-dot")).toBeHidden();
+
+    // Server 1 (storage-2u-nvme) renders per-zone Fan Curve tabs (CPU + Drive Bays) and switches curves cleanly.
+    const zoneTabs1 = page.locator('#server-1 [data-slot="curve-tabs"]');
+    await expect(zoneTabs1).toBeVisible();
+    await expect(zoneTabs1.locator('[data-curve-zone-tab="z:0"]')).toContainText("Z0 CPU");
+    await expect(zoneTabs1.locator('[data-curve-zone-tab="z:1"]')).toContainText("Z1 Drive Bays");
+    await expect(page.locator('#server-1 [data-slot="curve-sub"]')).toHaveText("5 bands");
+    await zoneTabs1.locator('[data-curve-zone-tab="z:1"]').click();
+    await expect(zoneTabs1.locator('[data-curve-zone-tab="z:1"]')).toHaveClass(/active/);
+    await expect(page.locator('#server-1 [data-slot="curve-sub"]')).toHaveText("3 bands");
 
     // Server 1 (storage-2u-nvme) renders external sensor & per-zone history chart overlays + legend + tooltip.
     const histWrap1 = page.locator('#server-1 [data-history-host="1"]');

@@ -52,7 +52,7 @@ impl FanReading {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ZoneStatusDto {
     pub fan_id: u8,
     pub name: String,
@@ -63,6 +63,12 @@ pub struct ZoneStatusDto {
     pub reason: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fans: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fan_curve: Vec<FanBandDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_interpolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emergency_threshold_c: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

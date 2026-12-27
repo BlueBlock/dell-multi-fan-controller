@@ -106,7 +106,7 @@ impl HttpResponse {
              Cache-Control: {}\r\n\
              X-Content-Type-Options: nosniff\r\n\
              X-Frame-Options: SAMEORIGIN\r\n\
-             Referrer-Policy: no-referrer\r\n",
+             Referrer-Policy: same-origin\r\n",
             self.status_code,
             self.status_text,
             self.content_type,
@@ -4373,6 +4373,15 @@ pub fn tick_demo_state_with_overrides(
                 stale: false,
                 reason: "zone-hold".to_string(),
                 fans: vec!["Fan1".into(), "Fan2".into(), "Fan3".into()],
+                fan_curve: vec![
+                    FanBandDto { temp_gte_c: 0, fan_pct: 25 },
+                    FanBandDto { temp_gte_c: 52, fan_pct: 32 },
+                    FanBandDto { temp_gte_c: 58, fan_pct: 42 },
+                    FanBandDto { temp_gte_c: 64, fan_pct: 55 },
+                    FanBandDto { temp_gte_c: 70, fan_pct: 70 },
+                ],
+                curve_interpolation: Some("step".to_string()),
+                emergency_threshold_c: Some(72),
             },
             ZoneStatusDto {
                 fan_id: 1,
@@ -4383,6 +4392,13 @@ pub fn tick_demo_state_with_overrides(
                 stale: false,
                 reason: "zone-hold".to_string(),
                 fans: vec!["Fan4".into(), "Fan5".into(), "Fan6".into()],
+                fan_curve: vec![
+                    FanBandDto { temp_gte_c: 0, fan_pct: 36 },
+                    FanBandDto { temp_gte_c: 44, fan_pct: 50 },
+                    FanBandDto { temp_gte_c: 52, fan_pct: 75 },
+                ],
+                curve_interpolation: Some("step".to_string()),
+                emergency_threshold_c: Some(60),
             },
         ],
         active_override: c2_active_override,
