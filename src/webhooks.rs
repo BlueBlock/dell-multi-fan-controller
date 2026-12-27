@@ -1,7 +1,9 @@
 //! Alert webhook dispatcher supporting LAN HTTP (`std::net::TcpStream`) and HTTPS (`curl --config -`
 //! with secrets passed strictly via stdin, never argv).
 //!
-//! Supported formats: `generic`, `ntfy`, `gotify`, `discord`, `pushover`, `slack`, `telegram`, `apprise`.
+//! Supported formats: `generic`, `ntfy`, `gotify`, `discord`, `pushover`, `slack`, `telegram`,
+//! `apprise`, `pagerduty` (Events API v2 trigger+resolve), `opsgenie` (Alert API v2 create+close),
+//! and `alertmanager` (Alertmanager v2 trigger+resolve).
 //!
 //! Design invariants:
 //! - 100% safe Rust (no extra crate bloat).
@@ -10,8 +12,9 @@
 //! - Strictly credential-free payloads: never includes iDRAC IPs, usernames, or passwords.
 
 use crate::config::{WebhookConfig, WebhookFormat};
-use crate::controller::log_line;
+use crate::controller::{log_line, timestamp_rfc3339_now};
 use crate::ha::parse_url;
+use crate::syslog::SyslogSender;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -40,11 +43,25 @@ pub struct AlertEvent {
 pub struct WebhookDispatcher {
     tx: SyncSender<AlertEvent>,
     targets: Arc<RwLock<Vec<WebhookConfig>>>,
+    syslog: Arc<RwLock<Option<SyslogSender>>>,
 }
 
 impl WebhookDispatcher {
     pub fn send(&self, event: AlertEvent) {
+        if let Ok(guard) = self.syslog.read() {
+            if let Some(ref sl) = *guard {
+                sl.send_alert(&event);
+            }
+        }
         let _ = self.tx.try_send(event);
+    }
+
+    /// Attach or replace the optional RFC 5424 Syslog forwarder so alerts also stream to Syslog
+    /// even when zero HTTP webhooks are enabled.
+    pub fn set_syslog(&self, syslog: Option<SyslogSender>) {
+        if let Ok(mut guard) = self.syslog.write() {
+            *guard = syslog;
+        }
     }
 
     /// Atomically replace active webhook targets during a zero-downtime config hot-reload.
@@ -54,6 +71,69 @@ impl WebhookDispatcher {
             *guard = active;
         }
     }
+}
+
+/// Normalize recovery event keys so paired trigger/resolve events share a stable incident key
+/// (e.g. `ha-failback` resolves `ha-failover`).
+pub fn canonical_incident_key(event_key: &str) -> &str {
+    match event_key.trim() {
+        "ha-failback" => "ha-failover",
+        other => other,
+    }
+}
+
+/// Stable incident deduplication key / alias used by PagerDuty (`dedup_key`) and Opsgenie (`alias`).
+pub fn incident_dedup_key(event: &AlertEvent) -> String {
+    format!(
+        "dmfc:{}:{}",
+        event.server.trim(),
+        canonical_incident_key(&event.event_key)
+    )
+}
+
+/// True when `event` represents a recovery that should resolve/close an open incident.
+pub fn is_resolve_event(event: &AlertEvent) -> bool {
+    event.event_key != "webhook-test" && alert_level_rank(&event.level) == 0
+}
+
+fn percent_encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn pascal_case_alertname(event_key: &str) -> String {
+    let mut out = String::from("Dmfc");
+    for part in event_key.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            for rest in chars {
+                out.push(rest.to_ascii_lowercase());
+            }
+        }
+    }
+    if out == "Dmfc" {
+        out.push_str("Alert");
+    }
+    out
+}
+
+/// Resolve the effective HTTP POST target URL for a webhook event.
+/// For Opsgenie recovery events, appends `/<encoded-alias>/close?identifierType=alias`.
+pub fn resolve_webhook_target_url(cfg: &WebhookConfig, event: &AlertEvent) -> String {
+    if cfg.format == WebhookFormat::Opsgenie && is_resolve_event(event) {
+        let base = cfg.url.trim().trim_end_matches('/');
+        let encoded_alias = percent_encode_path_segment(&incident_dedup_key(event));
+        return format!("{base}/{encoded_alias}/close?identifierType=alias");
+    }
+    cfg.url.clone()
 }
 
 /// Format the HTTP POST `(content_type, extra_headers, body)` for a configured webhook format.
@@ -191,6 +271,109 @@ pub fn build_webhook_payload(
             .to_string();
             ("application/json", Vec::new(), body)
         }
+        WebhookFormat::PagerDuty => {
+            let resolve = is_resolve_event(event);
+            let dedup_key = incident_dedup_key(event);
+            let severity = match event.level.trim().to_ascii_lowercase().as_str() {
+                "crit" | "critical" => "critical",
+                "warn" | "warning" => "warning",
+                _ => "info",
+            };
+            let mut root = serde_json::Map::new();
+            if let Some(ref tok) = cfg.token {
+                root.insert("routing_key".into(), json!(tok.expose()));
+            }
+            root.insert("dedup_key".into(), json!(dedup_key));
+            root.insert(
+                "event_action".into(),
+                json!(if resolve { "resolve" } else { "trigger" }),
+            );
+            root.insert(
+                "payload".into(),
+                json!({
+                    "summary": event.title,
+                    "source": event.server,
+                    "severity": severity,
+                    "component": "dell-multi-fan-controller",
+                    "custom_details": {
+                        "event": event.event_key,
+                        "message": event.message,
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }),
+            );
+            (
+                "application/json",
+                Vec::new(),
+                serde_json::Value::Object(root).to_string(),
+            )
+        }
+        WebhookFormat::Opsgenie => {
+            let resolve = is_resolve_event(event);
+            let alias = incident_dedup_key(event);
+            let body = if resolve {
+                json!({
+                    "source": "dell-multi-fan-controller",
+                    "note": event.message,
+                })
+                .to_string()
+            } else {
+                let priority = match event.level.trim().to_ascii_lowercase().as_str() {
+                    "crit" | "critical" => "P1",
+                    "warn" | "warning" => "P3",
+                    _ => "P5",
+                };
+                json!({
+                    "message": event.title,
+                    "alias": alias,
+                    "description": event.message,
+                    "source": "dell-multi-fan-controller",
+                    "entity": event.server,
+                    "priority": priority,
+                    "tags": ["dell-multi-fan-controller", canonical_incident_key(&event.event_key)],
+                })
+                .to_string()
+            };
+            ("application/json", Vec::new(), body)
+        }
+        WebhookFormat::Alertmanager => {
+            let resolve = is_resolve_event(event);
+            let canonical_key = canonical_incident_key(&event.event_key);
+            let severity = match event.level.trim().to_ascii_lowercase().as_str() {
+                "crit" | "critical" => "critical",
+                "warn" | "warning" => "warning",
+                _ => "info",
+            };
+            let ts = timestamp_rfc3339_now();
+            let mut alert = serde_json::Map::new();
+            alert.insert(
+                "labels".into(),
+                json!({
+                    "alertname": pascal_case_alertname(canonical_key),
+                    "severity": severity,
+                    "instance": event.server,
+                    "server": event.server,
+                    "event": canonical_key,
+                    "service": "dell-multi-fan-controller",
+                }),
+            );
+            alert.insert(
+                "annotations".into(),
+                json!({
+                    "summary": event.title,
+                    "description": event.message,
+                }),
+            );
+            alert.insert("startsAt".into(), json!(ts));
+            if resolve {
+                alert.insert("endsAt".into(), json!(ts));
+            }
+            (
+                "application/json",
+                Vec::new(),
+                serde_json::Value::Array(vec![serde_json::Value::Object(alert)]).to_string(),
+            )
+        }
     }
 }
 
@@ -213,10 +396,50 @@ fn escape_curl_quoted(s: &str) -> String {
     out
 }
 
+fn webhook_auth_header(cfg: &WebhookConfig) -> Option<(String, String)> {
+    // Pushover and PagerDuty embed their token/routing_key inside the JSON body unless an explicit
+    // custom `auth_header` override was configured.
+    if matches!(
+        cfg.format,
+        WebhookFormat::Pushover | WebhookFormat::PagerDuty
+    ) && cfg.auth_header.is_none()
+    {
+        return None;
+    }
+    let token = cfg.token.as_ref()?;
+    let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
+        WebhookFormat::Gotify => "X-Gotify-Key",
+        _ => "Authorization",
+    });
+    let raw_val = sanitize_header_val(token.expose());
+    let header_val = if cfg.format == WebhookFormat::Opsgenie
+        && cfg.auth_header.is_none()
+        && !raw_val.starts_with("GenieKey ")
+        && !raw_val.starts_with("Bearer ")
+    {
+        format!("GenieKey {raw_val}")
+    } else {
+        raw_val
+    };
+    Some((header_name.to_string(), header_val))
+}
+
 /// Build a `curl --config -` stdin script for HTTPS webhook delivery.
 /// All URLs, auth headers, and payload bytes travel strictly via stdin (never on `argv`).
 pub fn build_curl_stdin_config(
     cfg: &WebhookConfig,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+    body: &str,
+) -> String {
+    build_curl_stdin_config_for_url(cfg, &cfg.url, content_type, extra_headers, body)
+}
+
+/// Build a `curl --config -` stdin script targeting an explicit resolved URL (used e.g. for
+/// Opsgenie `/close?identifierType=alias` resolve requests).
+pub fn build_curl_stdin_config_for_url(
+    cfg: &WebhookConfig,
+    target_url: &str,
     content_type: &str,
     extra_headers: &[(String, String)],
     body: &str,
@@ -229,7 +452,7 @@ pub fn build_curl_stdin_config(
     script.push_str(&format!("max-time = {}\n", cfg.timeout_seconds.max(1)));
     script.push_str(&format!("output = \"{null_sink}\"\n"));
     script.push_str("write-out = \"%{http_code}\"\n");
-    script.push_str(&format!("url = \"{}\"\n", escape_curl_quoted(&cfg.url)));
+    script.push_str(&format!("url = \"{}\"\n", escape_curl_quoted(target_url)));
     script.push_str(&format!(
         "header = \"User-Agent: dmfc-webhook/{}\"\n",
         env!("CARGO_PKG_VERSION")
@@ -245,19 +468,12 @@ pub fn build_curl_stdin_config(
             escape_curl_quoted(&sanitize_header_val(v))
         ));
     }
-    // Pushover embeds token inside the JSON body; other formats send it in an HTTP header.
-    if cfg.format != WebhookFormat::Pushover {
-        if let Some(ref token) = cfg.token {
-            let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
-                WebhookFormat::Gotify => "X-Gotify-Key",
-                _ => "Authorization",
-            });
-            script.push_str(&format!(
-                "header = \"{}: {}\"\n",
-                escape_curl_quoted(header_name),
-                escape_curl_quoted(&sanitize_header_val(token.expose()))
-            ));
-        }
+    if let Some((header_name, header_val)) = webhook_auth_header(cfg) {
+        script.push_str(&format!(
+            "header = \"{}: {}\"\n",
+            escape_curl_quoted(&header_name),
+            escape_curl_quoted(&header_val)
+        ));
     }
     script.push_str(&format!("data-raw = \"{}\"\n", escape_curl_quoted(body)));
     script
@@ -265,11 +481,13 @@ pub fn build_curl_stdin_config(
 
 fn post_https_webhook_via_curl(
     cfg: &WebhookConfig,
+    target_url: &str,
     content_type: &str,
     extra_headers: &[(String, String)],
     body: &str,
 ) -> Result<u16, String> {
-    let stdin_cfg = build_curl_stdin_config(cfg, content_type, extra_headers, body);
+    let stdin_cfg =
+        build_curl_stdin_config_for_url(cfg, target_url, content_type, extra_headers, body);
     let mut child = Command::new("curl")
         .args(["--config", "-"])
         .stdin(Stdio::piped())
@@ -304,12 +522,17 @@ fn post_https_webhook_via_curl(
 
 /// Perform a single synchronous HTTP/HTTPS `POST` to a configured webhook endpoint.
 pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, String> {
-    let (scheme, host, port, path) =
-        parse_url(&cfg.url, &format!("webhooks[{}].url", cfg.name), true, "/")?;
+    let target_url = resolve_webhook_target_url(cfg, event);
+    let (scheme, host, port, path) = parse_url(
+        &target_url,
+        &format!("webhooks[{}].url", cfg.name),
+        true,
+        "/",
+    )?;
     let (content_type, extra_headers, body) = build_webhook_payload(cfg, event);
 
     if scheme == "https" {
-        return post_https_webhook_via_curl(cfg, content_type, &extra_headers, &body);
+        return post_https_webhook_via_curl(cfg, &target_url, content_type, &extra_headers, &body);
     }
 
     let timeout = Duration::from_secs(cfg.timeout_seconds.max(1));
@@ -355,17 +578,8 @@ pub fn post_webhook(cfg: &WebhookConfig, event: &AlertEvent) -> Result<u16, Stri
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
-    if cfg.format != WebhookFormat::Pushover {
-        if let Some(ref token) = cfg.token {
-            let header_name = cfg.auth_header.as_deref().unwrap_or(match cfg.format {
-                WebhookFormat::Gotify => "X-Gotify-Key",
-                _ => "Authorization",
-            });
-            req.push_str(&format!(
-                "{header_name}: {}\r\n",
-                sanitize_header_val(token.expose())
-            ));
-        }
+    if let Some((header_name, header_val)) = webhook_auth_header(cfg) {
+        req.push_str(&format!("{header_name}: {header_val}\r\n"));
     }
     req.push_str("\r\n");
     req.push_str(&body);
@@ -457,6 +671,7 @@ pub fn spawn_webhook_dispatcher_live(
 ) -> (WebhookDispatcher, JoinHandle<()>) {
     let active: Vec<WebhookConfig> = webhooks.into_iter().filter(|w| w.enabled).collect();
     let targets = Arc::new(RwLock::new(active));
+    let syslog = Arc::new(RwLock::new(None));
     let worker_targets = Arc::clone(&targets);
     let (tx, rx) = mpsc::sync_channel::<AlertEvent>(WEBHOOK_CHANNEL_CAPACITY);
     let handle = thread::spawn(move || {
@@ -471,7 +686,7 @@ pub fn spawn_webhook_dispatcher_live(
                         let key = (
                             hook.name.clone(),
                             event.server.clone(),
-                            event.event_key.clone(),
+                            canonical_incident_key(&event.event_key).to_string(),
                         );
                         let is_recovery_for_sent_alert = event.bypass_cooldown
                             && alert_level_rank(&event.level) == 0
@@ -508,5 +723,12 @@ pub fn spawn_webhook_dispatcher_live(
         }
     });
 
-    (WebhookDispatcher { tx, targets }, handle)
+    (
+        WebhookDispatcher {
+            tx,
+            targets,
+            syslog,
+        },
+        handle,
+    )
 }

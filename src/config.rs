@@ -255,6 +255,9 @@ pub enum WebhookFormat {
     Slack,
     Telegram,
     Apprise,
+    PagerDuty,
+    Opsgenie,
+    Alertmanager,
 }
 
 impl WebhookFormat {
@@ -268,6 +271,9 @@ impl WebhookFormat {
             WebhookFormat::Slack => "slack",
             WebhookFormat::Telegram => "telegram",
             WebhookFormat::Apprise => "apprise",
+            WebhookFormat::PagerDuty => "pagerduty",
+            WebhookFormat::Opsgenie => "opsgenie",
+            WebhookFormat::Alertmanager => "alertmanager",
         }
     }
 
@@ -281,9 +287,95 @@ impl WebhookFormat {
             "slack" => Ok(WebhookFormat::Slack),
             "telegram" => Ok(WebhookFormat::Telegram),
             "apprise" => Ok(WebhookFormat::Apprise),
+            "pagerduty" | "pager-duty" => Ok(WebhookFormat::PagerDuty),
+            "opsgenie" | "ops-genie" => Ok(WebhookFormat::Opsgenie),
+            "alertmanager" | "alert-manager" => Ok(WebhookFormat::Alertmanager),
             other => Err(format!(
-                "webhook.format must be 'generic', 'ntfy', 'gotify', 'discord', 'pushover', 'slack', 'telegram', or 'apprise', got '{other}'"
+                "webhook.format must be 'generic', 'ntfy', 'gotify', 'discord', 'pushover', 'slack', 'telegram', 'apprise', 'pagerduty', 'opsgenie', or 'alertmanager', got '{other}'"
             )),
+        }
+    }
+}
+
+/// Non-destructive Web UI presentation profile (`standard` default vs. `enterprise`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiProfile {
+    #[default]
+    Standard,
+    Enterprise,
+}
+
+impl UiProfile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            UiProfile::Standard => "standard",
+            UiProfile::Enterprise => "enterprise",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "standard" => Ok(UiProfile::Standard),
+            "enterprise" => Ok(UiProfile::Enterprise),
+            other => Err(format!(
+                "ui_profile must be 'standard' or 'enterprise', got '{other}'"
+            )),
+        }
+    }
+}
+
+/// Transport protocol for RFC 5424 Syslog forwarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyslogProtocol {
+    #[default]
+    Udp,
+    Tcp,
+}
+
+impl SyslogProtocol {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyslogProtocol::Udp => "udp",
+            SyslogProtocol::Tcp => "tcp",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "udp" => Ok(SyslogProtocol::Udp),
+            "tcp" => Ok(SyslogProtocol::Tcp),
+            other => Err(format!(
+                "syslog.protocol must be 'udp' or 'tcp', got '{other}'"
+            )),
+        }
+    }
+}
+
+/// Optional RFC 5424 Syslog forwarding configuration (pure `std::net` UDP or TCP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyslogConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub protocol: SyslogProtocol,
+    /// RFC 5424 facility code (`0..=23`, default `16` = `local0`).
+    pub facility: u8,
+    pub app_name: String,
+    pub include_audit: bool,
+    pub include_alerts: bool,
+}
+
+impl Default for SyslogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 514,
+            protocol: SyslogProtocol::Udp,
+            facility: 16,
+            app_name: "dell-multi-fan-controller".to_string(),
+            include_audit: true,
+            include_alerts: true,
         }
     }
 }
@@ -667,6 +759,10 @@ pub struct ControllerConfig {
     pub debug_log_max_mb: u64,
     pub debug_log_max_files: u32,
     pub debug_log_mode: DebugLogMode,
+    pub audit_log_path: Option<String>,
+    pub audit_log_max_mb: u64,
+    pub ui_profile: UiProfile,
+    pub ui_profile_from_env: bool,
     pub web_ui_enabled: bool,
     pub web_ui_bind: String,
     pub web_ui_control_token: Option<SecretString>,
@@ -674,6 +770,7 @@ pub struct ControllerConfig {
     pub config_watch_seconds: u64,
     pub mqtt: Option<MqttConfig>,
     pub ha: HaConfig,
+    pub syslog: Option<SyslogConfig>,
     pub webhooks: Vec<WebhookConfig>,
 }
 
@@ -687,6 +784,10 @@ impl Default for ControllerConfig {
             debug_log_max_mb: 10,
             debug_log_max_files: 3,
             debug_log_mode: DebugLogMode::All,
+            audit_log_path: None,
+            audit_log_max_mb: 10,
+            ui_profile: UiProfile::Standard,
+            ui_profile_from_env: false,
             web_ui_enabled: true,
             web_ui_bind: "0.0.0.0:8080".to_string(),
             web_ui_control_token: None,
@@ -694,6 +795,7 @@ impl Default for ControllerConfig {
             config_watch_seconds: 15,
             mqtt: None,
             ha: HaConfig::default(),
+            syslog: None,
             webhooks: Vec::new(),
         }
     }
@@ -702,6 +804,50 @@ impl Default for ControllerConfig {
 impl ControllerConfig {
     pub fn debug_log_max_bytes(&self) -> u64 {
         self.debug_log_max_mb.saturating_mul(1024 * 1024)
+    }
+
+    pub fn audit_log_max_bytes(&self) -> u64 {
+        self.audit_log_max_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Resolve the effective `audit.jsonl` path: explicit `audit_log_path`, else sibling
+    /// `audit.jsonl` alongside `debug_log_path`, else `/logs/audit.jsonl`.
+    pub fn effective_audit_log_path(&self) -> std::path::PathBuf {
+        if let Some(ref p) = self.audit_log_path {
+            return std::path::PathBuf::from(p);
+        }
+        if let Some(ref dbg) = self.debug_log_path {
+            let dbg_path = Path::new(dbg);
+            if let Some(parent) = dbg_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.join("audit.jsonl");
+            }
+            return std::path::PathBuf::from("audit.jsonl");
+        }
+        std::path::PathBuf::from("/logs/audit.jsonl")
+    }
+
+    /// List enterprise backend features that are actively configured and running regardless of
+    /// whether the Web UI is currently displayed in `standard` or `enterprise` mode.
+    pub fn active_enterprise_features(&self) -> Vec<String> {
+        let mut features = Vec::new();
+        if self.syslog.as_ref().is_some_and(|s| s.enabled) {
+            features.push("Syslog".to_string());
+        }
+        if self.audit_log_path.is_some() {
+            features.push("Audit Log".to_string());
+        }
+        if self.webhooks.iter().any(|w| {
+            w.enabled
+                && matches!(
+                    w.format,
+                    WebhookFormat::PagerDuty
+                        | WebhookFormat::Opsgenie
+                        | WebhookFormat::Alertmanager
+                )
+        }) {
+            features.push("Incident Webhooks".to_string());
+        }
+        features
     }
 }
 
@@ -1005,6 +1151,26 @@ struct RawServerDefaults {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawSyslogConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    host: String,
+    #[serde(default = "default_syslog_port")]
+    port: i64,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    facility: Option<serde_json::Value>,
+    #[serde(default = "default_syslog_app_name")]
+    app_name: String,
+    #[serde(default = "default_true")]
+    include_audit: bool,
+    #[serde(default = "default_true")]
+    include_alerts: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct RawConfig {
     #[serde(default = "default_loop_interval")]
     loop_interval_seconds: i64,
@@ -1020,6 +1186,12 @@ struct RawConfig {
     debug_log_max_files: i64,
     #[serde(default)]
     debug_log_mode: Option<String>,
+    #[serde(default)]
+    audit_log_path: Option<String>,
+    #[serde(default = "default_debug_log_max_mb")]
+    audit_log_max_mb: i64,
+    #[serde(default)]
+    ui_profile: Option<String>,
     #[serde(default = "default_true")]
     web_ui_enabled: bool,
     #[serde(default = "default_web_ui_bind")]
@@ -1040,6 +1212,8 @@ struct RawConfig {
     mqtt: Option<RawMqttConfig>,
     #[serde(default)]
     ha: Option<RawHaConfig>,
+    #[serde(default)]
+    syslog: Option<RawSyslogConfig>,
     #[serde(default)]
     webhooks: Vec<RawWebhookConfig>,
     #[serde(default)]
@@ -1237,6 +1411,14 @@ fn default_stale_after_seconds() -> i64 {
 
 fn default_stale_fan_pct() -> i64 {
     35
+}
+
+fn default_syslog_port() -> i64 {
+    514
+}
+
+fn default_syslog_app_name() -> String {
+    "dell-multi-fan-controller".to_string()
 }
 
 fn default_true() -> bool {
@@ -1765,6 +1947,98 @@ where
     Ok(cfg)
 }
 
+fn parse_syslog_facility(val: Option<&serde_json::Value>) -> Result<u8, String> {
+    let Some(v) = val else {
+        return Ok(16); // local0
+    };
+    if let Some(n) = v.as_u64() {
+        if n <= 23 {
+            return Ok(n as u8);
+        }
+        return Err(format!("syslog.facility must be 0..23, got {n}"));
+    }
+    if let Some(s) = v.as_str() {
+        let lower = s.trim().to_ascii_lowercase();
+        let code = match lower.as_str() {
+            "" | "local0" => Some(16),
+            "kern" => Some(0),
+            "user" => Some(1),
+            "mail" => Some(2),
+            "daemon" => Some(3),
+            "auth" => Some(4),
+            "syslog" => Some(5),
+            "lpr" => Some(6),
+            "news" => Some(7),
+            "uucp" => Some(8),
+            "cron" => Some(9),
+            "authpriv" => Some(10),
+            "ftp" => Some(11),
+            "local1" => Some(17),
+            "local2" => Some(18),
+            "local3" => Some(19),
+            "local4" => Some(20),
+            "local5" => Some(21),
+            "local6" => Some(22),
+            "local7" => Some(23),
+            _ => lower.parse::<u8>().ok().filter(|&n| n <= 23),
+        };
+        if let Some(c) = code {
+            return Ok(c);
+        }
+    }
+    Err(format!(
+        "syslog.facility must be 0..23 or a standard name like 'local0'..'local7', 'daemon', 'auth', got {v}"
+    ))
+}
+
+fn resolve_syslog_config(raw: Option<RawSyslogConfig>) -> Result<Option<SyslogConfig>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if !(1..=65535).contains(&raw.port) {
+        return Err(format!("syslog.port must be 1..65535, got {}", raw.port));
+    }
+    let protocol = match raw.protocol.as_deref() {
+        Some(p) => SyslogProtocol::parse(p)?,
+        None => SyslogProtocol::Udp,
+    };
+    let facility = parse_syslog_facility(raw.facility.as_ref())?;
+    let host = raw.host.trim().to_string();
+    if raw.enabled && host.is_empty() {
+        return Err("syslog.host cannot be empty when syslog.enabled is true".to_string());
+    }
+    if host.contains('\r') || host.contains('\n') || host.contains(' ') {
+        return Err("syslog.host contains invalid whitespace characters".to_string());
+    }
+    let app_name = {
+        let trimmed = raw.app_name.trim();
+        if trimmed.is_empty() {
+            default_syslog_app_name()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    if app_name.len() > 48
+        || !app_name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+    {
+        return Err(
+            "syslog.app_name must be 1..48 printable ASCII characters with no spaces".to_string(),
+        );
+    }
+    Ok(Some(SyslogConfig {
+        enabled: raw.enabled,
+        host,
+        port: raw.port as u16,
+        protocol,
+        facility,
+        app_name,
+        include_audit: raw.include_audit,
+        include_alerts: raw.include_alerts,
+    }))
+}
+
 fn resolve_webhooks<F>(
     raw_list: Vec<RawWebhookConfig>,
     env_lookup: &F,
@@ -1999,6 +2273,9 @@ where
     if raw.debug_log_max_files < 0 {
         return Err("debug_log_max_files must be >= 0".to_string());
     }
+    if raw.audit_log_max_mb < 0 {
+        return Err("audit_log_max_mb must be >= 0".to_string());
+    }
     if !(1..=1440).contains(&raw.override_ttl_minutes) {
         return Err(format!(
             "override_ttl_minutes must be 1..1440, got {}",
@@ -2021,6 +2298,21 @@ where
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let audit_log_path = raw
+        .audit_log_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut ui_profile = match raw.ui_profile.as_deref() {
+        Some(raw_prof) => UiProfile::parse(raw_prof)?,
+        None => UiProfile::Standard,
+    };
+    let mut ui_profile_from_env = false;
+    if let Some(env_prof) = env_lookup("UI_PROFILE").filter(|v| !v.trim().is_empty()) {
+        ui_profile = UiProfile::parse(&env_prof)?;
+        ui_profile_from_env = true;
+    }
+
     let web_ui_bind = raw.web_ui_bind.trim().to_string();
     if web_ui_bind.is_empty() {
         return Err("web_ui_bind cannot be empty".to_string());
@@ -2040,6 +2332,7 @@ where
     }
     let mqtt = resolve_mqtt_config(raw.mqtt, &env_lookup, require_credentials)?;
     let ha = resolve_ha_config(raw.ha, &env_lookup)?;
+    let syslog = resolve_syslog_config(raw.syslog)?;
     let webhooks = resolve_webhooks(raw.webhooks, &env_lookup, require_credentials)?;
 
     let controller_config = ControllerConfig {
@@ -2050,6 +2343,10 @@ where
         debug_log_max_mb: raw.debug_log_max_mb as u64,
         debug_log_max_files: raw.debug_log_max_files as u32,
         debug_log_mode,
+        audit_log_path,
+        audit_log_max_mb: raw.audit_log_max_mb as u64,
+        ui_profile,
+        ui_profile_from_env,
         web_ui_enabled: raw.web_ui_enabled,
         web_ui_bind,
         web_ui_control_token,
@@ -2057,6 +2354,7 @@ where
         config_watch_seconds: raw.config_watch_seconds as u64,
         mqtt,
         ha,
+        syslog,
         webhooks,
     };
 

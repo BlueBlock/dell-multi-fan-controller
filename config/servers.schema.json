@@ -13,6 +13,9 @@
     "debug_log_max_mb": { "type": "integer", "minimum": 0, "default": 10 },
     "debug_log_max_files": { "type": "integer", "minimum": 0, "default": 3 },
     "debug_log_mode": { "type": "string", "enum": ["all", "changes"], "default": "all" },
+    "audit_log_path": { "type": ["string", "null"] },
+    "audit_log_max_mb": { "type": "integer", "minimum": 0, "default": 10 },
+    "ui_profile": { "type": "string", "enum": ["standard", "enterprise"], "default": "standard" },
     "web_ui_enabled": { "type": "boolean", "default": true },
     "web_ui_bind": { "type": "string", "default": "0.0.0.0:8080" },
     "web_ui_control_token_env": { "type": ["string", "null"] },
@@ -48,6 +51,19 @@
         "primary_timeout_seconds": { "type": "integer", "minimum": 1, "default": 5 }
       }
     },
+    "syslog": {
+      "type": ["object", "null"],
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "host": { "type": "string" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 514 },
+        "protocol": { "type": "string", "enum": ["udp", "tcp"], "default": "udp" },
+        "facility": { "type": ["integer", "string"], "default": 16 },
+        "app_name": { "type": "string", "default": "dell-multi-fan-controller" },
+        "include_audit": { "type": "boolean", "default": true },
+        "include_alerts": { "type": "boolean", "default": true }
+      }
+    },
     "webhooks": {
       "type": "array",
       "items": {
@@ -56,7 +72,7 @@
           "name": { "type": "string" },
           "enabled": { "type": "boolean", "default": true },
           "url": { "type": "string" },
-          "format": { "type": "string", "enum": ["generic", "ntfy", "gotify", "discord", "pushover", "slack", "telegram", "apprise"], "default": "generic" },
+          "format": { "type": "string", "enum": ["generic", "ntfy", "gotify", "discord", "pushover", "slack", "telegram", "apprise", "pagerduty", "opsgenie", "alertmanager"], "default": "generic" },
           "cooldown_seconds": { "type": "integer", "minimum": 0, "default": 300 },
           "timeout_seconds": { "type": "integer", "minimum": 1, "default": 5 },
           "auth_header": { "type": ["string", "null"] },

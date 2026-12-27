@@ -1,3 +1,4 @@
+use dell_multi_fan_controller::audit::AuditLogger;
 use dell_multi_fan_controller::auth::AuthManager;
 use dell_multi_fan_controller::config::{
     load_config, load_config_metadata_only, mqtt_config_from_env, BmcVendor, ControllerConfig,
@@ -5,7 +6,7 @@ use dell_multi_fan_controller::config::{
 };
 use dell_multi_fan_controller::controller::{
     apply_shutdown_safety_parallel, control_server_full, initial_state, log_line,
-    mark_state_for_reinit, DebugLogger, ServerState,
+    mark_state_for_reinit, timestamp_now, DebugLogger, ServerState,
 };
 use dell_multi_fan_controller::external::{spawn_http_sensor_poller, ExternalTempStore};
 use dell_multi_fan_controller::ha::{probe_primary_healthz, HaCoordinator, HaTransition};
@@ -15,9 +16,11 @@ use dell_multi_fan_controller::probe::run_probe;
 use dell_multi_fan_controller::schedule::OverrideStore;
 use dell_multi_fan_controller::settings::{is_config_dir_writable, SettingsStore};
 use dell_multi_fan_controller::summary::summarize_log_path;
-use dell_multi_fan_controller::telemetry::TelemetryState;
+use dell_multi_fan_controller::syslog::{spawn_syslog_forwarder, SyslogSender};
+use dell_multi_fan_controller::telemetry::{TelemetryState, TimelineEvent};
 use dell_multi_fan_controller::web::{
-    build_demo_fixture, spawn_web_server, tick_demo_state_with_overrides, WebContext,
+    build_demo_audit_logger, build_demo_fixture, spawn_web_server, tick_demo_state_with_overrides,
+    WebContext,
 };
 use dell_multi_fan_controller::webhooks::{
     send_test_webhooks, spawn_webhook_dispatcher_live, AlertEvent, WebhookDispatcher,
@@ -257,6 +260,7 @@ fn run_demo_ui(cli_bind: Option<String>) -> ExitCode {
     let telemetry = Arc::new(RwLock::new(state));
     let mut ctx = WebContext::read_only(Arc::clone(&telemetry), Arc::new(servers), 20, true);
     ctx.override_store = Some(override_store.clone());
+    ctx.audit = Some(build_demo_audit_logger());
     ctx.stop_flag = Some(Arc::clone(&stop_requested));
     let ctx = Arc::new(ctx);
 
@@ -326,6 +330,7 @@ fn wait_for_initial_config(
     cli_web_ui_bind: Option<&str>,
     auth_manager: &Arc<AuthManager>,
     settings_store: &Arc<SettingsStore>,
+    audit_logger: &Arc<AuditLogger>,
     reload_requested: &Arc<AtomicBool>,
     stop_requested: &Arc<AtomicBool>,
     wake_pair: &Arc<(Mutex<bool>, Condvar)>,
@@ -349,6 +354,7 @@ fn wait_for_initial_config(
     ctx.stop_flag = Some(Arc::clone(&setup_web_stop));
     ctx.auth = Some(Arc::clone(auth_manager));
     ctx.settings = Some(Arc::clone(settings_store));
+    ctx.audit = Some(Arc::clone(audit_logger));
     ctx.reload_requested = Some(Arc::clone(reload_requested));
     ctx.reload_wake = Some(Arc::clone(wake_pair));
 
@@ -787,6 +793,28 @@ fn main() -> ExitCode {
     let auth_manager = Arc::new(AuthManager::new(config_dir, config_writable));
     let settings_store = Arc::new(SettingsStore::new(config_path.clone(), config_writable));
     let reload_requested = Arc::new(AtomicBool::new(false));
+    let startup_reverted = if !check_only {
+        match settings_store.check_startup_pending_confirm() {
+            Ok(Some(pending)) => {
+                log_line(&format!(
+                    "COMMIT-CONFIRMED CRASH RECOVERY: detected unconfirmed change '{}' on startup — auto-reverted servers.json to snapshot '{}'.",
+                    pending.summary, pending.rollback_snapshot_id
+                ));
+                Some(pending)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                log_line(&format!(
+                    "Warning: failed checking startup pending Commit-Confirmed state: {err}"
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let early_audit_logger = Arc::new(AuditLogger::in_memory());
 
     let env_web_ui_disabled = cli_no_web_ui || parse_env_bool("WEB_UI_ENABLED") == Some(false);
     let (mut controller_config, servers) =
@@ -796,6 +824,7 @@ fn main() -> ExitCode {
                 cli_web_ui_bind.as_deref(),
                 &auth_manager,
                 &settings_store,
+                &early_audit_logger,
                 &reload_requested,
                 &stop_requested,
                 &wake_pair,
@@ -905,6 +934,50 @@ fn main() -> ExitCode {
     let external_store = ExternalTempStore::new();
     let override_store = OverrideStore::new();
 
+    let (syslog_sender, syslog_handle) = spawn_syslog_forwarder(
+        controller_config.syslog.clone(),
+        Arc::clone(&stop_requested),
+    );
+    if let Some(ref sl) = controller_config.syslog {
+        if sl.enabled {
+            log_line(&format!(
+                "RFC 5424 Syslog forwarding enabled -> {}:{} ({}, facility={}, audit={}, alerts={})",
+                sl.host,
+                sl.port,
+                sl.protocol.as_str(),
+                sl.facility,
+                sl.include_audit,
+                sl.include_alerts
+            ));
+        }
+    }
+
+    let audit_log_path = controller_config.effective_audit_log_path();
+    let audit_logger = Arc::new(AuditLogger::new(
+        Some(audit_log_path),
+        controller_config.audit_log_max_bytes(),
+    ));
+    audit_logger.set_syslog(Some(syslog_sender.clone()));
+    // Replay any setup-mode audit entries into the persistent audit logger.
+    let mut setup_entries = early_audit_logger.recent(50);
+    setup_entries.reverse();
+    for entry in setup_entries {
+        audit_logger.record_entry(entry);
+    }
+    if let Some(ref reverted) = startup_reverted {
+        audit_logger.record(
+            "system",
+            "local",
+            "settings.auto_revert",
+            &reverted.rollback_snapshot_id,
+            "ok",
+            &format!(
+                "Startup crash/restart auto-revert restored '{}' (unconfirmed change: {})",
+                reverted.rollback_snapshot_id, reverted.summary
+            ),
+        );
+    }
+
     let (telemetry_store, web_handle) = if web_ui_enabled {
         let mut telemetry_state = TelemetryState::new(
             &controller_config,
@@ -933,6 +1006,7 @@ fn main() -> ExitCode {
         web_ctx.stop_flag = Some(Arc::clone(&stop_requested));
         web_ctx.auth = Some(Arc::clone(&auth_manager));
         web_ctx.settings = Some(Arc::clone(&settings_store));
+        web_ctx.audit = Some(Arc::clone(&audit_logger));
         web_ctx.reload_requested = Some(Arc::clone(&reload_requested));
         web_ctx.reload_wake = Some(Arc::clone(&wake_pair));
         let web_ctx = Arc::new(web_ctx);
@@ -980,6 +1054,7 @@ fn main() -> ExitCode {
             controller_config.webhooks.clone(),
             Arc::clone(&stop_requested),
         );
+        dispatcher.set_syslog(Some(syslog_sender.clone()));
         (Some(dispatcher), Some(handle))
     };
 
@@ -1038,6 +1113,15 @@ fn main() -> ExitCode {
                 }
             }
 
+            sync_syslog_and_commit_confirm(
+                &settings_store,
+                &syslog_sender,
+                &audit_logger,
+                &telemetry_store,
+                &webhook_dispatcher,
+                &reload_requested,
+            );
+
             let force_reload = reload_requested.swap(false, Ordering::SeqCst);
             if force_reload
                 || config_watch_interval.is_some_and(|d| last_config_check.elapsed() >= d)
@@ -1050,6 +1134,8 @@ fn main() -> ExitCode {
                     &live_loop_interval_secs,
                     &telemetry_store,
                     &webhook_dispatcher,
+                    &syslog_sender,
+                    &audit_logger,
                     &active_mqtt_config,
                     mqtt_env_override,
                     controller_config.command_timeout_seconds,
@@ -1096,6 +1182,17 @@ fn main() -> ExitCode {
                         "HA FAILOVER: primary unhealthy for >= {}s — promoting to ACTIVE fan control",
                         controller_config.ha.failover_after_seconds
                     ));
+                    audit_logger.record(
+                        "system",
+                        "local",
+                        "ha.failover",
+                        "ha-coordinator",
+                        "ok",
+                        &format!(
+                            "Primary unhealthy for >= {}s — standby promoted to ACTIVE fan control",
+                            controller_config.ha.failover_after_seconds
+                        ),
+                    );
                     if let Some(ref wh) = webhook_dispatcher {
                         wh.send(AlertEvent {
                             event_key: "ha-failover".to_string(),
@@ -1130,6 +1227,17 @@ fn main() -> ExitCode {
                         "HA FAILBACK: primary healthy for >= {}s — yielding back to HOT STANDBY",
                         controller_config.ha.failback_delay_seconds
                     ));
+                    audit_logger.record(
+                        "system",
+                        "local",
+                        "ha.failback",
+                        "ha-coordinator",
+                        "ok",
+                        &format!(
+                            "Primary healthy for >= {}s — yielded back to HOT STANDBY",
+                            controller_config.ha.failback_delay_seconds
+                        ),
+                    );
                     if let Some(ref wh) = webhook_dispatcher {
                         wh.send(AlertEvent {
                             event_key: "ha-failback".to_string(),
@@ -1180,6 +1288,15 @@ fn main() -> ExitCode {
                     break;
                 }
             }
+            sync_syslog_and_commit_confirm(
+                &settings_store,
+                &syslog_sender,
+                &audit_logger,
+                &telemetry_store,
+                &webhook_dispatcher,
+                &reload_requested,
+            );
+
             let force_reload = reload_requested.swap(false, Ordering::SeqCst);
             if force_reload
                 || config_watch_interval.is_some_and(|d| last_config_check.elapsed() >= d)
@@ -1192,6 +1309,8 @@ fn main() -> ExitCode {
                     &live_loop_interval_secs,
                     &telemetry_store,
                     &webhook_dispatcher,
+                    &syslog_sender,
+                    &audit_logger,
                     &active_mqtt_config,
                     mqtt_env_override,
                     controller_config.command_timeout_seconds,
@@ -1264,7 +1383,90 @@ fn main() -> ExitCode {
     if let Some(handle) = webhook_handle {
         let _ = handle.join();
     }
+    let _ = syslog_handle.join();
     ExitCode::SUCCESS
+}
+
+fn sync_syslog_and_commit_confirm(
+    settings_store: &SettingsStore,
+    syslog_sender: &SyslogSender,
+    audit_logger: &AuditLogger,
+    telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
+    webhook_dispatcher: &Option<WebhookDispatcher>,
+    reload_requested: &Arc<AtomicBool>,
+) {
+    let now = now_epoch_seconds();
+    let syslog_warn = syslog_sender.health().dashboard_warning();
+    let host_health = if let Some(ref store) = telemetry_store {
+        if let Ok(mut guard) = store.write() {
+            guard.syslog_warning = syslog_warn;
+            guard.pending_confirm = settings_store.pending_confirm_view(now);
+            guard.host_confirm_health()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    if let Some(reason) = settings_store.check_pending_confirm_triggers(now, &host_health) {
+        match settings_store.revert_pending() {
+            Ok((pending, view)) => {
+                log_line(&format!(
+                    "COMMIT-CONFIRMED AUTO-REVERT: restored snapshot '{}' (reason={reason}, unconfirmed change='{}').",
+                    pending.rollback_snapshot_id, pending.summary
+                ));
+                audit_logger.record(
+                    "system",
+                    "local",
+                    "settings.auto_revert",
+                    &pending.rollback_snapshot_id,
+                    "ok",
+                    &format!("Auto-reverted '{}' (reason={reason})", pending.summary),
+                );
+                if let Some(ref store) = telemetry_store {
+                    if let Ok(mut guard) = store.write() {
+                        guard.pending_confirm = None;
+                        guard.ui_profile = view.ui_profile;
+                        guard.ui_profile_from_env = view.ui_profile_from_env;
+                        guard.active_enterprise_features = view.active_enterprise_features;
+                        guard.push_event(TimelineEvent {
+                            ts: timestamp_now(),
+                            epoch: now,
+                            server_index: 0,
+                            server: "commit-confirmed".to_string(),
+                            level: "warn".to_string(),
+                            mode: "reload".to_string(),
+                            reason: "commit-confirmed-auto-revert".to_string(),
+                            detail: format!(
+                                "Auto-reverted unconfirmed config '{}' ({reason})",
+                                pending.summary
+                            ),
+                        });
+                    }
+                }
+                if let Some(ref wh) = webhook_dispatcher {
+                    wh.send(AlertEvent {
+                        event_key: "config-auto-revert".to_string(),
+                        level: "warn".to_string(),
+                        server: "controller".to_string(),
+                        title: "Dell Fan Controller: Config Auto-Reverted".to_string(),
+                        message: format!(
+                            "Unconfirmed config change '{}' was automatically reverted (reason: {reason}).",
+                            pending.summary
+                        ),
+                        bypass_cooldown: true,
+                    });
+                }
+                reload_requested.store(true, Ordering::SeqCst);
+            }
+            Err(err) => {
+                log_line(&format!(
+                    "Warning: Commit-Confirmed auto-revert failed (reason={reason}): {err}"
+                ));
+            }
+        }
+    }
 }
 
 fn resolve_active_mqtt_config(
@@ -1290,6 +1492,8 @@ fn try_hot_reload_config(
     live_loop_interval_secs: &Arc<AtomicU64>,
     telemetry_store: &Option<Arc<RwLock<TelemetryState>>>,
     webhook_dispatcher: &Option<WebhookDispatcher>,
+    syslog_sender: &SyslogSender,
+    audit_logger: &AuditLogger,
     current_mqtt_config: &Option<MqttConfig>,
     mqtt_env_override: Option<bool>,
     default_timeout_seconds: u64,
@@ -1315,6 +1519,11 @@ fn try_hot_reload_config(
             if let Some(ref wh) = webhook_dispatcher {
                 wh.update_targets(new_ctrl.webhooks.clone());
             }
+            syslog_sender.update_config(new_ctrl.syslog.clone());
+            audit_logger.update_config(
+                Some(new_ctrl.effective_audit_log_path()),
+                new_ctrl.audit_log_max_bytes(),
+            );
 
             let new_mqtt_config = resolve_active_mqtt_config(&new_ctrl, mqtt_env_override);
             let mut updated_list = Vec::new();
@@ -1377,7 +1586,7 @@ fn try_hot_reload_config(
                 ));
                 if let Some(ref store) = telemetry_store {
                     if let Ok(mut guard) = store.write() {
-                        guard.loop_interval_seconds = new_ctrl.loop_interval_seconds;
+                        guard.sync_controller_metadata(&new_ctrl);
                         guard.apply_hot_reload_configs(&updated_list, now_epoch_seconds());
                     }
                 }

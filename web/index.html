@@ -1174,6 +1174,108 @@ summary:focus-visible,
 }
 .probe-result-box.visible { display: block; }
 
+html[data-ui-profile="standard"] .enterprise-only {
+  display: none !important;
+}
+
+.confirm-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-border);
+  background: var(--warn-soft);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+.confirm-banner.visible { display: flex; }
+
+.profile-toggle {
+  display: inline-flex;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface);
+}
+.profile-toggle button {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 6px 14px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.profile-toggle button.active {
+  background: var(--accent);
+  color: var(--btn-primary-fg, #04131c);
+}
+.profile-toggle button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.bg-enterprise-notice {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 0.79rem;
+  color: var(--text-muted);
+}
+.bg-enterprise-notice.visible { display: flex; }
+
+.diff-viewer {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.45;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  padding: 8px 0;
+}
+.diff-line {
+  padding: 0 10px;
+  white-space: pre;
+}
+.diff-line.add { background: var(--ok-soft); color: var(--ok); }
+.diff-line.del { background: var(--crit-soft); color: var(--crit); }
+.diff-line.same { color: var(--text-muted); }
+
+.audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 300px;
+  overflow: auto;
+}
+.audit-row {
+  display: grid;
+  grid-template-columns: 145px 90px 135px 1fr;
+  gap: 8px;
+  align-items: baseline;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.76rem;
+}
+.audit-row code { font-size: 0.74rem; }
+@media (max-width: 780px) {
+  .audit-row { grid-template-columns: 1fr; gap: 3px; }
+}
+
 @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.55; transform: scale(0.92); } }
 
@@ -1241,6 +1343,17 @@ summary:focus-visible,
       <button class="btn" id="btn-theme" title="Toggle Dark / Light theme">Light Mode</button>
     </div>
   </header>
+
+  <section class="confirm-banner" id="pending-confirm-banner" role="alert" aria-live="assertive">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span class="badge badge-warn">COMMIT-CONFIRMED</span>
+      <span id="pending-confirm-text">Pending configuration change — auto-reverting soon unless confirmed.</span>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <button type="button" class="btn btn-sm btn-primary" id="btn-confirm-now">Confirm Now</button>
+      <button type="button" class="btn btn-sm btn-danger" id="btn-revert-now">Revert Now</button>
+    </div>
+  </section>
 
   <section class="warnings-banner" id="warnings-banner" aria-live="polite"></section>
 
@@ -1770,10 +1883,11 @@ summary:focus-visible,
 
       <!-- Authenticated Settings Workspace -->
       <div id="set-workspace" style="display:none;flex-direction:column;gap:14px">
-        <div class="modal-tabs">
+        <div class="modal-tabs" id="set-tabs-bar">
           <button type="button" class="btn btn-sm btn-primary" id="set-tab-servers">Managed Servers</button>
           <button type="button" class="btn btn-sm" id="set-tab-global">Global &amp; Security</button>
           <button type="button" class="btn btn-sm" id="set-tab-json">Advanced JSON &amp; Backup</button>
+          <button type="button" class="btn btn-sm enterprise-only" id="set-tab-audit">Audit &amp; History</button>
         </div>
 
         <!-- Servers Sub-View -->
@@ -1929,6 +2043,10 @@ summary:focus-visible,
               <label class="check-row"><input type="checkbox" id="ed-watts"><span>Poll Power Watts (DCMI)</span></label>
             </div>
             <div class="probe-result-box" id="ed-probe-result"></div>
+            <label class="check-row enterprise-only" id="ed-commit-confirm-wrap">
+              <input type="checkbox" id="ed-commit-confirm">
+              <span>Test safely (auto-revert after 2 min unless confirmed)</span>
+            </label>
             <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
               <button type="button" class="btn" id="btn-ed-test">Test &amp; Auto-Detect</button>
               <button type="button" class="btn btn-primary" id="btn-ed-save">Save Server</button>
@@ -1938,6 +2056,26 @@ summary:focus-visible,
 
         <!-- Global & Security Sub-View -->
         <div id="set-pane-global" style="display:none;flex-direction:column;gap:12px">
+          <div class="wizard-card" id="gl-profile-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div>
+                <strong>Interface Mode</strong>
+                <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px">Display preference only — switching modes never disables or deletes configured features.</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span class="badge badge-muted" id="prof-env-badge" style="display:none">Managed by UI_PROFILE env</span>
+                <div class="profile-toggle" role="group" aria-label="Interface Mode">
+                  <button type="button" id="btn-prof-standard" class="active">Standard</button>
+                  <button type="button" id="btn-prof-enterprise">Enterprise</button>
+                </div>
+              </div>
+            </div>
+            <div class="bg-enterprise-notice" id="bg-enterprise-notice">
+              <span id="bg-enterprise-notice-text">Active in background: Syslog</span>
+              <button type="button" class="btn btn-sm" id="btn-switch-enterprise-inline">Switch to Enterprise</button>
+            </div>
+          </div>
+
           <div class="wizard-card">
             <strong>Controller Timing</strong>
             <div class="form-row-3">
@@ -1954,10 +2092,56 @@ summary:focus-visible,
                 <input class="input" id="gl-watch" type="number" min="0" max="300" value="15">
               </div>
             </div>
+            <label class="check-row enterprise-only" id="gl-commit-confirm-wrap">
+              <input type="checkbox" id="gl-commit-confirm">
+              <span>Test safely (auto-revert after 2 min unless confirmed)</span>
+            </label>
             <div>
               <button type="button" class="btn btn-primary" id="btn-gl-save">Save Global Timing</button>
             </div>
           </div>
+
+          <div class="wizard-card enterprise-only" id="gl-syslog-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>RFC 5424 Syslog Forwarding</strong>
+              <label class="check-row"><input type="checkbox" id="sl-enabled"><span>Enable Syslog Forwarding</span></label>
+            </div>
+            <div class="form-row-3">
+              <div class="field-group">
+                <label for="sl-host">Syslog Collector Host / IP</label>
+                <input class="input" id="sl-host" placeholder="e.g. 198.51.100.10">
+              </div>
+              <div class="field-group">
+                <label for="sl-port">Port</label>
+                <input class="input" id="sl-port" type="number" min="1" max="65535" value="514">
+              </div>
+              <div class="field-group">
+                <label for="sl-protocol">Protocol</label>
+                <select class="select" id="sl-protocol">
+                  <option value="udp">UDP (RFC 5424)</option>
+                  <option value="tcp">TCP (RFC 5424)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="field-group">
+                <label for="sl-facility">Facility (0–23; 16 = local0)</label>
+                <input class="input" id="sl-facility" type="number" min="0" max="23" value="16">
+              </div>
+              <div class="field-group">
+                <label for="sl-app-name">App Name</label>
+                <input class="input" id="sl-app-name" value="dell-multi-fan-controller">
+              </div>
+            </div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap">
+              <label class="check-row"><input type="checkbox" id="sl-inc-audit" checked><span>Forward Admin Audit Events</span></label>
+              <label class="check-row"><input type="checkbox" id="sl-inc-alerts" checked><span>Forward Thermal &amp; HA Alerts</span></label>
+            </div>
+            <div>
+              <button type="button" class="btn btn-primary" id="btn-syslog-save">Save Syslog Settings</button>
+            </div>
+          </div>
+
           <div class="wizard-card">
             <strong>Change Admin Password</strong>
             <div class="form-row">
@@ -1985,10 +2169,57 @@ summary:focus-visible,
             <button type="button" class="btn btn-sm" id="btn-raw-reload">Reload from Disk</button>
             <button type="button" class="btn btn-sm" id="btn-raw-validate">Validate Config</button>
             <button type="button" class="btn btn-sm btn-primary" id="btn-raw-save">Save &amp; Live Reload</button>
+            <button type="button" class="btn btn-sm" id="btn-raw-restore-prev" title="Restore the immediately preceding saved servers.json snapshot">Restore Previous</button>
             <button type="button" class="btn btn-sm" id="btn-raw-download">Download Redacted Backup</button>
           </div>
+          <label class="check-row enterprise-only" id="raw-commit-confirm-wrap">
+            <input type="checkbox" id="raw-commit-confirm">
+            <span>Test safely (auto-revert after 2 min unless confirmed)</span>
+          </label>
           <div class="alert-row info" id="raw-json-msg" style="display:none"></div>
           <textarea class="input" id="raw-json-editor" spellcheck="false" rows="16" style="font-family:var(--font-mono);font-size:0.78rem;line-height:1.45;resize:vertical;min-height:280px" placeholder="Loading redacted servers.json..."></textarea>
+        </div>
+
+        <!-- Audit & Config History Sub-View (Enterprise Profile) -->
+        <div id="set-pane-audit" class="enterprise-only" style="display:none;flex-direction:column;gap:14px">
+          <div class="wizard-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>Config Version History (Last 25 Snapshots)</strong>
+              <button type="button" class="btn btn-sm" id="btn-history-refresh">Refresh History</button>
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted)">Automatic pre-save snapshots stored in <code>.history/</code> (never copies <code>.secrets/</code>). Diffs are always redacted.</div>
+            <div id="history-list" style="display:flex;flex-direction:column;gap:6px"></div>
+            <div id="history-diff-box" style="display:none;flex-direction:column;gap:8px">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <strong id="history-diff-title" style="font-size:0.82rem">Redacted Diff</strong>
+                <button type="button" class="btn btn-sm" id="btn-history-diff-close">Hide Diff</button>
+              </div>
+              <div class="diff-viewer" id="history-diff-lines"></div>
+            </div>
+          </div>
+
+          <div class="wizard-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <strong>Structured Admin Audit Log</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" class="btn btn-sm" id="btn-audit-refresh">Refresh</button>
+                <button type="button" class="btn btn-sm" id="btn-audit-download">Download JSONL</button>
+              </div>
+            </div>
+            <div class="form-row">
+              <input class="input" id="audit-filter-input" placeholder="Filter by action, target, actor, or detail...">
+              <select class="select" id="audit-filter-result">
+                <option value="all">All Results</option>
+                <option value="ok">OK only</option>
+                <option value="denied">Denied only</option>
+                <option value="error">Error only</option>
+              </select>
+            </div>
+            <div id="audit-log-meta" style="font-size:0.75rem;color:var(--text-muted)"></div>
+            <div class="audit-list" id="audit-log-list">
+              <div class="empty-note">Loading audit events...</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -2128,6 +2359,85 @@ summary:focus-visible,
   }
 
   const urlParams = new URLSearchParams(window.location.search);
+
+  // UI Profile ("standard" default | "enterprise") — non-destructive display preference.
+  const UI_PROFILE_STORAGE_KEY = "dmfc-ui-profile";
+  let uiProfile = "standard";
+  let uiProfileFromEnv = false;
+  let activeEnterpriseFeatures = [];
+  let activePendingConfirm = null;
+  let pendingConfirmReceivedAtMs = 0;
+  let activeSettingsTab = "servers";
+  let auditEntriesCache = [];
+
+  function applyUiProfile(profile, persistLocal = false) {
+    uiProfile = profile === "enterprise" ? "enterprise" : "standard";
+    document.documentElement.setAttribute("data-ui-profile", uiProfile);
+    if (persistLocal) {
+      try { localStorage.setItem(UI_PROFILE_STORAGE_KEY, uiProfile); } catch (_) {}
+    }
+    const btnStd = document.getElementById("btn-prof-standard");
+    const btnEnt = document.getElementById("btn-prof-enterprise");
+    const envBadge = document.getElementById("prof-env-badge");
+    if (btnStd) {
+      btnStd.classList.toggle("active", uiProfile === "standard");
+      btnStd.disabled = Boolean(uiProfileFromEnv);
+    }
+    if (btnEnt) {
+      btnEnt.classList.toggle("active", uiProfile === "enterprise");
+      btnEnt.disabled = Boolean(uiProfileFromEnv);
+    }
+    if (envBadge) envBadge.style.display = uiProfileFromEnv ? "inline-flex" : "none";
+
+    // Quiet single notice when in standard mode with >= 1 enterprise backend feature active.
+    const notice = document.getElementById("bg-enterprise-notice");
+    const noticeTxt = document.getElementById("bg-enterprise-notice-text");
+    if (notice && noticeTxt) {
+      const showNotice = uiProfile === "standard" && activeEnterpriseFeatures.length > 0;
+      notice.classList.toggle("visible", showNotice);
+      if (showNotice) {
+        noticeTxt.textContent = `Active in background: ${activeEnterpriseFeatures.join(", ")}`;
+      }
+    }
+
+    // If user switches to standard while on the enterprise-only Audit & History tab, return to Global.
+    if (uiProfile === "standard" && activeSettingsTab === "audit") {
+      switchSettingsTab("global");
+    }
+  }
+
+  (() => {
+    const urlProf = (urlParams.get("ui_profile") || "").toLowerCase();
+    const localProf = (() => {
+      try { return localStorage.getItem(UI_PROFILE_STORAGE_KEY) || ""; } catch (_) { return ""; }
+    })();
+    applyUiProfile(
+      (urlProf === "enterprise" || urlProf === "standard")
+        ? urlProf
+        : (localProf === "enterprise" ? "enterprise" : "standard"),
+      false
+    );
+  })();
+
+  function renderPendingConfirmBanner() {
+    const el = document.getElementById("pending-confirm-banner");
+    const txt = document.getElementById("pending-confirm-text");
+    if (!el || !txt) return;
+    if (!activePendingConfirm) {
+      el.classList.remove("visible");
+      return;
+    }
+    const elapsedSec = Math.max(0, (Date.now() - pendingConfirmReceivedAtMs) / 1000);
+    const rem = Math.max(0, Math.ceil((activePendingConfirm.remaining_seconds || 0) - elapsedSec));
+    const mins = Math.floor(rem / 60);
+    const secs = rem % 60;
+    const countdown = mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
+    const summary = activePendingConfirm.summary || "Recent configuration change";
+    txt.textContent = `UNCONFIRMED CONFIG CHANGE (${summary}) — Auto-reverting in ${countdown} unless confirmed.`;
+    el.classList.add("visible");
+  }
+
+  setInterval(renderPendingConfirmBanner, 1000);
 
   // Resolve API paths relative to the current pathname so the UI works both standalone (/)
   // and behind subpath reverse proxies or Home Assistant Ingress (/api/hassio_ingress/<token>/).
@@ -3408,6 +3718,25 @@ summary:focus-visible,
     warnEl.style.color = fleet.warning_count > 0 ? "var(--warn)" : "var(--ok)";
     document.getElementById("kpi-warn-sub").textContent = `Sweep every ${data.loop_interval_seconds}s`;
 
+    // Sync UI profile & active enterprise features (on :ro mounts, honor browser-local localStorage switch).
+    uiProfileFromEnv = Boolean(data.ui_profile_from_env);
+    activeEnterpriseFeatures = Array.isArray(data.active_enterprise_features) ? data.active_enterprise_features : [];
+    const serverProfile = data.ui_profile === "enterprise" ? "enterprise" : "standard";
+    const localStoredProfile = (() => {
+      try { return localStorage.getItem(UI_PROFILE_STORAGE_KEY); } catch (_) { return null; }
+    })();
+    const effectiveProfile = uiProfileFromEnv
+      ? serverProfile
+      : (data.settings_writable
+          ? serverProfile
+          : ((localStoredProfile === "enterprise" || localStoredProfile === "standard") ? localStoredProfile : serverProfile));
+    applyUiProfile(effectiveProfile, false);
+
+    // Sync pending Commit-Confirmed banner (visible in BOTH standard and enterprise profiles).
+    activePendingConfirm = data.pending_confirm || null;
+    pendingConfirmReceivedAtMs = Date.now();
+    renderPendingConfirmBanner();
+
     // Global warnings + Canary countdown banner
     const banner = document.getElementById("warnings-banner");
     const bannerRows = [];
@@ -3419,11 +3748,22 @@ summary:focus-visible,
         </div>`);
     }
     (data.warnings || []).forEach(w => {
-      bannerRows.push(`
-        <div class="alert-row ${esc(w.level)}">
-          <strong>${w.level === "crit" ? "CRITICAL" : w.level === "warn" ? "WARNING" : "INFO"}:</strong>
-          <span>${esc(w.message)}</span>
-        </div>`);
+      if (w.code === "syslog-delivery-error") {
+        bannerRows.push(`
+          <div class="alert-row ${esc(w.level)}" style="justify-content:space-between;align-items:center">
+            <div><strong>${w.level === "crit" ? "CRITICAL" : "WARNING"}:</strong> <span>${esc(w.message)}</span></div>
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" data-open-enterprise="syslog">Open in Enterprise Settings</button>
+              <button type="button" class="btn btn-sm" data-open-enterprise="audit">View Audit Log</button>
+            </div>
+          </div>`);
+      } else {
+        bannerRows.push(`
+          <div class="alert-row ${esc(w.level)}">
+            <strong>${w.level === "crit" ? "CRITICAL" : w.level === "warn" ? "WARNING" : "INFO"}:</strong>
+            <span>${esc(w.message)}</span>
+          </div>`);
+      }
     });
     (data.servers || []).forEach(s => {
       (s.thermal_health_hints || []).filter(h => !isHintAcked(s.name, h)).forEach(h => {
@@ -3444,6 +3784,12 @@ summary:focus-visible,
           const srv = (data.servers || []).find(x => x.name === sName);
           const h = srv ? (srv.thermal_health_hints || []).find(x => x.code === code) : null;
           if (sName && h) acknowledgeHint(sName, h);
+        });
+      });
+      banner.querySelectorAll("[data-open-enterprise]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          const dest = btn.getAttribute("data-open-enterprise") || "syslog";
+          openEnterpriseAlertDeepLink(dest);
         });
       });
     } else {
@@ -4372,6 +4718,40 @@ summary:focus-visible,
     });
   }
 
+  function syncSettingsViewMeta(view) {
+    if (!view) return;
+    uiProfileFromEnv = Boolean(view.ui_profile_from_env);
+    activeEnterpriseFeatures = Array.isArray(view.active_enterprise_features) ? view.active_enterprise_features : [];
+    const targetProf = view.ui_profile === "enterprise" ? "enterprise" : "standard";
+    if (view.config_writable || uiProfileFromEnv) {
+      applyUiProfile(targetProf, false);
+    } else {
+      applyUiProfile(uiProfile, false);
+    }
+    if (view.pending_confirm !== undefined) {
+      activePendingConfirm = view.pending_confirm || null;
+      pendingConfirmReceivedAtMs = Date.now();
+      renderPendingConfirmBanner();
+    }
+    const sl = view.syslog || {};
+    const slEn = document.getElementById("sl-enabled");
+    if (slEn) slEn.checked = Boolean(sl.enabled);
+    const slHost = document.getElementById("sl-host");
+    if (slHost) slHost.value = sl.host || "";
+    const slPort = document.getElementById("sl-port");
+    if (slPort) slPort.value = sl.port || 514;
+    const slProto = document.getElementById("sl-protocol");
+    if (slProto) slProto.value = sl.protocol || "udp";
+    const slFac = document.getElementById("sl-facility");
+    if (slFac) slFac.value = sl.facility != null ? sl.facility : 16;
+    const slApp = document.getElementById("sl-app-name");
+    if (slApp) slApp.value = sl.app_name || "dell-multi-fan-controller";
+    const slAudit = document.getElementById("sl-inc-audit");
+    if (slAudit) slAudit.checked = sl.include_audit !== false;
+    const slAlerts = document.getElementById("sl-inc-alerts");
+    if (slAlerts) slAlerts.checked = sl.include_alerts !== false;
+  }
+
   async function loadSettingsWorkspace() {
     settingsCache = await apiJson("api/settings");
     document.getElementById("set-auth-gate").style.display = "none";
@@ -4380,11 +4760,12 @@ summary:focus-visible,
     document.getElementById("gl-loop").value = settingsCache.loop_interval_seconds;
     document.getElementById("gl-timeout").value = settingsCache.command_timeout_seconds;
     document.getElementById("gl-watch").value = settingsCache.config_watch_seconds;
+    syncSettingsViewMeta(settingsCache);
     renderSettingsServers();
   }
 
-  async function openSettingsModal() {
-    lastModalOpener = document.activeElement;
+  async function openSettingsModal(initialTab = null) {
+    lastFocusedTrigger = document.activeElement;
     setSettingsError("");
     document.getElementById("set-server-editor").style.display = "none";
     document.getElementById("set-status").textContent = "Checking authentication...";
@@ -4396,6 +4777,15 @@ summary:focus-visible,
       document.getElementById("btn-set-logout").style.display = (authState.authenticated && !authState.via_ha_ingress) ? "inline-flex" : "none";
       if (authState.authenticated) {
         await loadSettingsWorkspace();
+        if (initialTab) {
+          switchSettingsTab(initialTab);
+          if (initialTab === "audit") {
+            loadConfigHistory();
+            loadAuditLog();
+          } else if (initialTab === "json") {
+            loadRawJsonEditor();
+          }
+        }
         document.getElementById("set-status").textContent = "Authenticated (write-only secrets)";
       } else {
         document.getElementById("set-workspace").style.display = "none";
@@ -4411,7 +4801,84 @@ summary:focus-visible,
     } catch (err) { setSettingsError(err.message); }
   }
 
-  document.getElementById("btn-settings")?.addEventListener("click", openSettingsModal);
+  async function setUiProfilePreference(target) {
+    const next = target === "enterprise" ? "enterprise" : "standard";
+    if (uiProfileFromEnv) return;
+    setSettingsError("");
+    if (settingsCache && settingsCache.config_writable) {
+      try {
+        const res = await apiJson("api/settings/ui-profile", "PUT", { ui_profile: next });
+        settingsCache = res.settings;
+        syncSettingsViewMeta(settingsCache);
+        document.getElementById("set-status").textContent = `Switched Interface Mode to ${next} (non-destructive).`;
+      } catch (err) {
+        setSettingsError(err.message);
+      }
+    } else {
+      applyUiProfile(next, true);
+      document.getElementById("set-status").textContent = `Switched Interface Mode to ${next} (browser-local).`;
+    }
+  }
+
+  async function openEnterpriseAlertDeepLink(dest) {
+    if (uiProfile !== "enterprise") {
+      if (latestStatus && latestStatus.settings_writable && !uiProfileFromEnv) {
+        try {
+          const res = await apiJson("api/settings/ui-profile", "PUT", { ui_profile: "enterprise" });
+          settingsCache = res.settings;
+          syncSettingsViewMeta(settingsCache);
+        } catch (_) {
+          applyUiProfile("enterprise", true);
+        }
+      } else {
+        applyUiProfile("enterprise", true);
+      }
+    }
+    const targetTab = dest === "audit" ? "audit" : "global";
+    await openSettingsModal(targetTab);
+    if (dest === "syslog") {
+      const card = document.getElementById("gl-syslog-card");
+      if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  document.getElementById("btn-prof-standard")?.addEventListener("click", () => setUiProfilePreference("standard"));
+  document.getElementById("btn-prof-enterprise")?.addEventListener("click", () => setUiProfilePreference("enterprise"));
+  document.getElementById("btn-switch-enterprise-inline")?.addEventListener("click", () => setUiProfilePreference("enterprise"));
+
+  document.getElementById("btn-confirm-now")?.addEventListener("click", async () => {
+    try {
+      const res = await apiJson("api/settings/confirm", "POST", {});
+      if (res.settings) {
+        settingsCache = res.settings;
+        syncSettingsViewMeta(settingsCache);
+      }
+      activePendingConfirm = null;
+      renderPendingConfirmBanner();
+      refreshAll(false);
+    } catch (err) {
+      await openSettingsModal("audit");
+      setSettingsError(err.message);
+    }
+  });
+
+  document.getElementById("btn-revert-now")?.addEventListener("click", async () => {
+    try {
+      const res = await apiJson("api/settings/cancel-confirm", "POST", {});
+      if (res.settings) {
+        settingsCache = res.settings;
+        syncSettingsViewMeta(settingsCache);
+      }
+      activePendingConfirm = null;
+      renderPendingConfirmBanner();
+      refreshAll(true);
+    } catch (err) {
+      await openSettingsModal("audit");
+      setSettingsError(err.message);
+    }
+  });
+
+  document.getElementById("btn-settings")?.addEventListener("click", () => openSettingsModal());
   document.getElementById("btn-close-settings")?.addEventListener("click", () => closeModalEl(settingsModal));
   document.getElementById("btn-close-settings-foot")?.addEventListener("click", () => closeModalEl(settingsModal));
   settingsModal?.addEventListener("click", (e) => { if (e.target === settingsModal) closeModalEl(settingsModal); });
@@ -4442,13 +4909,154 @@ summary:focus-visible,
   });
 
   function switchSettingsTab(tab) {
-    ["servers", "global", "json"].forEach(name => {
+    activeSettingsTab = tab;
+    ["servers", "global", "json", "audit"].forEach(name => {
       const btn = document.getElementById(`set-tab-${name}`);
       const pane = document.getElementById(`set-pane-${name}`);
       if (btn) btn.classList.toggle("btn-primary", name === tab);
       if (pane) pane.style.display = name === tab ? "flex" : "none";
     });
   }
+
+  async function loadConfigHistory() {
+    const list = document.getElementById("history-list");
+    if (!list) return;
+    list.innerHTML = `<div class="empty-note">Loading config snapshots...</div>`;
+    try {
+      const res = await apiJson("api/settings/history");
+      const snaps = res.snapshots || [];
+      if (!snaps.length) {
+        list.innerHTML = `<div class="empty-note">No prior snapshots yet — snapshots are captured automatically on every save.</div>`;
+        return;
+      }
+      list.innerHTML = snaps.map(s => `
+        <div class="settings-server-row">
+          <div class="settings-server-meta">
+            <strong>${esc(s.summary || "Config snapshot")} <span class="badge badge-muted">${esc(s.actor || "admin")}</span></strong>
+            <span class="settings-server-sub">${esc(s.ts)} · id=${esc(s.id)} · ${Number(s.size_bytes || 0).toLocaleString()} bytes</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" data-hist-diff="${esc(s.id)}">View Diff</button>
+            <button type="button" class="btn btn-sm btn-danger" data-hist-rollback="${esc(s.id)}">Rollback</button>
+          </div>
+        </div>`).join("");
+      list.querySelectorAll("[data-hist-diff]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hist-diff");
+          if (!id) return;
+          setSettingsError("");
+          try {
+            const diffRes = await apiJson(`api/settings/history/diff?id=${encodeURIComponent(id)}`);
+            const diff = diffRes.diff;
+            const box = document.getElementById("history-diff-box");
+            const title = document.getElementById("history-diff-title");
+            const linesEl = document.getElementById("history-diff-lines");
+            if (title) {
+              title.textContent = diff.identical
+                ? `Redacted Diff vs. ${diff.id} (No differences)`
+                : `Redacted Diff vs. ${diff.id} (+${diff.added_lines} / -${diff.removed_lines})`;
+            }
+            if (linesEl) {
+              linesEl.innerHTML = (diff.diff_lines || []).map(l => {
+                const prefix = l.kind === "add" ? "+ " : l.kind === "del" ? "- " : "  ";
+                return `<div class="diff-line ${esc(l.kind)}">${esc(prefix + l.text)}</div>`;
+              }).join("");
+            }
+            if (box) box.style.display = "flex";
+          } catch (err) { setSettingsError(err.message); }
+        });
+      });
+      list.querySelectorAll("[data-hist-rollback]").forEach(btn => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-hist-rollback");
+          if (!id || !window.confirm(`Roll back servers.json to snapshot '${id}' and live-reload workers?`)) return;
+          setSettingsError("");
+          try {
+            const rbRes = await apiJson("api/settings/rollback", "POST", { id });
+            settingsCache = rbRes.settings;
+            syncSettingsViewMeta(settingsCache);
+            renderSettingsServers();
+            document.getElementById("set-status").textContent = `Rolled back to snapshot '${id}' — live reload triggered.`;
+            loadConfigHistory();
+            loadAuditLog();
+            refreshAll(true);
+          } catch (err) { setSettingsError(err.message); }
+        });
+      });
+    } catch (err) {
+      list.innerHTML = `<div class="empty-note" style="color:var(--crit)">${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderAuditEntries() {
+    const list = document.getElementById("audit-log-list");
+    if (!list) return;
+    const q = (document.getElementById("audit-filter-input")?.value || "").trim().toLowerCase();
+    const resFilter = document.getElementById("audit-filter-result")?.value || "all";
+    const filtered = auditEntriesCache.filter(e => {
+      if (resFilter !== "all" && e.result !== resFilter) return false;
+      if (!q) return true;
+      const hay = `${e.ts} ${e.actor} ${e.client_ip} ${e.action} ${e.target} ${e.result} ${e.detail}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (!filtered.length) {
+      list.innerHTML = `<div class="empty-note">No matching audit entries.</div>`;
+      return;
+    }
+    list.innerHTML = filtered.map(e => {
+      const badgeCls = e.result === "ok" ? "badge-ok" : (e.result === "denied" ? "badge-warn" : "badge-crit");
+      return `
+        <div class="audit-row">
+          <span style="font-family:var(--font-mono);color:var(--text-muted)">${esc((e.ts || "").replace("T", " ").slice(0, 19))}</span>
+          <span><span class="badge ${badgeCls}">${esc((e.result || "ok").toUpperCase())}</span></span>
+          <span><code>${esc(e.action)}</code></span>
+          <span><strong>${esc(e.actor)}</strong> (${esc(e.client_ip)}) → <code>${esc(e.target)}</code>: ${esc(e.detail)}</span>
+        </div>`;
+    }).join("");
+  }
+
+  async function loadAuditLog() {
+    const meta = document.getElementById("audit-log-meta");
+    try {
+      const res = await apiJson("api/audit?limit=200");
+      auditEntriesCache = res.entries || [];
+      if (meta) {
+        meta.textContent = res.writable
+          ? `Showing ${auditEntriesCache.length} event(s) · file: ${res.path || "in-memory"}`
+          : `Showing ${auditEntriesCache.length} event(s) · in-memory ring buffer (audit log path unwritable)`;
+      }
+      renderAuditEntries();
+    } catch (err) {
+      const list = document.getElementById("audit-log-list");
+      if (list) list.innerHTML = `<div class="empty-note" style="color:var(--crit)">${esc(err.message)}</div>`;
+    }
+  }
+
+  document.getElementById("btn-history-refresh")?.addEventListener("click", loadConfigHistory);
+  document.getElementById("btn-history-diff-close")?.addEventListener("click", () => {
+    const box = document.getElementById("history-diff-box");
+    if (box) box.style.display = "none";
+  });
+  document.getElementById("btn-audit-refresh")?.addEventListener("click", loadAuditLog);
+  document.getElementById("audit-filter-input")?.addEventListener("input", renderAuditEntries);
+  document.getElementById("audit-filter-result")?.addEventListener("change", renderAuditEntries);
+  document.getElementById("btn-audit-download")?.addEventListener("click", async () => {
+    try {
+      const res = await fetch(apiUrl("api/audit?limit=500&format=jsonl"), { credentials: "same-origin", cache: "no-store" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      const blob = new Blob([text], { type: "application/x-ndjson;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "audit.jsonl";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      document.getElementById("set-status").textContent = "Downloaded audit.jsonl.";
+    } catch (err) { setSettingsError(err.message); }
+  });
 
   function setRawJsonMsg(kind, text) {
     const el = document.getElementById("raw-json-msg");
@@ -4480,6 +5088,11 @@ summary:focus-visible,
     switchSettingsTab("json");
     loadRawJsonEditor();
   });
+  document.getElementById("set-tab-audit")?.addEventListener("click", () => {
+    switchSettingsTab("audit");
+    loadConfigHistory();
+    loadAuditLog();
+  });
 
   document.getElementById("btn-raw-reload")?.addEventListener("click", loadRawJsonEditor);
 
@@ -4501,15 +5114,46 @@ summary:focus-visible,
     setRawJsonMsg("info", "Validating & saving servers.json...");
     try {
       const raw_json = document.getElementById("raw-json-editor")?.value || "";
-      const res = await apiJson("api/settings/raw", "PUT", { raw_json });
+      const useConfirm = uiProfile === "enterprise" && Boolean(document.getElementById("raw-commit-confirm")?.checked);
+      const payload = { raw_json };
+      if (useConfirm) payload.confirm_timeout_seconds = 120;
+      const res = await apiJson("api/settings/raw", "PUT", payload);
       settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
       if (res.raw_json) document.getElementById("raw-json-editor").value = res.raw_json;
+      const rcChk = document.getElementById("raw-commit-confirm");
+      if (rcChk) rcChk.checked = false;
       renderSettingsServers();
       document.getElementById("gl-loop").value = settingsCache.loop_interval_seconds;
       document.getElementById("gl-timeout").value = settingsCache.command_timeout_seconds;
       document.getElementById("gl-watch").value = settingsCache.config_watch_seconds;
-      setRawJsonMsg("info", "Saved servers.json and triggered live worker reload.");
+      setRawJsonMsg("info", useConfirm
+        ? "Saved servers.json with 2m Commit-Confirmed auto-revert active."
+        : "Saved servers.json and triggered live worker reload.");
       document.getElementById("set-status").textContent = "Saved raw JSON — live reload triggered.";
+    } catch (err) {
+      setRawJsonMsg("crit", err.message);
+    }
+  });
+
+  document.getElementById("btn-raw-restore-prev")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const hist = await apiJson("api/settings/history");
+      const snaps = hist.snapshots || [];
+      if (!snaps.length) {
+        setRawJsonMsg("warn", "No previous snapshot available yet.");
+        return;
+      }
+      const prev = snaps[0];
+      if (!window.confirm(`Restore previous config snapshot from ${prev.ts} (${prev.summary || prev.id})?`)) return;
+      const rbRes = await apiJson("api/settings/rollback", "POST", { id: prev.id });
+      settingsCache = rbRes.settings;
+      syncSettingsViewMeta(settingsCache);
+      renderSettingsServers();
+      await loadRawJsonEditor();
+      setRawJsonMsg("info", `Restored previous snapshot (${prev.id}) and triggered live reload.`);
+      document.getElementById("set-status").textContent = "Restored previous configuration.";
     } catch (err) {
       setRawJsonMsg("crit", err.message);
     }
@@ -4602,6 +5246,7 @@ summary:focus-visible,
     const smZones = isSm ? parseZoneCsv(document.getElementById("ed-sm-zones")?.value) : [];
     const inletSensor = (document.getElementById("ed-inlet")?.value || "").trim();
     const exhaustSensor = (document.getElementById("ed-exhaust")?.value || "").trim();
+    const useConfirm = uiProfile === "enterprise" && Boolean(document.getElementById("ed-commit-confirm")?.checked);
     return {
       original_name: editingOriginalServer ? editingOriginalServer.name : null,
       name,
@@ -4623,6 +5268,7 @@ summary:focus-visible,
       disable_pcie_response: isSm ? false : document.getElementById("ed-pcie").checked,
       poll_power_watts: document.getElementById("ed-watts").checked,
       emergency_threshold_c: Number(document.getElementById("ed-emerg").value || 74),
+      confirm_timeout_seconds: useConfirm ? 120 : null,
     };
   }
 
@@ -4648,7 +5294,10 @@ summary:focus-visible,
     try {
       const res = await apiJson("api/settings/server", "PUT", readEditorPayload());
       settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
       document.getElementById("ed-pw").value = "";
+      const edConfirm = document.getElementById("ed-commit-confirm");
+      if (edConfirm) edConfirm.checked = false;
       document.getElementById("set-server-editor").style.display = "none";
       renderSettingsServers();
       document.getElementById("set-status").textContent = "Server saved — live worker reload triggered.";
@@ -4659,13 +5308,42 @@ summary:focus-visible,
   document.getElementById("btn-gl-save")?.addEventListener("click", async () => {
     setSettingsError("");
     try {
-      const res = await apiJson("api/settings/global", "PUT", {
+      const useConfirm = uiProfile === "enterprise" && Boolean(document.getElementById("gl-commit-confirm")?.checked);
+      const payload = {
         loop_interval_seconds: Number(document.getElementById("gl-loop").value || 30),
         command_timeout_seconds: Number(document.getElementById("gl-timeout").value || 20),
         config_watch_seconds: Number(document.getElementById("gl-watch").value || 15),
+      };
+      if (useConfirm) payload.confirm_timeout_seconds = 120;
+      const res = await apiJson("api/settings/global", "PUT", payload);
+      settingsCache = res.settings;
+      syncSettingsViewMeta(settingsCache);
+      const glConfirm = document.getElementById("gl-commit-confirm");
+      if (glConfirm) glConfirm.checked = false;
+      document.getElementById("set-status").textContent = useConfirm
+        ? "Global timing saved (2m Commit-Confirmed active)."
+        : "Global timing saved.";
+    } catch (err) { setSettingsError(err.message); }
+  });
+
+  document.getElementById("btn-syslog-save")?.addEventListener("click", async () => {
+    setSettingsError("");
+    try {
+      const res = await apiJson("api/settings/global", "PUT", {
+        syslog: {
+          enabled: Boolean(document.getElementById("sl-enabled")?.checked),
+          host: (document.getElementById("sl-host")?.value || "").trim(),
+          port: Number(document.getElementById("sl-port")?.value || 514),
+          protocol: document.getElementById("sl-protocol")?.value || "udp",
+          facility: Number(document.getElementById("sl-facility")?.value ?? 16),
+          app_name: (document.getElementById("sl-app-name")?.value || "dell-multi-fan-controller").trim(),
+          include_audit: Boolean(document.getElementById("sl-inc-audit")?.checked),
+          include_alerts: Boolean(document.getElementById("sl-inc-alerts")?.checked),
+        },
       });
       settingsCache = res.settings;
-      document.getElementById("set-status").textContent = "Global timing saved.";
+      syncSettingsViewMeta(settingsCache);
+      document.getElementById("set-status").textContent = "Syslog settings saved — forwarder reloaded live.";
     } catch (err) { setSettingsError(err.message); }
   });
 

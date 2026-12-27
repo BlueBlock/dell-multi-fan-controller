@@ -17,20 +17,160 @@ use crate::auth::{
 };
 use crate::config::{
     parse_config_str_with_env, BmcVendor, FanBand, IpmiInterface, IpmiPrivilegeLevel, SecretString,
-    ServerConfig,
+    ServerConfig, SyslogConfig, SyslogProtocol, UiProfile,
 };
+use crate::controller::timestamp_rfc3339_now;
 use crate::telemetry::FanBandDto;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SECRETS_DIR_NAME: &str = ".secrets";
+pub const HISTORY_DIR_NAME: &str = ".history";
+pub const PENDING_CONFIRM_FILENAME: &str = ".pending_confirm.json";
+pub const MAX_HISTORY_SNAPSHOTS: usize = 25;
+pub const MIN_CONFIRM_TIMEOUT_SECS: u64 = 60;
+pub const MAX_CONFIRM_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_CONFIRM_TIMEOUT_SECS: u64 = 120;
 pub const REDACTED_SECRET_SENTINEL: &str = "__REDACTED__";
 pub const DELL_DISABLE_PCIE_RESPONSE_HEX: &[&str] = &[
     "0x30", "0xce", "0x00", "0x16", "0x05", "0x00", "0x00", "0x00",
 ];
+
+fn now_epoch_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigSnapshotMeta {
+    pub id: String,
+    pub ts: String,
+    pub epoch: f64,
+    #[serde(default)]
+    pub seq: u64,
+    pub actor: String,
+    pub summary: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DiffLine {
+    /// `"same"` | `"add"` | `"del"`
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ConfigDiffResult {
+    pub id: String,
+    pub ts: String,
+    pub actor: String,
+    pub summary: String,
+    pub identical: bool,
+    pub added_lines: usize,
+    pub removed_lines: usize,
+    pub diff_lines: Vec<DiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingConfirmState {
+    pub rollback_snapshot_id: String,
+    pub created_at_epoch: f64,
+    pub deadline_epoch: f64,
+    pub timeout_seconds: u64,
+    pub actor: String,
+    pub summary: String,
+    #[serde(default)]
+    pub deferred_delete_secrets: Vec<String>,
+    #[serde(default)]
+    pub created_secrets: Vec<String>,
+    #[serde(default)]
+    pub baseline_reachable_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingConfirmView {
+    pub rollback_snapshot_id: String,
+    pub created_at_epoch: f64,
+    pub deadline_epoch: f64,
+    pub remaining_seconds: u64,
+    pub timeout_seconds: u64,
+    pub actor: String,
+    pub summary: String,
+}
+
+impl PendingConfirmState {
+    pub fn to_view(&self, now_epoch: f64) -> PendingConfirmView {
+        let remaining = (self.deadline_epoch - now_epoch).max(0.0).ceil() as u64;
+        PendingConfirmView {
+            rollback_snapshot_id: self.rollback_snapshot_id.clone(),
+            created_at_epoch: self.created_at_epoch,
+            deadline_epoch: self.deadline_epoch,
+            remaining_seconds: remaining,
+            timeout_seconds: self.timeout_seconds,
+            actor: self.actor.clone(),
+            summary: self.summary.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyslogSettingsDto {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    pub facility: u8,
+    pub app_name: String,
+    pub include_audit: bool,
+    pub include_alerts: bool,
+}
+
+impl From<&SyslogConfig> for SyslogSettingsDto {
+    fn from(c: &SyslogConfig) -> Self {
+        Self {
+            enabled: c.enabled,
+            host: c.host.clone(),
+            port: c.port,
+            protocol: c.protocol.as_str().to_string(),
+            facility: c.facility,
+            app_name: c.app_name.clone(),
+            include_audit: c.include_audit,
+            include_alerts: c.include_alerts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SyslogSettingsInput {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_syslog_port_u16")]
+    pub port: u16,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub facility: Option<u8>,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_audit: bool,
+    #[serde(default = "default_true")]
+    pub include_alerts: bool,
+}
+
+fn default_syslog_port_u16() -> u16 {
+    514
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RawConfigValidationResult {
@@ -153,11 +293,18 @@ pub struct SettingsView {
     pub config_exists: bool,
     pub config_writable: bool,
     pub encryption_at_rest: bool,
+    pub ui_profile: String,
+    pub ui_profile_from_env: bool,
+    pub active_enterprise_features: Vec<String>,
     pub loop_interval_seconds: u64,
     pub command_timeout_seconds: u64,
     pub max_runtime_minutes: u64,
     pub config_watch_seconds: u64,
     pub debug_log_path: Option<String>,
+    pub audit_log_path: Option<String>,
+    pub audit_log_max_mb: u64,
+    pub syslog: Option<SyslogSettingsDto>,
+    pub pending_confirm: Option<PendingConfirmView>,
     pub servers: Vec<ServerSettingsView>,
 }
 
@@ -234,6 +381,9 @@ pub struct ServerUpsertRequest {
     pub disable_pcie_response: Option<bool>,
     #[serde(default)]
     pub fan_curve: Option<Vec<FanBandInput>>,
+    /// Opt-in Commit-Confirmed auto-revert timeout (`60..=600` seconds).
+    #[serde(default)]
+    pub confirm_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -246,6 +396,17 @@ pub struct GlobalSettingsUpdate {
     pub max_runtime_minutes: Option<u64>,
     #[serde(default)]
     pub config_watch_seconds: Option<u64>,
+    #[serde(default)]
+    pub ui_profile: Option<String>,
+    #[serde(default)]
+    pub audit_log_path: Option<String>,
+    #[serde(default)]
+    pub audit_log_max_mb: Option<u64>,
+    #[serde(default)]
+    pub syslog: Option<SyslogSettingsInput>,
+    /// Opt-in Commit-Confirmed auto-revert timeout (`60..=600` seconds).
+    #[serde(default)]
+    pub confirm_timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -320,6 +481,7 @@ pub struct SettingsStore {
     writable: bool,
     master_key_override: Option<Option<String>>,
     write_lock: Mutex<()>,
+    snapshot_seq: AtomicU64,
 }
 
 impl SettingsStore {
@@ -329,6 +491,7 @@ impl SettingsStore {
             writable,
             master_key_override: None,
             write_lock: Mutex::new(()),
+            snapshot_seq: AtomicU64::new(1),
         }
     }
 
@@ -343,6 +506,7 @@ impl SettingsStore {
             writable,
             master_key_override: Some(master_key),
             write_lock: Mutex::new(()),
+            snapshot_seq: AtomicU64::new(1),
         }
     }
 
@@ -376,8 +540,407 @@ impl SettingsStore {
         self.config_dir().join(SECRETS_DIR_NAME)
     }
 
+    pub fn history_dir(&self) -> PathBuf {
+        self.config_dir().join(HISTORY_DIR_NAME)
+    }
+
+    fn pending_confirm_path(&self) -> PathBuf {
+        self.history_dir().join(PENDING_CONFIRM_FILENAME)
+    }
+
     fn secret_file_for_slug(&self, slug: &str) -> PathBuf {
         self.secrets_dir().join(slug)
+    }
+
+    fn validate_snapshot_id(id: &str) -> Result<String, String> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.starts_with('.')
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("Invalid config snapshot ID".to_string());
+        }
+        Ok(trimmed.to_string())
+    }
+
+    fn validate_confirm_timeout(timeout_opt: Option<u64>) -> Result<Option<u64>, String> {
+        match timeout_opt {
+            None => Ok(None),
+            Some(secs) if (MIN_CONFIRM_TIMEOUT_SECS..=MAX_CONFIRM_TIMEOUT_SECS).contains(&secs) => {
+                Ok(Some(secs))
+            }
+            Some(secs) => Err(format!(
+                "confirm_timeout_seconds must be between {MIN_CONFIRM_TIMEOUT_SECS} and {MAX_CONFIRM_TIMEOUT_SECS}, got {secs}"
+            )),
+        }
+    }
+
+    /// Read the active Commit-Confirmed state from `.history/.pending_confirm.json`, if present.
+    pub fn pending_confirm_state(&self) -> Option<PendingConfirmState> {
+        let path = self.pending_confirm_path();
+        let text = fs::read_to_string(&path).ok()?;
+        serde_json::from_str::<PendingConfirmState>(&text).ok()
+    }
+
+    /// Read the UI-friendly pending Commit-Confirmed countdown view.
+    pub fn pending_confirm_view(&self, now_epoch: f64) -> Option<PendingConfirmView> {
+        self.pending_confirm_state().map(|s| s.to_view(now_epoch))
+    }
+
+    fn snapshot_current_config_locked(
+        &self,
+        actor: &str,
+        summary: &str,
+    ) -> Result<Option<ConfigSnapshotMeta>, String> {
+        if !self.config_path.is_file() {
+            return Ok(None);
+        }
+        let raw_bytes = fs::read(&self.config_path)
+            .map_err(|e| format!("Failed reading current config for snapshot: {e}"))?;
+        let dir = self.history_dir();
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Failed creating config history directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        set_mode_best_effort(&dir, 0o700);
+
+        let now_ep = now_epoch_seconds();
+        let ts = timestamp_rfc3339_now();
+        let seq = self.snapshot_seq.fetch_add(1, Ordering::SeqCst);
+        let stamp = jiff::ZonedDateTime::now()
+            .strftime("%Y%m%d-%H%M%S")
+            .to_string();
+        let id = format!(
+            "{stamp}-{seq:04}-{suffix}",
+            suffix = hex_encode(&random_bytes(2))
+        );
+
+        let snap_path = dir.join(format!("{id}.json"));
+        let meta_path = dir.join(format!("{id}.meta.json"));
+        atomic_write_file(&snap_path, &raw_bytes, 0o600)?;
+
+        let meta = ConfigSnapshotMeta {
+            id: id.clone(),
+            ts,
+            epoch: now_ep,
+            seq,
+            actor: actor.trim().to_string(),
+            summary: summary.trim().to_string(),
+            size_bytes: raw_bytes.len() as u64,
+        };
+        let meta_json = serde_json::to_string_pretty(&meta)
+            .map_err(|e| format!("Failed serializing snapshot metadata: {e}"))?;
+        atomic_write_file(&meta_path, format!("{meta_json}\n").as_bytes(), 0o600)?;
+
+        self.prune_history_locked(None);
+        Ok(Some(meta))
+    }
+
+    fn prune_history_locked(&self, extra_pinned_id: Option<&str>) {
+        let mut snaps = self.list_history_unlocked();
+        if snaps.len() <= MAX_HISTORY_SNAPSHOTS {
+            return;
+        }
+        let pending_pin = self.pending_confirm_state().map(|p| p.rollback_snapshot_id);
+        let dir = self.history_dir();
+        // `snaps` is newest-first; drop oldest beyond retention cap unless pinned by pending confirm.
+        while snaps.len() > MAX_HISTORY_SNAPSHOTS {
+            let Some(victim) = snaps.pop() else {
+                break;
+            };
+            if pending_pin.as_deref() == Some(victim.id.as_str())
+                || extra_pinned_id == Some(victim.id.as_str())
+            {
+                continue;
+            }
+            let _ = fs::remove_file(dir.join(format!("{}.json", victim.id)));
+            let _ = fs::remove_file(dir.join(format!("{}.meta.json", victim.id)));
+        }
+    }
+
+    fn list_history_unlocked(&self) -> Vec<ConfigSnapshotMeta> {
+        let dir = self.history_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut snaps = Vec::new();
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
+            let Some(id) = name_str.strip_suffix(".meta.json") else {
+                continue;
+            };
+            if Self::validate_snapshot_id(id).is_err() {
+                continue;
+            }
+            if !dir.join(format!("{id}.json")).is_file() {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(entry.path()) {
+                if let Ok(meta) = serde_json::from_str::<ConfigSnapshotMeta>(&text) {
+                    snaps.push(meta);
+                }
+            }
+        }
+        // Newest first (highest epoch, then highest seq, then lexicographical ID).
+        snaps.sort_by(|a, b| {
+            b.epoch
+                .partial_cmp(&a.epoch)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.seq.cmp(&a.seq))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        snaps
+    }
+
+    /// List retained config snapshots (newest first, up to 25).
+    pub fn list_history(&self) -> Vec<ConfigSnapshotMeta> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.list_history_unlocked()
+    }
+
+    /// Produce a redacted line-by-line diff comparing snapshot `id` against current `servers.json`.
+    pub fn diff_snapshot(&self, id: &str) -> Result<ConfigDiffResult, String> {
+        let valid_id = Self::validate_snapshot_id(id)?;
+        let dir = self.history_dir();
+        let snap_path = dir.join(format!("{valid_id}.json"));
+        let meta_path = dir.join(format!("{valid_id}.meta.json"));
+        if !snap_path.is_file() {
+            return Err(format!("Config snapshot '{valid_id}' not found"));
+        }
+        let snap_raw = fs::read_to_string(&snap_path)
+            .map_err(|e| format!("Failed reading snapshot '{valid_id}': {e}"))?;
+        let snap_val: Value = serde_json::from_str(&snap_raw)
+            .map_err(|e| format!("Snapshot '{valid_id}' contains invalid JSON: {e}"))?;
+        let snap_redacted = serde_json::to_string_pretty(&redact_raw_config_value(&snap_val))
+            .map_err(|e| format!("Failed formatting redacted snapshot: {e}"))?;
+
+        let cur_redacted = self.read_redacted_raw_json()?;
+        let meta = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<ConfigSnapshotMeta>(&t).ok())
+            .unwrap_or(ConfigSnapshotMeta {
+                id: valid_id.clone(),
+                ts: String::new(),
+                epoch: 0.0,
+                seq: 0,
+                actor: "admin".to_string(),
+                summary: String::new(),
+                size_bytes: snap_raw.len() as u64,
+            });
+
+        let diff_lines = compute_line_diff(&snap_redacted, &cur_redacted);
+        let added_lines = diff_lines.iter().filter(|l| l.kind == "add").count();
+        let removed_lines = diff_lines.iter().filter(|l| l.kind == "del").count();
+        Ok(ConfigDiffResult {
+            id: valid_id,
+            ts: meta.ts,
+            actor: meta.actor,
+            summary: meta.summary,
+            identical: added_lines == 0 && removed_lines == 0,
+            added_lines,
+            removed_lines,
+            diff_lines,
+        })
+    }
+
+    /// Restore `servers.json` from snapshot `id` (validating first and snapshotting current config).
+    pub fn rollback_to_snapshot(&self, id: &str, actor: &str) -> Result<SettingsView, String> {
+        if !self.writable {
+            return Err("Config directory is mounted read-only; rollback disabled".to_string());
+        }
+        let valid_id = Self::validate_snapshot_id(id)?;
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let snap_path = self.history_dir().join(format!("{valid_id}.json"));
+        if !snap_path.is_file() {
+            return Err(format!("Config snapshot '{valid_id}' not found"));
+        }
+        let snap_text = fs::read_to_string(&snap_path)
+            .map_err(|e| format!("Failed reading snapshot '{valid_id}': {e}"))?;
+
+        let mk_opt = self.effective_master_key();
+        let (_ctrl, servers) = parse_config_str_with_env(
+            &snap_text,
+            "servers.json",
+            |k| {
+                if k == "DMFC_MASTER_KEY" {
+                    mk_opt.clone()
+                } else {
+                    std::env::var(k).ok()
+                }
+            },
+            true,
+        )?;
+        if !servers.iter().any(|s| s.enabled) {
+            return Err("Cannot roll back to a snapshot with zero enabled servers".to_string());
+        }
+
+        // Snapshot current config before overwriting so rollback itself is undoable.
+        let _ = self.snapshot_current_config_locked(actor, &format!("Pre-rollback to {valid_id}"));
+
+        let write_bytes = if snap_text.ends_with('\n') {
+            snap_text.into_bytes()
+        } else {
+            format!("{snap_text}\n").into_bytes()
+        };
+        atomic_write_file(&self.config_path, &write_bytes, 0o644)?;
+
+        // Clear any pending Commit-Confirmed state cleanly.
+        let pending_path = self.pending_confirm_path();
+        if pending_path.exists() {
+            let _ = fs::remove_file(&pending_path);
+        }
+
+        self.read_settings_view()
+    }
+
+    /// Confirm an active Commit-Confirmed change and flush deferred `.secrets/` deletions.
+    pub fn confirm_pending(&self) -> Result<(PendingConfirmState, SettingsView), String> {
+        if !self.writable {
+            return Err("Config directory is mounted read-only".to_string());
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_path = self.pending_confirm_path();
+        let text = fs::read_to_string(&pending_path)
+            .map_err(|_| "No pending Commit-Confirmed change to confirm".to_string())?;
+        let pending: PendingConfirmState = serde_json::from_str(&text)
+            .map_err(|e| format!("Corrupt pending confirmation state: {e}"))?;
+
+        let _ = fs::remove_file(&pending_path);
+
+        // Now safely delete deferred orphaned managed secrets that are still unreferenced.
+        let current_referenced = self
+            .load_raw_json()
+            .map(|r| collect_managed_secret_paths(&r, &self.secrets_dir()))
+            .unwrap_or_default();
+        for old_path in &pending.deferred_delete_secrets {
+            if !current_referenced.contains(old_path) {
+                self.remove_managed_secret_if_present(old_path);
+            }
+        }
+        self.prune_history_locked(None);
+
+        let view = self.read_settings_view()?;
+        Ok((pending, view))
+    }
+
+    /// Revert an active Commit-Confirmed change back to its pre-change snapshot, keeping
+    /// all pre-existing deferred `.secrets/` files intact.
+    pub fn revert_pending(&self) -> Result<(PendingConfirmState, SettingsView), String> {
+        if !self.writable {
+            return Err("Config directory is mounted read-only".to_string());
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = self.revert_pending_locked()?;
+        let view = self.read_settings_view()?;
+        Ok((pending, view))
+    }
+
+    fn revert_pending_locked(&self) -> Result<PendingConfirmState, String> {
+        let pending_path = self.pending_confirm_path();
+        let text = fs::read_to_string(&pending_path)
+            .map_err(|_| "No pending Commit-Confirmed change to revert".to_string())?;
+        let pending: PendingConfirmState = serde_json::from_str(&text)
+            .map_err(|e| format!("Corrupt pending confirmation state: {e}"))?;
+
+        let snap_id = Self::validate_snapshot_id(&pending.rollback_snapshot_id)?;
+        let snap_path = self.history_dir().join(format!("{snap_id}.json"));
+        let snap_bytes = fs::read(&snap_path).map_err(|e| {
+            format!("Failed reading rollback snapshot '{snap_id}' for auto-revert: {e}")
+        })?;
+
+        atomic_write_file(&self.config_path, &snap_bytes, 0o644)?;
+        let _ = fs::remove_file(&pending_path);
+
+        // Remove any brand-new secret files created ONLY by the reverted change (never touch deferred_delete_secrets!).
+        let restored_referenced = self
+            .load_raw_json()
+            .map(|r| collect_managed_secret_paths(&r, &self.secrets_dir()))
+            .unwrap_or_default();
+        for created_path in &pending.created_secrets {
+            if !restored_referenced.contains(created_path) {
+                self.remove_managed_secret_if_present(created_path);
+            }
+        }
+        self.prune_history_locked(None);
+        Ok(pending)
+    }
+
+    /// Startup crash/restart safeguard: if `.history/.pending_confirm.json` exists on startup,
+    /// the process restarted before the operator confirmed — immediately auto-revert to the
+    /// pre-change snapshot so the controller boots with a known-good config.
+    pub fn check_startup_pending_confirm(&self) -> Result<Option<PendingConfirmState>, String> {
+        if !self.writable {
+            return Ok(None);
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.pending_confirm_path().is_file() {
+            return Ok(None);
+        }
+        let reverted = self.revert_pending_locked()?;
+        Ok(Some(reverted))
+    }
+
+    /// Evaluate live Commit-Confirmed auto-revert triggers:
+    /// 1. Timer expired (`now_epoch >= deadline_epoch`)
+    /// 2. Any enabled host entered thermal emergency
+    /// 3. Any previously reachable host failed `>= 2` consecutive polls
+    pub fn check_pending_confirm_triggers(
+        &self,
+        now_epoch: f64,
+        host_health: &[(String, bool, u32)],
+    ) -> Option<String> {
+        let pending = self.pending_confirm_state()?;
+        if now_epoch >= pending.deadline_epoch {
+            return Some("confirm-timeout-expired".to_string());
+        }
+        for (name, in_emergency, consecutive_errors) in host_health {
+            if *in_emergency {
+                return Some(format!("host-thermal-emergency:{name}"));
+            }
+            if *consecutive_errors >= 2
+                && pending.baseline_reachable_servers.iter().any(|b| b == name)
+            {
+                return Some(format!("host-unreachable:{name}"));
+            }
+        }
+        None
+    }
+
+    fn write_pending_confirm_locked(&self, state: &PendingConfirmState) -> Result<(), String> {
+        let dir = self.history_dir();
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "Failed creating config history directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        set_mode_best_effort(&dir, 0o700);
+        let json_text = serde_json::to_string_pretty(state)
+            .map_err(|e| format!("Failed serializing pending confirm state: {e}"))?;
+        atomic_write_file(
+            &self.pending_confirm_path(),
+            format!("{json_text}\n").as_bytes(),
+            0o600,
+        )
+    }
+
+    fn ensure_no_pending_confirm_locked(&self) -> Result<(), String> {
+        if self.pending_confirm_path().is_file() {
+            return Err(
+                "A Commit-Confirmed change is currently pending — confirm or revert it before saving new changes"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// Store a newly provisioned dedicated iDRAC account's generated password directly in
@@ -437,17 +1000,32 @@ impl SettingsStore {
     /// Return a strictly write-only view of current settings (NEVER exposes any password value).
     pub fn read_settings_view(&self) -> Result<SettingsView, String> {
         let exists = self.config_path.exists();
+        let now_ep = now_epoch_seconds();
+        let env_ui_profile = std::env::var("UI_PROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| UiProfile::parse(&v).ok());
         if !exists {
             return Ok(SettingsView {
                 config_path: self.config_path.display().to_string(),
                 config_exists: false,
                 config_writable: self.writable,
                 encryption_at_rest: self.encryption_at_rest(),
+                ui_profile: env_ui_profile
+                    .unwrap_or(UiProfile::Standard)
+                    .as_str()
+                    .to_string(),
+                ui_profile_from_env: env_ui_profile.is_some(),
+                active_enterprise_features: Vec::new(),
                 loop_interval_seconds: 30,
                 command_timeout_seconds: 20,
                 max_runtime_minutes: 0,
                 config_watch_seconds: 15,
                 debug_log_path: Some("/logs/dell-multi-fan-controller.jsonl".to_string()),
+                audit_log_path: None,
+                audit_log_max_mb: 10,
+                syslog: None,
+                pending_confirm: self.pending_confirm_view(now_ep),
                 servers: Vec::new(),
             });
         }
@@ -456,8 +1034,18 @@ impl SettingsStore {
             .map_err(|e| format!("Failed reading '{}': {e}", self.config_path.display()))?;
         let raw_val: Value = serde_json::from_str(&raw_text)
             .map_err(|e| format!("Invalid JSON in '{}': {e}", self.config_path.display()))?;
-        let (ctrl, parsed_servers) =
-            parse_config_str_with_env(&raw_text, "servers.json", |_| None, false)?;
+        let (ctrl, parsed_servers) = parse_config_str_with_env(
+            &raw_text,
+            "servers.json",
+            |k| {
+                if k == "UI_PROFILE" {
+                    std::env::var(k).ok()
+                } else {
+                    None
+                }
+            },
+            false,
+        )?;
 
         let raw_servers = raw_val
             .get("servers")
@@ -522,30 +1110,96 @@ impl SettingsStore {
             });
         }
 
+        let active_enterprise_features = ctrl.active_enterprise_features();
         Ok(SettingsView {
             config_path: self.config_path.display().to_string(),
             config_exists: true,
             config_writable: self.writable,
             encryption_at_rest: self.encryption_at_rest(),
+            ui_profile: ctrl.ui_profile.as_str().to_string(),
+            ui_profile_from_env: ctrl.ui_profile_from_env,
+            active_enterprise_features,
             loop_interval_seconds: ctrl.loop_interval_seconds,
             command_timeout_seconds: ctrl.command_timeout_seconds,
             max_runtime_minutes: ctrl.max_runtime_minutes,
             config_watch_seconds: ctrl.config_watch_seconds,
             debug_log_path: ctrl.debug_log_path,
+            audit_log_path: ctrl.audit_log_path,
+            audit_log_max_mb: ctrl.audit_log_max_mb,
+            syslog: ctrl.syslog.as_ref().map(SyslogSettingsDto::from),
+            pending_confirm: self.pending_confirm_view(now_ep),
             servers: views,
         })
     }
 
+    /// Non-destructively update ONLY top-level `ui_profile` in `servers.json`.
+    /// Never disables, drops, or modifies any other field.
+    pub fn set_ui_profile(&self, raw_profile: &str) -> Result<SettingsView, String> {
+        if !self.writable {
+            return Err(
+                "Config directory is mounted read-only; switch Interface Mode locally in the browser"
+                    .to_string(),
+            );
+        }
+        let parsed = UiProfile::parse(raw_profile)?;
+        if std::env::var("UI_PROFILE")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            return Err(
+                "ui_profile is overridden by the UI_PROFILE environment variable".to_string(),
+            );
+        }
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut root = self.load_raw_json()?;
+        root.insert("ui_profile".into(), json!(parsed.as_str()));
+        let candidate = serde_json::to_string_pretty(&Value::Object(root))
+            .map_err(|e| format!("Failed serializing servers.json: {e}"))?;
+        let mk_opt = self.effective_master_key();
+        parse_config_str_with_env(
+            &candidate,
+            "servers.json",
+            |k| {
+                if k == "DMFC_MASTER_KEY" {
+                    mk_opt.clone()
+                } else {
+                    std::env::var(k).ok()
+                }
+            },
+            self.config_path.exists(),
+        )?;
+        atomic_write_file(
+            &self.config_path,
+            format!("{candidate}\n").as_bytes(),
+            0o644,
+        )?;
+        self.read_settings_view()
+    }
+
     /// Add or update a server atomically, enforcing the host-swap credential protection guard.
     pub fn save_server(&self, req: &ServerUpsertRequest) -> Result<SettingsView, String> {
+        self.save_server_with_options(req, "admin", &[])
+    }
+
+    /// Add or update a server with explicit audit actor and baseline reachable hosts for
+    /// optional Commit-Confirmed auto-revert (`req.confirm_timeout_seconds`).
+    pub fn save_server_with_options(
+        &self,
+        req: &ServerUpsertRequest,
+        actor: &str,
+        baseline_reachable_servers: &[String],
+    ) -> Result<SettingsView, String> {
         if !self.writable {
             return Err(
                 "Config directory is mounted read-only; settings cannot be saved".to_string(),
             );
         }
+        let confirm_timeout = Self::validate_confirm_timeout(req.confirm_timeout_seconds)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_no_pending_confirm_locked()?;
 
         let mut root = self.load_raw_json()?;
+        let pre_existing_secrets = collect_managed_secret_paths(&root, &self.secrets_dir());
         let servers_arr = root
             .entry("servers".to_string())
             .or_insert_with(|| Value::Array(Vec::new()))
@@ -555,8 +1209,13 @@ impl SettingsStore {
         let (updated_obj, secret_write, old_secret_to_delete, existing_idx) =
             self.prepare_server_object(servers_arr, req)?;
 
+        let mut created_secrets: Vec<String> = Vec::new();
         if let Some((ref slug, ref pw)) = secret_write {
-            self.write_secret_file(slug, pw)?;
+            let path = self.write_secret_file(slug, pw)?;
+            let path_str = path.display().to_string();
+            if !pre_existing_secrets.contains(&path_str) {
+                created_secrets.push(path_str);
+            }
         }
 
         if let Some(idx) = existing_idx {
@@ -581,7 +1240,6 @@ impl SettingsStore {
             true,
         ) {
             if let Some((ref slug, _)) = secret_write {
-                // Only remove if this was a brand new server creation (avoid wiping existing secret on validation failure).
                 if existing_idx.is_none() {
                     let p = self.secret_file_for_slug(slug);
                     let _ = fs::remove_file(p);
@@ -590,13 +1248,35 @@ impl SettingsStore {
             return Err(err);
         }
 
+        let action_verb = if existing_idx.is_some() {
+            "Updated"
+        } else {
+            "Added"
+        };
+        let summary = format!("{action_verb} server '{}'", req.name.trim());
+        let snap_opt = self.snapshot_current_config_locked(actor, &summary)?;
+
         atomic_write_file(
             &self.config_path,
             format!("{candidate}\n").as_bytes(),
             0o644,
         )?;
 
-        if let Some(old_path) = old_secret_to_delete {
+        if let (Some(timeout_secs), Some(snap)) = (confirm_timeout, snap_opt) {
+            let now_ep = now_epoch_seconds();
+            let pending = PendingConfirmState {
+                rollback_snapshot_id: snap.id,
+                created_at_epoch: now_ep,
+                deadline_epoch: now_ep + timeout_secs as f64,
+                timeout_seconds: timeout_secs,
+                actor: actor.to_string(),
+                summary,
+                deferred_delete_secrets: old_secret_to_delete.into_iter().collect(),
+                created_secrets,
+                baseline_reachable_servers: baseline_reachable_servers.to_vec(),
+            };
+            self.write_pending_confirm_locked(&pending)?;
+        } else if let Some(old_path) = old_secret_to_delete {
             self.remove_managed_secret_if_present(&old_path);
         }
 
@@ -672,12 +1352,24 @@ impl SettingsStore {
 
     /// Delete a server and clean up any managed `.secrets/<slug>` file.
     pub fn delete_server(&self, server_name: &str) -> Result<SettingsView, String> {
+        self.delete_server_with_options(server_name, "admin", None, &[])
+    }
+
+    pub fn delete_server_with_options(
+        &self,
+        server_name: &str,
+        actor: &str,
+        confirm_timeout_seconds: Option<u64>,
+        baseline_reachable_servers: &[String],
+    ) -> Result<SettingsView, String> {
         if !self.writable {
             return Err(
                 "Config directory is mounted read-only; settings cannot be saved".to_string(),
             );
         }
+        let confirm_timeout = Self::validate_confirm_timeout(confirm_timeout_seconds)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_no_pending_confirm_locked()?;
 
         let mut root = self.load_raw_json()?;
         let servers_arr = root
@@ -726,44 +1418,135 @@ impl SettingsStore {
             true,
         )?;
 
+        let summary = format!("Deleted server '{server_name}'");
+        let snap_opt = self.snapshot_current_config_locked(actor, &summary)?;
+
         atomic_write_file(
             &self.config_path,
             format!("{candidate}\n").as_bytes(),
             0o644,
         )?;
-        if let Some(old_path) = old_secret {
+        if let (Some(timeout_secs), Some(snap)) = (confirm_timeout, snap_opt) {
+            let now_ep = now_epoch_seconds();
+            let pending = PendingConfirmState {
+                rollback_snapshot_id: snap.id,
+                created_at_epoch: now_ep,
+                deadline_epoch: now_ep + timeout_secs as f64,
+                timeout_seconds: timeout_secs,
+                actor: actor.to_string(),
+                summary,
+                deferred_delete_secrets: old_secret.into_iter().collect(),
+                created_secrets: Vec::new(),
+                baseline_reachable_servers: baseline_reachable_servers.to_vec(),
+            };
+            self.write_pending_confirm_locked(&pending)?;
+        } else if let Some(old_path) = old_secret {
             self.remove_managed_secret_if_present(&old_path);
         }
         self.read_settings_view()
     }
 
-    /// Update top-level controller settings (`loop_interval_seconds`, timeouts, watch interval).
+    /// Update top-level controller settings (`loop_interval_seconds`, timeouts, watch interval,
+    /// optional `ui_profile`, `audit_log_*`, `syslog`). Strictly non-destructive: omitted
+    /// optional fields never touch existing keys in `servers.json`.
     pub fn save_global_settings(&self, req: &GlobalSettingsUpdate) -> Result<SettingsView, String> {
+        self.save_global_settings_with_options(req, "admin", &[])
+    }
+
+    pub fn save_global_settings_with_options(
+        &self,
+        req: &GlobalSettingsUpdate,
+        actor: &str,
+        baseline_reachable_servers: &[String],
+    ) -> Result<SettingsView, String> {
         if !self.writable {
             return Err(
                 "Config directory is mounted read-only; settings cannot be saved".to_string(),
             );
         }
+        let confirm_timeout = Self::validate_confirm_timeout(req.confirm_timeout_seconds)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_no_pending_confirm_locked()?;
 
         let mut root = self.load_raw_json()?;
+        let mut changed_parts: Vec<&str> = Vec::new();
         if let Some(v) = req.loop_interval_seconds {
             if v < 1 {
                 return Err("loop_interval_seconds must be >= 1".to_string());
             }
             root.insert("loop_interval_seconds".into(), json!(v));
+            changed_parts.push("timing");
         }
         if let Some(v) = req.command_timeout_seconds {
             if v < 1 {
                 return Err("command_timeout_seconds must be >= 1".to_string());
             }
             root.insert("command_timeout_seconds".into(), json!(v));
+            if !changed_parts.contains(&"timing") {
+                changed_parts.push("timing");
+            }
         }
         if let Some(v) = req.max_runtime_minutes {
             root.insert("max_runtime_minutes".into(), json!(v));
+            if !changed_parts.contains(&"timing") {
+                changed_parts.push("timing");
+            }
         }
         if let Some(v) = req.config_watch_seconds {
             root.insert("config_watch_seconds".into(), json!(v));
+            if !changed_parts.contains(&"timing") {
+                changed_parts.push("timing");
+            }
+        }
+        if let Some(ref raw_prof) = req.ui_profile {
+            let parsed = UiProfile::parse(raw_prof)?;
+            root.insert("ui_profile".into(), json!(parsed.as_str()));
+            changed_parts.push("ui_profile");
+        }
+        if let Some(ref raw_audit) = req.audit_log_path {
+            let trimmed = raw_audit.trim();
+            if trimmed.is_empty() {
+                root.remove("audit_log_path");
+            } else {
+                root.insert("audit_log_path".into(), json!(trimmed));
+            }
+            changed_parts.push("audit_log");
+        }
+        if let Some(max_mb) = req.audit_log_max_mb {
+            root.insert("audit_log_max_mb".into(), json!(max_mb));
+            if !changed_parts.contains(&"audit_log") {
+                changed_parts.push("audit_log");
+            }
+        }
+        if let Some(ref sl) = req.syslog {
+            let proto = match sl.protocol.as_deref() {
+                Some(p) => SyslogProtocol::parse(p)?,
+                None => SyslogProtocol::Udp,
+            };
+            let facility = sl.facility.unwrap_or(16);
+            if facility > 23 {
+                return Err(format!("syslog.facility must be 0..23, got {facility}"));
+            }
+            let app_name = sl
+                .app_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("dell-multi-fan-controller");
+            root.insert(
+                "syslog".into(),
+                json!({
+                    "enabled": sl.enabled,
+                    "host": sl.host.trim(),
+                    "port": sl.port,
+                    "protocol": proto.as_str(),
+                    "facility": facility,
+                    "app_name": app_name,
+                    "include_audit": sl.include_audit,
+                    "include_alerts": sl.include_alerts,
+                }),
+            );
+            changed_parts.push("syslog");
         }
 
         let candidate = serde_json::to_string_pretty(&Value::Object(root))
@@ -782,11 +1565,33 @@ impl SettingsStore {
             self.config_path.exists(),
         )?;
 
+        let summary = if changed_parts.is_empty() {
+            "Updated global settings".to_string()
+        } else {
+            format!("Updated global settings ({})", changed_parts.join(", "))
+        };
+        let snap_opt = self.snapshot_current_config_locked(actor, &summary)?;
+
         atomic_write_file(
             &self.config_path,
             format!("{candidate}\n").as_bytes(),
             0o644,
         )?;
+        if let (Some(timeout_secs), Some(snap)) = (confirm_timeout, snap_opt) {
+            let now_ep = now_epoch_seconds();
+            let pending = PendingConfirmState {
+                rollback_snapshot_id: snap.id,
+                created_at_epoch: now_ep,
+                deadline_epoch: now_ep + timeout_secs as f64,
+                timeout_seconds: timeout_secs,
+                actor: actor.to_string(),
+                summary,
+                deferred_delete_secrets: Vec::new(),
+                created_secrets: Vec::new(),
+                baseline_reachable_servers: baseline_reachable_servers.to_vec(),
+            };
+            self.write_pending_confirm_locked(&pending)?;
+        }
         self.read_settings_view()
     }
 
@@ -819,12 +1624,24 @@ impl SettingsStore {
     /// preserving write-only secrets, enforcing Host-Swap protection, and cleaning up orphaned
     /// managed `.secrets/` files for removed servers.
     pub fn save_raw_json(&self, raw_json: &str) -> Result<(SettingsView, String), String> {
+        self.save_raw_json_with_options(raw_json, "admin", None, &[])
+    }
+
+    pub fn save_raw_json_with_options(
+        &self,
+        raw_json: &str,
+        actor: &str,
+        confirm_timeout_seconds: Option<u64>,
+        baseline_reachable_servers: &[String],
+    ) -> Result<(SettingsView, String), String> {
         if !self.writable {
             return Err(
                 "Config directory is mounted read-only; settings cannot be saved".to_string(),
             );
         }
+        let confirm_timeout = Self::validate_confirm_timeout(confirm_timeout_seconds)?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_no_pending_confirm_locked()?;
 
         let existing_root = self.load_raw_json()?;
         let old_managed_secrets = collect_managed_secret_paths(&existing_root, &self.secrets_dir());
@@ -832,14 +1649,36 @@ impl SettingsStore {
         let (candidate, _total_servers, _enabled_servers, new_managed_secrets) =
             self.prepare_and_validate_raw_json(raw_json)?;
 
+        let orphaned: Vec<String> = old_managed_secrets
+            .into_iter()
+            .filter(|old_path| !new_managed_secrets.contains(old_path))
+            .collect();
+
+        let summary = "Saved raw servers.json".to_string();
+        let snap_opt = self.snapshot_current_config_locked(actor, &summary)?;
+
         atomic_write_file(
             &self.config_path,
             format!("{candidate}\n").as_bytes(),
             0o644,
         )?;
 
-        for old_path in old_managed_secrets {
-            if !new_managed_secrets.contains(&old_path) {
+        if let (Some(timeout_secs), Some(snap)) = (confirm_timeout, snap_opt) {
+            let now_ep = now_epoch_seconds();
+            let pending = PendingConfirmState {
+                rollback_snapshot_id: snap.id,
+                created_at_epoch: now_ep,
+                deadline_epoch: now_ep + timeout_secs as f64,
+                timeout_seconds: timeout_secs,
+                actor: actor.to_string(),
+                summary,
+                deferred_delete_secrets: orphaned,
+                created_secrets: Vec::new(),
+                baseline_reachable_servers: baseline_reachable_servers.to_vec(),
+            };
+            self.write_pending_confirm_locked(&pending)?;
+        } else {
+            for old_path in orphaned {
                 self.remove_managed_secret_if_present(&old_path);
             }
         }
@@ -1863,6 +2702,87 @@ fn verify_target_unchanged(
         );
     }
     Ok(())
+}
+
+fn compute_line_diff(before: &str, after: &str) -> Vec<DiffLine> {
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+    let n = a.len();
+    let m = b.len();
+
+    // Guard against huge quadratic DP tables on abnormally large configs.
+    if n.saturating_mul(m) > 2_000_000 {
+        let mut out = Vec::with_capacity(n + m);
+        let b_set: HashSet<&str> = b.iter().copied().collect();
+        let a_set: HashSet<&str> = a.iter().copied().collect();
+        for line in &a {
+            let kind = if b_set.contains(line) { "same" } else { "del" };
+            out.push(DiffLine {
+                kind: kind.to_string(),
+                text: (*line).to_string(),
+            });
+        }
+        for line in &b {
+            if !a_set.contains(line) {
+                out.push(DiffLine {
+                    kind: "add".to_string(),
+                    text: (*line).to_string(),
+                });
+            }
+        }
+        return out;
+    }
+
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            if a[i] == b[j] {
+                dp[i][j] = dp[i + 1][j + 1] + 1;
+            } else {
+                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(DiffLine {
+                kind: "same".to_string(),
+                text: a[i].to_string(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(DiffLine {
+                kind: "del".to_string(),
+                text: a[i].to_string(),
+            });
+            i += 1;
+        } else {
+            out.push(DiffLine {
+                kind: "add".to_string(),
+                text: b[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(DiffLine {
+            kind: "del".to_string(),
+            text: a[i].to_string(),
+        });
+        i += 1;
+    }
+    while j < m {
+        out.push(DiffLine {
+            kind: "add".to_string(),
+            text: b[j].to_string(),
+        });
+        j += 1;
+    }
+    out
 }
 
 fn inspect_raw_password_meta(

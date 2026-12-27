@@ -1,4 +1,5 @@
 pub mod advisor;
+pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod controller;
@@ -11,6 +12,7 @@ pub mod redfish;
 pub mod schedule;
 pub mod settings;
 pub mod summary;
+pub mod syslog;
 pub mod telemetry;
 pub mod web;
 pub mod webhooks;

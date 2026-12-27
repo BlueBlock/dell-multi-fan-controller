@@ -1,3 +1,4 @@
+use crate::audit::{AuditEntry, AuditLogger};
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, constant_time_eq, extract_cookie,
     verify_csrf_and_origin, AuthManager, CSRF_HEADER_NAME, SESSION_COOKIE_NAME,
@@ -5,7 +6,7 @@ use crate::auth::{
 };
 use crate::config::{
     ControlStrategy, ControllerConfig, DebugLogMode, FanBand, HaConfig, IpmiInterface,
-    IpmiPrivilegeLevel, SecretString, ServerConfig,
+    IpmiPrivilegeLevel, SecretString, ServerConfig, UiProfile,
 };
 use crate::controller::log_line;
 use crate::external::ExternalSensorStatus;
@@ -127,6 +128,7 @@ pub struct WebContext {
     pub active_probes: Arc<Mutex<HashMap<usize, ()>>>,
     pub auth: Option<Arc<AuthManager>>,
     pub settings: Option<Arc<SettingsStore>>,
+    pub audit: Option<Arc<AuditLogger>>,
     pub reload_requested: Option<Arc<AtomicBool>>,
     pub reload_wake: Option<Arc<(Mutex<bool>, Condvar)>>,
 }
@@ -152,8 +154,39 @@ impl WebContext {
             active_probes: Arc::new(Mutex::new(HashMap::new())),
             auth: None,
             settings: None,
+            audit: None,
             reload_requested: None,
             reload_wake: None,
+        }
+    }
+
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        client_ip: Option<&str>,
+        action: &str,
+        target: &str,
+        result: &str,
+        detail: &str,
+    ) {
+        if let Some(ref audit) = self.audit {
+            audit.record(
+                actor,
+                client_ip.unwrap_or("local"),
+                action,
+                target,
+                result,
+                detail,
+            );
+        }
+    }
+
+    fn sync_telemetry_from_settings_view(&self, view: &crate::settings::SettingsView) {
+        if let Ok(mut guard) = self.telemetry.write() {
+            guard.ui_profile = view.ui_profile.clone();
+            guard.ui_profile_from_env = view.ui_profile_from_env;
+            guard.active_enterprise_features = view.active_enterprise_features.clone();
+            guard.pending_confirm = view.pending_confirm.clone();
         }
     }
 
@@ -471,6 +504,14 @@ pub fn route_request_full<R: IpmiRunner>(
             if let Some(tok) = extract_cookie(meta.cookie_header, SESSION_COOKIE_NAME) {
                 auth.logout(&tok);
             }
+            ctx.record_audit(
+                "admin",
+                meta.peer_ip,
+                "auth.logout",
+                "session",
+                "ok",
+                "Admin signed out",
+            );
             return HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": false}))
                 .with_header("Set-Cookie", build_clear_session_cookie());
         }
@@ -493,11 +534,20 @@ pub fn route_request_full<R: IpmiRunner>(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let via_ha = auth.is_verified_ha_ingress(meta.peer_ip, meta.ingress_path);
+            let actor = if via_ha { "ha-ingress" } else { "admin" };
             return match auth.setup_admin(setup_token, password, via_ha, now) {
                 Ok(session_tok) => {
                     if let Ok(mut guard) = ctx.telemetry.write() {
                         guard.auth_configured = true;
                     }
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "auth.setup",
+                        "admin",
+                        "ok",
+                        "Initial admin password claimed",
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
                         .with_header(
                             "Set-Cookie",
@@ -505,6 +555,12 @@ pub fn route_request_full<R: IpmiRunner>(
                         )
                 }
                 Err((code, msg)) => {
+                    let res_kind = if code == 401 || code == 403 {
+                        "denied"
+                    } else {
+                        "error"
+                    };
+                    ctx.record_audit(actor, meta.peer_ip, "auth.setup", "admin", res_kind, &msg);
                     HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
                 }
             };
@@ -518,6 +574,14 @@ pub fn route_request_full<R: IpmiRunner>(
             let client_ip = meta.peer_ip.unwrap_or("unknown");
             return match auth.login(client_ip, password, now) {
                 Ok(session_tok) => {
+                    ctx.record_audit(
+                        "admin",
+                        meta.peer_ip,
+                        "auth.login",
+                        "session",
+                        "ok",
+                        "Admin sign-in succeeded",
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
                         .with_header(
                             "Set-Cookie",
@@ -525,6 +589,12 @@ pub fn route_request_full<R: IpmiRunner>(
                         )
                 }
                 Err((code, msg)) => {
+                    let action = if code == 429 {
+                        "auth.rate_limited"
+                    } else {
+                        "auth.login_failed"
+                    };
+                    ctx.record_audit("anonymous", meta.peer_ip, action, "session", "denied", &msg);
                     let mut resp =
                         HttpResponse::json(code, status_text_for(code), &json!({"error": msg}));
                     if code == 429 {
@@ -536,14 +606,23 @@ pub fn route_request_full<R: IpmiRunner>(
         }
 
         if path == "/api/auth/change-password" {
-            let (authorized, _) = is_admin_authorized(ctx, &meta, now);
+            let (authorized, via_ha) = is_admin_authorized(ctx, &meta, now);
             if !authorized {
+                ctx.record_audit(
+                    "anonymous",
+                    meta.peer_ip,
+                    "auth.change_password",
+                    "admin",
+                    "denied",
+                    "Unauthorized password change attempt",
+                );
                 return HttpResponse::json(
                     401,
                     "Unauthorized",
                     &json!({"error": "Admin login required"}),
                 );
             }
+            let actor = if via_ha { "ha-ingress" } else { "admin" };
             let current_pw = parsed
                 .get("current_password")
                 .and_then(Value::as_str)
@@ -554,6 +633,14 @@ pub fn route_request_full<R: IpmiRunner>(
                 .unwrap_or_default();
             return match auth.change_password(current_pw, new_pw, now) {
                 Ok(session_tok) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "auth.change_password",
+                        "admin",
+                        "ok",
+                        "Admin password rotated (prior sessions invalidated)",
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
                         .with_header(
                             "Set-Cookie",
@@ -561,10 +648,61 @@ pub fn route_request_full<R: IpmiRunner>(
                         )
                 }
                 Err((code, msg)) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "auth.change_password",
+                        "admin",
+                        if code == 401 { "denied" } else { "error" },
+                        &msg,
+                    );
                     HttpResponse::json(code, status_text_for(code), &json!({"error": msg}))
                 }
             };
         }
+    }
+
+    // --- Admin-Only Audit Log Endpoint ---
+    if (method == "GET" || method == "HEAD") && path == "/api/audit" {
+        let (authorized, _) = is_admin_authorized(ctx, &meta, now);
+        if !authorized {
+            return HttpResponse::json(
+                401,
+                "Unauthorized",
+                &json!({"error": "Admin authentication required"}),
+            );
+        }
+        let limit = parse_query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(100)
+            .clamp(1, 500);
+        let format = parse_query_param(query, "format").unwrap_or_default();
+        if format.eq_ignore_ascii_case("jsonl") {
+            let body_text = ctx
+                .audit
+                .as_ref()
+                .map(|a| a.export_jsonl(limit))
+                .unwrap_or_default();
+            return HttpResponse::text(200, "OK", "application/x-ndjson; charset=utf-8", body_text)
+                .with_header(
+                    "Content-Disposition",
+                    "attachment; filename=\"audit.jsonl\"",
+                );
+        }
+        let (writable, log_path, entries) = match ctx.audit {
+            Some(ref a) => (a.is_writable(), a.path_display(), a.recent(limit)),
+            None => (false, None, Vec::new()),
+        };
+        return HttpResponse::json(
+            200,
+            "OK",
+            &json!({
+                "ok": true,
+                "writable": writable,
+                "path": log_path,
+                "entries": entries,
+            }),
+        );
     }
 
     // --- Authenticated Settings & Setup Wizard Endpoints ---
@@ -588,7 +726,7 @@ pub fn route_request_full<R: IpmiRunner>(
             }
         }
 
-        let (authorized, _) = is_admin_authorized(ctx, &meta, now);
+        let (authorized, via_ha) = is_admin_authorized(ctx, &meta, now);
         if !authorized {
             return HttpResponse::json(
                 401,
@@ -596,6 +734,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 &json!({"error": "Admin authentication required"}),
             );
         }
+        let actor = if via_ha { "ha-ingress" } else { "admin" };
 
         if (method == "GET" || method == "HEAD") && path == "/api/settings" {
             return match settings.read_settings_view() {
@@ -603,6 +742,34 @@ pub fn route_request_full<R: IpmiRunner>(
                 Err(err) => {
                     HttpResponse::json(500, "Internal Server Error", &json!({"error": err}))
                 }
+            };
+        }
+
+        if (method == "GET" || method == "HEAD") && path == "/api/settings/history" {
+            let snapshots = settings.list_history();
+            let pending = settings.pending_confirm_view(now);
+            return HttpResponse::json(
+                200,
+                "OK",
+                &json!({
+                    "ok": true,
+                    "snapshots": snapshots,
+                    "pending_confirm": pending,
+                }),
+            );
+        }
+
+        if (method == "GET" || method == "HEAD") && path == "/api/settings/history/diff" {
+            let Some(id) = parse_query_param(query, "id").filter(|s| !s.trim().is_empty()) else {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Query parameter 'id' is required"}),
+                );
+            };
+            return match settings.diff_snapshot(&id) {
+                Ok(diff) => HttpResponse::json(200, "OK", &json!({"ok": true, "diff": diff})),
+                Err(err) => HttpResponse::json(404, "Not Found", &json!({"error": err})),
             };
         }
 
@@ -738,6 +905,14 @@ pub fn route_request_full<R: IpmiRunner>(
             ) {
                 Ok(acct) => acct,
                 Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.provision_user",
+                        server_name,
+                        "error",
+                        &err,
+                    );
                     return HttpResponse::json(400, "Bad Request", &json!({"error": err}));
                 }
             };
@@ -746,8 +921,29 @@ pub fn route_request_full<R: IpmiRunner>(
 
             if let Err(err) = settings.store_provisioned_secret(server_name, &provisioned.password)
             {
+                ctx.record_audit(
+                    actor,
+                    meta.peer_ip,
+                    "settings.provision_user",
+                    server_name,
+                    "error",
+                    &err,
+                );
                 return HttpResponse::json(500, "Internal Server Error", &json!({"error": err}));
             }
+            ctx.record_audit(
+                actor,
+                meta.peer_ip,
+                "settings.provision_user",
+                server_name,
+                "ok",
+                &format!(
+                    "Provisioned dedicated user '{}' (slot {}, priv={})",
+                    provisioned.username,
+                    provisioned.slot,
+                    provisioned.privilege_level.as_str()
+                ),
+            );
 
             // Run a read-only hardware probe using the NEW dedicated least-privilege account.
             let dedicated_srv = ServerConfig {
@@ -800,6 +996,153 @@ pub fn route_request_full<R: IpmiRunner>(
             );
         }
 
+        if method == "PUT" && path == "/api/settings/ui-profile" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let raw_prof = parsed
+                .get("ui_profile")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            return match settings.set_ui_profile(raw_prof) {
+                Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.notify_reload();
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.ui_profile",
+                        "ui_profile",
+                        "ok",
+                        &format!("Switched UI profile to '{}'", view.ui_profile),
+                    );
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.ui_profile",
+                        "ui_profile",
+                        "error",
+                        &err,
+                    );
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
+            };
+        }
+
+        if method == "POST" && path == "/api/settings/rollback" {
+            let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::json(
+                        400,
+                        "Bad Request",
+                        &json!({"error": format!("Invalid JSON body: {e}")}),
+                    );
+                }
+            };
+            let id = parsed
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if id.is_empty() {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": "Snapshot 'id' is required"}),
+                );
+            }
+            return match settings.rollback_to_snapshot(id, actor) {
+                Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.notify_reload();
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.rollback",
+                        id,
+                        "ok",
+                        &format!("Rolled back servers.json to snapshot '{id}'"),
+                    );
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => {
+                    ctx.record_audit(actor, meta.peer_ip, "settings.rollback", id, "error", &err);
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
+            };
+        }
+
+        if method == "POST" && path == "/api/settings/confirm" {
+            return match settings.confirm_pending() {
+                Ok((pending, view)) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.confirm",
+                        &pending.rollback_snapshot_id,
+                        "ok",
+                        &format!("Confirmed pending config change: {}", pending.summary),
+                    );
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.confirm",
+                        "pending_confirm",
+                        "error",
+                        &err,
+                    );
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
+            };
+        }
+
+        if method == "POST" && path == "/api/settings/cancel-confirm" {
+            return match settings.revert_pending() {
+                Ok((pending, view)) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
+                    ctx.notify_reload();
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.cancel_confirm",
+                        &pending.rollback_snapshot_id,
+                        "ok",
+                        &format!(
+                            "Operator reverted pending config change: {}",
+                            pending.summary
+                        ),
+                    );
+                    HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
+                }
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.cancel_confirm",
+                        "pending_confirm",
+                        "error",
+                        &err,
+                    );
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
+            };
+        }
+
         if method == "PUT" && path == "/api/settings/server" {
             let req: ServerUpsertRequest = match serde_json::from_str(body.unwrap_or_default()) {
                 Ok(v) => v,
@@ -811,12 +1154,49 @@ pub fn route_request_full<R: IpmiRunner>(
                     );
                 }
             };
-            return match settings.save_server(&req) {
+            let baseline_reachable = ctx
+                .telemetry
+                .read()
+                .map(|g| g.reachable_server_names())
+                .unwrap_or_default();
+            return match settings.save_server_with_options(&req, actor, &baseline_reachable) {
                 Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
+                    let detail = match req.confirm_timeout_seconds {
+                        Some(secs) => format!(
+                            "Saved server '{}' (commit-confirmed {}s)",
+                            req.name.trim(),
+                            secs
+                        ),
+                        None => format!("Saved server '{}'", req.name.trim()),
+                    };
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.server_save",
+                        req.name.trim(),
+                        "ok",
+                        &detail,
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
-                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.server_save",
+                        req.name.trim(),
+                        "error",
+                        &err,
+                    );
+                    let code = if err.contains("currently pending") {
+                        409
+                    } else {
+                        400
+                    };
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": err}))
+                }
             };
         }
 
@@ -836,6 +1216,9 @@ pub fn route_request_full<R: IpmiRunner>(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or_default();
+            let confirm_timeout = parsed
+                .get("confirm_timeout_seconds")
+                .and_then(Value::as_u64);
             if name.is_empty() {
                 return HttpResponse::json(
                     400,
@@ -843,12 +1226,46 @@ pub fn route_request_full<R: IpmiRunner>(
                     &json!({"error": "Server 'name' is required"}),
                 );
             }
-            return match settings.delete_server(name) {
+            let baseline_reachable = ctx
+                .telemetry
+                .read()
+                .map(|g| g.reachable_server_names())
+                .unwrap_or_default();
+            return match settings.delete_server_with_options(
+                name,
+                actor,
+                confirm_timeout,
+                &baseline_reachable,
+            ) {
                 Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.server_delete",
+                        name,
+                        "ok",
+                        &format!("Deleted server '{name}'"),
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
-                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.server_delete",
+                        name,
+                        "error",
+                        &err,
+                    );
+                    let code = if err.contains("currently pending") {
+                        409
+                    } else {
+                        400
+                    };
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": err}))
+                }
             };
         }
 
@@ -905,16 +1322,57 @@ pub fn route_request_full<R: IpmiRunner>(
                 .get("raw_json")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            return match settings.save_raw_json(raw_json) {
+            let confirm_timeout = parsed
+                .get("confirm_timeout_seconds")
+                .and_then(Value::as_u64);
+            let baseline_reachable = ctx
+                .telemetry
+                .read()
+                .map(|g| g.reachable_server_names())
+                .unwrap_or_default();
+            return match settings.save_raw_json_with_options(
+                raw_json,
+                actor,
+                confirm_timeout,
+                &baseline_reachable,
+            ) {
                 Ok((view, redacted)) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
+                    let detail = match confirm_timeout {
+                        Some(secs) => format!("Saved raw servers.json (commit-confirmed {secs}s)"),
+                        None => "Saved raw servers.json".to_string(),
+                    };
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.raw_save",
+                        "servers.json",
+                        "ok",
+                        &detail,
+                    );
                     HttpResponse::json(
                         200,
                         "OK",
                         &json!({"ok": true, "settings": view, "raw_json": redacted}),
                     )
                 }
-                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.raw_save",
+                        "servers.json",
+                        "error",
+                        &err,
+                    );
+                    let code = if err.contains("currently pending") {
+                        409
+                    } else {
+                        400
+                    };
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": err}))
+                }
             };
         }
 
@@ -929,12 +1387,50 @@ pub fn route_request_full<R: IpmiRunner>(
                     );
                 }
             };
-            return match settings.save_global_settings(&req) {
+            let baseline_reachable = ctx
+                .telemetry
+                .read()
+                .map(|g| g.reachable_server_names())
+                .unwrap_or_default();
+            return match settings.save_global_settings_with_options(
+                &req,
+                actor,
+                &baseline_reachable,
+            ) {
                 Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
+                    let action = if req.ui_profile.is_some()
+                        && req.loop_interval_seconds.is_none()
+                        && req.syslog.is_none()
+                    {
+                        "settings.ui_profile"
+                    } else {
+                        "settings.global_save"
+                    };
+                    let detail = match req.confirm_timeout_seconds {
+                        Some(secs) => format!("Saved global settings (commit-confirmed {secs}s)"),
+                        None => "Saved global settings".to_string(),
+                    };
+                    ctx.record_audit(actor, meta.peer_ip, action, "global", "ok", &detail);
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
-                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.global_save",
+                        "global",
+                        "error",
+                        &err,
+                    );
+                    let code = if err.contains("currently pending") {
+                        409
+                    } else {
+                        400
+                    };
+                    HttpResponse::json(code, status_text_for(code), &json!({"error": err}))
+                }
             };
         }
 
@@ -951,10 +1447,32 @@ pub fn route_request_full<R: IpmiRunner>(
             };
             return match settings.save_wizard_config(&req) {
                 Ok(view) => {
+                    ctx.sync_telemetry_from_settings_view(&view);
                     ctx.notify_reload();
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.wizard_complete",
+                        "servers.json",
+                        "ok",
+                        &format!(
+                            "Completed First-Run Setup Wizard ({} server(s))",
+                            view.servers.len()
+                        ),
+                    );
                     HttpResponse::json(200, "OK", &json!({"ok": true, "settings": view}))
                 }
-                Err(err) => HttpResponse::json(400, "Bad Request", &json!({"error": err})),
+                Err(err) => {
+                    ctx.record_audit(
+                        actor,
+                        meta.peer_ip,
+                        "settings.wizard_complete",
+                        "servers.json",
+                        "error",
+                        &err,
+                    );
+                    HttpResponse::json(400, "Bad Request", &json!({"error": err}))
+                }
             };
         }
 
@@ -980,6 +1498,14 @@ pub fn route_request_full<R: IpmiRunner>(
         if provided.is_empty()
             || !constant_time_eq(provided.as_bytes(), expected_token.expose().as_bytes())
         {
+            ctx.record_audit(
+                "anonymous",
+                meta.peer_ip,
+                "override.set",
+                "override",
+                "denied",
+                "Invalid or missing Bearer token",
+            );
             return HttpResponse::json(
                 401,
                 "Unauthorized",
@@ -1013,6 +1539,11 @@ pub fn route_request_full<R: IpmiRunner>(
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or_default();
+        let reason_note = parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let ttl_minutes = parsed
             .get("ttl_minutes")
             .and_then(Value::as_u64)
@@ -1061,6 +1592,41 @@ pub fn route_request_full<R: IpmiRunner>(
             } else {
                 mode.as_label()
             };
+            let ov_action = if mode == OverrideMode::Normal {
+                "override.clear"
+            } else {
+                "override.set"
+            };
+            let ov_detail = match reason_note {
+                Some(r) => format!(
+                    "Fleet override '{}' ({} server(s), ttl={}m, reason={r})",
+                    fleet_label,
+                    applied_names.len(),
+                    if mode == OverrideMode::Normal {
+                        0
+                    } else {
+                        ttl_minutes
+                    }
+                ),
+                None => format!(
+                    "Fleet override '{}' ({} server(s), ttl={}m)",
+                    fleet_label,
+                    applied_names.len(),
+                    if mode == OverrideMode::Normal {
+                        0
+                    } else {
+                        ttl_minutes
+                    }
+                ),
+            };
+            ctx.record_audit(
+                "bearer-token",
+                meta.peer_ip,
+                ov_action,
+                "*",
+                "ok",
+                &ov_detail,
+            );
             return HttpResponse::json(
                 200,
                 "OK",
@@ -1098,13 +1664,47 @@ pub fn route_request_full<R: IpmiRunner>(
             now,
             "web-ui",
         );
+        let label = mode.as_label_for_vendor(target_srv.bmc_vendor);
+        let ov_action = if mode == OverrideMode::Normal {
+            "override.clear"
+        } else {
+            "override.set"
+        };
+        let ov_detail = match reason_note {
+            Some(r) => format!(
+                "Override '{}' (ttl={}m, reason={r})",
+                label,
+                if mode == OverrideMode::Normal {
+                    0
+                } else {
+                    ttl_minutes
+                }
+            ),
+            None => format!(
+                "Override '{}' (ttl={}m)",
+                label,
+                if mode == OverrideMode::Normal {
+                    0
+                } else {
+                    ttl_minutes
+                }
+            ),
+        };
+        ctx.record_audit(
+            "bearer-token",
+            meta.peer_ip,
+            ov_action,
+            &target_srv.name,
+            "ok",
+            &ov_detail,
+        );
         return HttpResponse::json(
             200,
             "OK",
             &json!({
                 "ok": true,
                 "server": target_srv.name,
-                "profile": mode.as_label_for_vendor(target_srv.bmc_vendor),
+                "profile": label,
                 "ttl_minutes": if mode == OverrideMode::Normal { 0 } else { ttl_minutes },
             }),
         );
@@ -1139,6 +1739,12 @@ pub fn route_request_full<R: IpmiRunner>(
             )
         }
         "/api/status" => {
+            if let Some(ref settings) = ctx.settings {
+                let pending = settings.pending_confirm_view(now);
+                if let Ok(mut guard) = ctx.telemetry.write() {
+                    guard.pending_confirm = pending;
+                }
+            }
             let guard = ctx.telemetry.read().unwrap_or_else(|e| e.into_inner());
             HttpResponse::json(200, "OK", &guard.status_json(now))
         }
@@ -1420,6 +2026,10 @@ pub fn spawn_web_server(
 
 /// Build realistic RFC 5737 simulated servers + 6h history for `--demo-ui` preview/development mode.
 pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetryState) {
+    let env_ui_profile = std::env::var("UI_PROFILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| UiProfile::parse(&v).ok());
     let ctrl = ControllerConfig {
         loop_interval_seconds: 5,
         command_timeout_seconds: 20,
@@ -1428,6 +2038,10 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         debug_log_max_mb: 10,
         debug_log_max_files: 3,
         debug_log_mode: DebugLogMode::All,
+        audit_log_path: None,
+        audit_log_max_mb: 10,
+        ui_profile: env_ui_profile.unwrap_or(UiProfile::Standard),
+        ui_profile_from_env: env_ui_profile.is_some(),
         web_ui_enabled: true,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         web_ui_control_token: None,
@@ -1435,6 +2049,7 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         config_watch_seconds: 0,
         mqtt: None,
         ha: HaConfig::default(),
+        syslog: None,
         webhooks: Vec::new(),
     };
 
@@ -1687,6 +2302,49 @@ pub fn build_demo_fixture() -> (ControllerConfig, Vec<ServerConfig>, TelemetrySt
         state.refresh_curve_advice(srv);
     }
     (ctrl, servers, state)
+}
+
+/// Build a pre-seeded in-memory audit logger with sanitized RFC 5737 demo entries for `--demo-ui`.
+pub fn build_demo_audit_logger() -> Arc<AuditLogger> {
+    let logger = Arc::new(AuditLogger::in_memory());
+    let samples = [
+        (
+            "admin",
+            "192.0.2.50",
+            "auth.login",
+            "session",
+            "ok",
+            "Admin sign-in succeeded (demo fixture)",
+        ),
+        (
+            "admin",
+            "192.0.2.50",
+            "settings.server_save",
+            "compute-1u-01",
+            "ok",
+            "Saved server 'compute-1u-01' (commit-confirmed 120s)",
+        ),
+        (
+            "admin",
+            "192.0.2.50",
+            "settings.confirm",
+            "20261226-190000-0001-a1b2",
+            "ok",
+            "Confirmed pending config change: Updated server 'compute-1u-01'",
+        ),
+    ];
+    for (actor, ip, action, target, result, detail) in samples {
+        logger.record_entry(AuditEntry {
+            ts: crate::controller::timestamp_rfc3339_now(),
+            actor: actor.to_string(),
+            client_ip: ip.to_string(),
+            action: action.to_string(),
+            target: target.to_string(),
+            result: result.to_string(),
+            detail: detail.to_string(),
+        });
+    }
+    logger
 }
 
 pub fn tick_demo_state(state: &mut TelemetryState, tick: u64) {

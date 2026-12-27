@@ -5049,6 +5049,10 @@ fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
         debug_log_max_mb: 10,
         debug_log_max_files: 3,
         debug_log_mode: DebugLogMode::Changes,
+        audit_log_path: None,
+        audit_log_max_mb: 10,
+        ui_profile: dell_multi_fan_controller::config::UiProfile::Standard,
+        ui_profile_from_env: false,
         web_ui_enabled: false,
         web_ui_bind: "127.0.0.1:8080".to_string(),
         web_ui_control_token: None,
@@ -5056,6 +5060,7 @@ fn test_idrac_reachability_and_chassis_power_states_end_to_end() {
         config_watch_seconds: 0,
         mqtt: None,
         ha: HaConfig::default(),
+        syslog: None,
         webhooks: Vec::new(),
     };
     let mut tel = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
@@ -6576,6 +6581,7 @@ fn supermicro_settings_test_preserves_existing_vendor_and_zones() {
         auto_damp_hunting: None,
         disable_pcie_response: Some(false),
         fan_curve: None,
+        confirm_timeout_seconds: None,
     };
     let view = store.save_server(&upsert).unwrap();
     let saved = &view.servers[0];
@@ -8523,4 +8529,798 @@ fn summary_reports_power_by_fan_duty_correlation() {
     assert!(md.contains("15%: 142W (n=2)"), "missing low bucket:\n{md}");
     assert!(md.contains("45%: 192W (n=2)"), "missing high bucket:\n{md}");
     assert!(md.contains("+50W low->high"), "missing delta:\n{md}");
+}
+
+// =========================================================================
+// Wave A Enterprise Roadmap Tests (ui_profile, History/Diff/Rollback,
+// Commit-Confirmed, Audit Log, RFC 5424 Syslog, Auto-Resolving Webhooks)
+// =========================================================================
+
+#[test]
+fn ui_profile_round_trip_preserves_enterprise_syslog_across_standard_saves() {
+    use dell_multi_fan_controller::config::{parse_config_str_with_env, SyslogProtocol, UiProfile};
+    use dell_multi_fan_controller::settings::{GlobalSettingsUpdate, SyslogSettingsInput};
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let initial = json!({
+        "loop_interval_seconds": 30,
+        "command_timeout_seconds": 20,
+        "ui_profile": "enterprise",
+        "servers": [{
+            "name": "r630-prod",
+            "enabled": true,
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "initial-password",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    let store = SettingsStore::new(cfg_path.clone(), true);
+
+    // 1. Configure Syslog while in enterprise mode.
+    let view_ent = store
+        .save_global_settings(&GlobalSettingsUpdate {
+            loop_interval_seconds: None,
+            command_timeout_seconds: None,
+            max_runtime_minutes: None,
+            config_watch_seconds: None,
+            ui_profile: Some("enterprise".to_string()),
+            audit_log_path: None,
+            audit_log_max_mb: None,
+            syslog: Some(SyslogSettingsInput {
+                enabled: true,
+                host: "198.51.100.10".to_string(),
+                port: 514,
+                protocol: Some("tcp".to_string()),
+                facility: Some(16),
+                app_name: Some("dmfc-edge".to_string()),
+                include_audit: true,
+                include_alerts: true,
+            }),
+            confirm_timeout_seconds: None,
+        })
+        .unwrap();
+    assert_eq!(view_ent.ui_profile, "enterprise");
+    assert!(view_ent
+        .active_enterprise_features
+        .contains(&"Syslog".to_string()));
+    assert_eq!(
+        view_ent.syslog.as_ref().map(|s| s.host.as_str()),
+        Some("198.51.100.10")
+    );
+
+    // 2. Switch UI profile back to `standard` (non-destructive).
+    let view_std = store.set_ui_profile("standard").unwrap();
+    assert_eq!(view_std.ui_profile, "standard");
+    assert!(view_std
+        .active_enterprise_features
+        .contains(&"Syslog".to_string()));
+    assert!(view_std.syslog.as_ref().is_some_and(|s| s.enabled));
+
+    // 3. Save global timing AND server settings while in `standard` mode (no syslog field sent).
+    let view_after_global = store
+        .save_global_settings(&GlobalSettingsUpdate {
+            loop_interval_seconds: Some(45),
+            command_timeout_seconds: Some(25),
+            max_runtime_minutes: None,
+            config_watch_seconds: Some(10),
+            ui_profile: None,
+            audit_log_path: None,
+            audit_log_max_mb: None,
+            syslog: None,
+            confirm_timeout_seconds: None,
+        })
+        .unwrap();
+    assert_eq!(view_after_global.ui_profile, "standard");
+    assert_eq!(view_after_global.loop_interval_seconds, 45);
+    assert!(view_after_global.syslog.as_ref().is_some_and(|s| {
+        s.enabled && s.host == "198.51.100.10" && s.port == 514 && s.protocol == "tcp"
+    }));
+    assert!(view_after_global
+        .active_enterprise_features
+        .contains(&"Syslog".to_string()));
+
+    let upsert = ServerUpsertRequest {
+        original_name: Some("r630-prod".to_string()),
+        name: "r630-prod".to_string(),
+        enabled: true,
+        monitor_only: false,
+        bmc_vendor: Some("dell".to_string()),
+        supermicro_zones: None,
+        supermicro_auto_mode: None,
+        inlet_sensor: None,
+        exhaust_sensor: None,
+        preset: None,
+        ipmi_interface: Some("lanplus".to_string()),
+        idrac_host: "192.0.2.10".to_string(),
+        idrac_username: "root".to_string(),
+        ipmi_port: None,
+        ipmi_cipher_suite: None,
+        ipmi_privilege_level: None,
+        ipmi_batch_mode: None,
+        password_mode: Some("keep".to_string()),
+        password: None,
+        idrac_password_env: None,
+        emergency_threshold_c: Some(76),
+        hysteresis_down_c: None,
+        min_step_hold_seconds: None,
+        force_static_mode: Some(true),
+        shutdown_fan_pct: None,
+        max_fan_rpm_guard: None,
+        poll_power_watts: None,
+        detect_failed_fans: None,
+        auto_damp_hunting: None,
+        disable_pcie_response: None,
+        fan_curve: None,
+        confirm_timeout_seconds: None,
+    };
+    let view_after_srv = store.save_server(&upsert).unwrap();
+    assert_eq!(view_after_srv.servers[0].emergency_threshold_c, 76);
+    assert!(view_after_srv.syslog.as_ref().is_some_and(|s| s.enabled));
+
+    // 4. Verify parsed config + UI_PROFILE env override + TelemetryState /api/status exposure.
+    let disk_raw = fs::read_to_string(&cfg_path).unwrap();
+    let (ctrl_file, srvs) =
+        parse_config_str_with_env(&disk_raw, "servers.json", |_| None, true).unwrap();
+    assert_eq!(ctrl_file.ui_profile, UiProfile::Standard);
+    assert!(!ctrl_file.ui_profile_from_env);
+    assert_eq!(
+        ctrl_file.syslog.as_ref().map(|s| s.protocol),
+        Some(SyslogProtocol::Tcp)
+    );
+    assert_eq!(
+        ctrl_file.active_enterprise_features(),
+        vec!["Syslog".to_string()]
+    );
+
+    let (ctrl_env, _) = parse_config_str_with_env(
+        &disk_raw,
+        "servers.json",
+        |k| (k == "UI_PROFILE").then(|| "enterprise".to_string()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(ctrl_env.ui_profile, UiProfile::Enterprise);
+    assert!(ctrl_env.ui_profile_from_env);
+
+    let tel = TelemetryState::new(&ctrl_file, &srvs, 1000.0, false);
+    let status = tel.status_json(1010.0);
+    assert_eq!(status["ui_profile"], "standard");
+    assert_eq!(status["ui_profile_from_env"], false);
+    assert_eq!(status["active_enterprise_features"], json!(["Syslog"]));
+}
+
+#[test]
+fn config_history_retention_cap_redacted_diff_and_rollback() {
+    use dell_multi_fan_controller::settings::{
+        GlobalSettingsUpdate, MAX_HISTORY_SNAPSHOTS, REDACTED_SECRET_SENTINEL,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let initial = json!({
+        "loop_interval_seconds": 30,
+        "servers": [{
+            "name": "r730-core",
+            "enabled": true,
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "UltraSecretInlinePassword!",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    let store = SettingsStore::new(cfg_path.clone(), true);
+
+    // Perform 30 saves — verify .history/ retains at most 25 snapshots and never copies .secrets/.
+    for step in 1..=30u64 {
+        store
+            .save_global_settings(&GlobalSettingsUpdate {
+                loop_interval_seconds: Some(30 + step),
+                command_timeout_seconds: None,
+                max_runtime_minutes: None,
+                config_watch_seconds: None,
+                ui_profile: None,
+                audit_log_path: None,
+                audit_log_max_mb: None,
+                syslog: None,
+                confirm_timeout_seconds: None,
+            })
+            .unwrap();
+    }
+
+    let history = store.list_history();
+    assert_eq!(
+        history.len(),
+        MAX_HISTORY_SNAPSHOTS,
+        "history must be capped at {MAX_HISTORY_SNAPSHOTS}"
+    );
+    assert!(
+        !store.history_dir().join(".secrets").exists(),
+        ".history/ must never copy .secrets/"
+    );
+
+    // Redacted diff against the most recent snapshot must NEVER leak inline passwords.
+    let newest_snap = &history[0];
+    let diff = store.diff_snapshot(&newest_snap.id).unwrap();
+    assert!(!diff.identical);
+    assert!(diff.added_lines >= 1 && diff.removed_lines >= 1);
+    let combined: String = diff
+        .diff_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !combined.contains("UltraSecretInlinePassword!"),
+        "diff must redact inline password"
+    );
+    assert!(combined.contains(REDACTED_SECRET_SENTINEL));
+
+    // Roll back to the newest pre-save snapshot (loop_interval_seconds = 59).
+    let rolled = store
+        .rollback_to_snapshot(&newest_snap.id, "admin")
+        .unwrap();
+    assert_eq!(rolled.loop_interval_seconds, 59);
+}
+
+#[test]
+fn commit_confirmed_defers_secret_cleanup_and_auto_reverts_on_crash_or_triggers() {
+    use dell_multi_fan_controller::config::load_config_with_env;
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let store = SettingsStore::with_master_key(cfg_path.clone(), true, None);
+
+    // Seed two servers with managed write-only .secrets/ files.
+    let make_upsert = |name: &str, host: &str, pw: &str| ServerUpsertRequest {
+        original_name: None,
+        name: name.to_string(),
+        enabled: true,
+        monitor_only: false,
+        bmc_vendor: Some("dell".to_string()),
+        supermicro_zones: None,
+        supermicro_auto_mode: None,
+        inlet_sensor: None,
+        exhaust_sensor: None,
+        preset: Some("balanced-1u".to_string()),
+        ipmi_interface: Some("lanplus".to_string()),
+        idrac_host: host.to_string(),
+        idrac_username: "dmfc-fanctrl".to_string(),
+        ipmi_port: None,
+        ipmi_cipher_suite: None,
+        ipmi_privilege_level: None,
+        ipmi_batch_mode: None,
+        password_mode: Some("secret_file".to_string()),
+        password: Some(pw.to_string()),
+        idrac_password_env: None,
+        emergency_threshold_c: Some(74),
+        hysteresis_down_c: None,
+        min_step_hold_seconds: None,
+        force_static_mode: Some(true),
+        shutdown_fan_pct: None,
+        max_fan_rpm_guard: None,
+        poll_power_watts: None,
+        detect_failed_fans: None,
+        auto_damp_hunting: None,
+        disable_pcie_response: None,
+        fan_curve: None,
+        confirm_timeout_seconds: None,
+    };
+    store
+        .save_server(&make_upsert("r630-alpha", "192.0.2.10", "AlphaSecret#1"))
+        .unwrap();
+    store
+        .save_server(&make_upsert("r630-beta", "192.0.2.11", "BetaSecret#2"))
+        .unwrap();
+
+    let beta_secret_path = dir.path().join(".secrets").join("r630-beta");
+    assert!(beta_secret_path.is_file());
+
+    // 1. Delete r630-beta WITH Commit-Confirmed (120s).
+    let view_pending = store
+        .delete_server_with_options(
+            "r630-beta",
+            "admin",
+            Some(120),
+            &["r630-alpha".to_string(), "r630-beta".to_string()],
+        )
+        .unwrap();
+    assert_eq!(view_pending.servers.len(), 1);
+    assert!(view_pending.pending_confirm.is_some());
+    assert!(
+        beta_secret_path.is_file(),
+        "managed .secrets/r630-beta MUST be preserved until confirmation succeeds"
+    );
+
+    // Overlapping save while pending is rejected.
+    let overlap_err = store
+        .delete_server_with_options("r630-alpha", "admin", None, &[])
+        .unwrap_err();
+    assert!(overlap_err.contains("currently pending"));
+
+    // 2. Verify runtime auto-revert triggers (healthy=None, 1 error=None, 2 errors=Some, emergency=Some, expired=Some).
+    let pending = store.pending_confirm_state().unwrap();
+    let mid_epoch = pending.created_at_epoch + 10.0;
+    assert_eq!(
+        store.check_pending_confirm_triggers(mid_epoch, &[("r630-alpha".into(), false, 0)]),
+        None
+    );
+    assert_eq!(
+        store.check_pending_confirm_triggers(mid_epoch, &[("r630-alpha".into(), false, 1)]),
+        None
+    );
+    assert_eq!(
+        store.check_pending_confirm_triggers(mid_epoch, &[("r630-alpha".into(), false, 2)]),
+        Some("host-unreachable:r630-alpha".to_string())
+    );
+    assert_eq!(
+        store.check_pending_confirm_triggers(mid_epoch, &[("r630-alpha".into(), true, 0)]),
+        Some("host-thermal-emergency:r630-alpha".to_string())
+    );
+    assert_eq!(
+        store.check_pending_confirm_triggers(pending.deadline_epoch + 1.0, &[]),
+        Some("confirm-timeout-expired".to_string())
+    );
+
+    // 3. Simulate container crash/restart before confirmation: fresh SettingsStore auto-reverts cleanly!
+    let restarted_store = SettingsStore::with_master_key(cfg_path.clone(), true, None);
+    let recovered = restarted_store
+        .check_startup_pending_confirm()
+        .unwrap()
+        .expect("startup must detect unconfirmed .pending_confirm.json");
+    assert!(recovered.summary.contains("r630-beta"));
+    assert!(restarted_store.pending_confirm_state().is_none());
+    assert!(
+        beta_secret_path.is_file(),
+        "reverted config must still have its .secrets/r630-beta file intact"
+    );
+    let (_ctrl, restored_servers) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    assert_eq!(restored_servers.len(), 2);
+    assert_eq!(restored_servers[1].idrac_password.expose(), "BetaSecret#2");
+
+    // 4. Now repeat with explicit Confirm -> deferred secret deletion executes cleanly!
+    restarted_store
+        .delete_server_with_options("r630-beta", "admin", Some(120), &[])
+        .unwrap();
+    assert!(beta_secret_path.is_file());
+    let (_confirmed, after_confirm) = restarted_store.confirm_pending().unwrap();
+    assert!(after_confirm.pending_confirm.is_none());
+    assert_eq!(after_confirm.servers.len(), 1);
+    assert!(
+        !beta_secret_path.exists(),
+        "orphaned .secrets/r630-beta must be deleted once Commit-Confirmed is confirmed"
+    );
+}
+
+#[test]
+fn audit_logger_rotates_redacts_secrets_and_degrades_gracefully_when_unwritable() {
+    use dell_multi_fan_controller::audit::{AuditLogger, AUDIT_RING_CAPACITY};
+
+    let dir = TempDir::new().unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let logger = AuditLogger::with_max_files(Some(audit_path.clone()), 400, 3);
+
+    let entry = logger.record(
+        "admin",
+        "192.0.2.50",
+        "auth.login",
+        "session",
+        "ok",
+        "password=TopSecret123 Bearer my-secret-tok dmfc-setup-abcd1234",
+    );
+    assert!(!entry.detail.contains("TopSecret123"));
+    assert!(!entry.detail.contains("my-secret-tok"));
+    assert!(!entry.detail.contains("dmfc-setup-abcd1234"));
+    assert!(entry.detail.contains("[REDACTED]"));
+    assert!(logger.is_writable());
+
+    // Trigger rotation by writing several entries past 400 bytes.
+    for i in 0..10 {
+        logger.record(
+            "admin",
+            "192.0.2.50",
+            "settings.global_save",
+            "global",
+            "ok",
+            &format!("Saved iteration {i} with loop interval update"),
+        );
+    }
+    assert!(
+        rotated_log_path(&audit_path, 1).is_file(),
+        "audit.jsonl.1 backup must exist after rotation"
+    );
+
+    // Graceful degradation when target path is unwritable (point path at a directory).
+    let bad_path = dir.path().join("unwritable-dir");
+    fs::create_dir_all(&bad_path).unwrap();
+    let fallback_logger = AuditLogger::new(Some(bad_path), 1024 * 1024);
+    for i in 0..(AUDIT_RING_CAPACITY + 25) {
+        fallback_logger.record(
+            "admin",
+            "192.0.2.51",
+            "settings.raw_save",
+            "servers.json",
+            "ok",
+            &format!("entry #{i}"),
+        );
+    }
+    assert!(!fallback_logger.is_writable());
+    let recent = fallback_logger.recent(500);
+    assert_eq!(recent.len(), AUDIT_RING_CAPACITY);
+    assert!(recent[0]
+        .detail
+        .contains(&format!("entry #{}", AUDIT_RING_CAPACITY + 24)));
+}
+
+#[test]
+fn syslog_rfc5424_framing_udp_tcp_delivery_and_failure_warning() {
+    use dell_multi_fan_controller::audit::AuditEntry;
+    use dell_multi_fan_controller::config::{SyslogConfig, SyslogProtocol};
+    use dell_multi_fan_controller::syslog::{
+        format_rfc5424_alert, format_rfc5424_audit, send_syslog_frame, SyslogHealth,
+    };
+    use std::net::{TcpListener, UdpSocket};
+
+    let udp_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_sock
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let udp_port = udp_sock.local_addr().unwrap().port();
+
+    let udp_cfg = SyslogConfig {
+        enabled: true,
+        host: "127.0.0.1".to_string(),
+        port: udp_port,
+        protocol: SyslogProtocol::Udp,
+        facility: 16, // local0
+        app_name: "dell-multi-fan-controller".to_string(),
+        include_audit: true,
+        include_alerts: true,
+    };
+
+    let audit_entry = AuditEntry {
+        ts: "2026-12-26T20:00:00Z".to_string(),
+        actor: "admin".to_string(),
+        client_ip: "192.0.2.50".to_string(),
+        action: "settings.rollback".to_string(),
+        target: "snap-01".to_string(),
+        result: "ok".to_string(),
+        detail: "Rolled back [test] \"quoted\"".to_string(),
+    };
+    let udp_frame = format_rfc5424_audit(&udp_cfg, &audit_entry, "dmfc-node1");
+    // PRI = 16*8 + 6 (Informational) = 134
+    assert!(
+        udp_frame.starts_with("<134>1 2026-12-26T20:00:00Z dmfc-node1 dell-multi-fan-controller ")
+    );
+    assert!(udp_frame.contains("[dmfc@32473 kind=\"audit\" actor=\"admin\""));
+    send_syslog_frame(&udp_cfg, &udp_frame).unwrap();
+
+    let mut udp_buf = [0u8; 2048];
+    let (n, _) = udp_sock.recv_from(&mut udp_buf).unwrap();
+    let received_udp = String::from_utf8_lossy(&udp_buf[..n]);
+    assert_eq!(received_udp, udp_frame);
+
+    // TCP RFC 5424 delivery.
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let tcp_cfg = SyslogConfig {
+        protocol: SyslogProtocol::Tcp,
+        port: tcp_port,
+        ..udp_cfg
+    };
+    let alert_event = AlertEvent {
+        event_key: "thermal-emergency".to_string(),
+        level: "crit".to_string(),
+        server: "r730-core".to_string(),
+        title: "[r730-core] Thermal Emergency".to_string(),
+        message: "CPU reached 76C".to_string(),
+        bypass_cooldown: false,
+    };
+    let tcp_frame = format_rfc5424_alert(&tcp_cfg, &alert_event, "dmfc-node1");
+    // PRI = 16*8 + 2 (Critical) = 130
+    assert!(tcp_frame.starts_with("<130>1 "));
+    assert!(tcp_frame.contains("[dmfc@32473 kind=\"alert\" server=\"r730-core\" event=\"thermal-emergency\" level=\"crit\"]"));
+
+    let reader_handle = std::thread::spawn(move || {
+        let (mut stream, _) = tcp_listener.accept().unwrap();
+        let mut s = String::new();
+        stream.read_to_string(&mut s).unwrap();
+        s
+    });
+    send_syslog_frame(&tcp_cfg, &tcp_frame).unwrap();
+    let received_tcp = reader_handle.join().unwrap();
+    assert_eq!(received_tcp, format!("{tcp_frame}\n"));
+
+    // Sustained delivery failure dashboard warning threshold.
+    let mut health = SyslogHealth {
+        enabled: true,
+        consecutive_failures: 2,
+        last_error: Some("connection refused".to_string()),
+        ..SyslogHealth::default()
+    };
+    assert!(health.dashboard_warning().is_none());
+    health.consecutive_failures = 3;
+    assert!(health
+        .dashboard_warning()
+        .is_some_and(|w| w.contains("3 consecutive errors")));
+}
+
+#[test]
+fn auto_resolving_incident_webhooks_pagerduty_opsgenie_and_alertmanager() {
+    use dell_multi_fan_controller::webhooks::{
+        build_curl_stdin_config_for_url, resolve_webhook_target_url,
+    };
+
+    let trigger_ev = AlertEvent {
+        event_key: "thermal-emergency".to_string(),
+        level: "crit".to_string(),
+        server: "r630-prod".to_string(),
+        title: "[r630-prod] Thermal Emergency".to_string(),
+        message: "CPU reached 76C".to_string(),
+        bypass_cooldown: false,
+    };
+    let resolve_ev = AlertEvent {
+        event_key: "thermal-emergency".to_string(),
+        level: "info".to_string(),
+        server: "r630-prod".to_string(),
+        title: "[r630-prod] Thermal Emergency Cleared".to_string(),
+        message: "CPU cooled to 58C".to_string(),
+        bypass_cooldown: true,
+    };
+
+    // 1. PagerDuty Events API v2: trigger + resolve with identical stable dedup_key.
+    let pd_cfg = WebhookConfig {
+        name: "pd".to_string(),
+        enabled: true,
+        url: "https://events.pagerduty.com/v2/enqueue".to_string(),
+        format: WebhookFormat::PagerDuty,
+        cooldown_seconds: 300,
+        timeout_seconds: 5,
+        auth_header: None,
+        token: Some(SecretString::new("pd-routing-secret")),
+        user_key: None,
+        chat_id: None,
+        min_level: "warn".to_string(),
+        events: Vec::new(),
+    };
+    let (pd_ct, _, pd_trig_body) = build_webhook_payload(&pd_cfg, &trigger_ev);
+    assert_eq!(pd_ct, "application/json");
+    let pd_trig: serde_json::Value = serde_json::from_str(&pd_trig_body).unwrap();
+    assert_eq!(pd_trig["event_action"], "trigger");
+    assert_eq!(pd_trig["dedup_key"], "dmfc:r630-prod:thermal-emergency");
+    assert_eq!(pd_trig["routing_key"], "pd-routing-secret");
+    assert_eq!(pd_trig["payload"]["severity"], "critical");
+
+    let (_, _, pd_res_body) = build_webhook_payload(&pd_cfg, &resolve_ev);
+    let pd_res: serde_json::Value = serde_json::from_str(&pd_res_body).unwrap();
+    assert_eq!(pd_res["event_action"], "resolve");
+    assert_eq!(pd_res["dedup_key"], "dmfc:r630-prod:thermal-emergency");
+
+    // HA failback resolves ha-failover via canonical incident key.
+    let ha_back = AlertEvent {
+        event_key: "ha-failback".to_string(),
+        level: "info".to_string(),
+        server: "ha-coordinator".to_string(),
+        title: "HA Failback".to_string(),
+        message: "Primary healthy".to_string(),
+        bypass_cooldown: true,
+    };
+    let (_, _, pd_ha_body) = build_webhook_payload(&pd_cfg, &ha_back);
+    let pd_ha: serde_json::Value = serde_json::from_str(&pd_ha_body).unwrap();
+    assert_eq!(pd_ha["event_action"], "resolve");
+    assert_eq!(pd_ha["dedup_key"], "dmfc:ha-coordinator:ha-failover");
+
+    // 2. Opsgenie Alert API v2: create with alias + close URL with encoded alias + GenieKey via curl stdin.
+    let og_cfg = WebhookConfig {
+        name: "og".to_string(),
+        enabled: true,
+        url: "https://api.opsgenie.com/v2/alerts".to_string(),
+        format: WebhookFormat::Opsgenie,
+        cooldown_seconds: 300,
+        timeout_seconds: 5,
+        auth_header: None,
+        token: Some(SecretString::new("og-api-secret")),
+        user_key: None,
+        chat_id: None,
+        min_level: "warn".to_string(),
+        events: Vec::new(),
+    };
+    assert_eq!(
+        resolve_webhook_target_url(&og_cfg, &trigger_ev),
+        "https://api.opsgenie.com/v2/alerts"
+    );
+    let (_, _, og_trig_body) = build_webhook_payload(&og_cfg, &trigger_ev);
+    let og_trig: serde_json::Value = serde_json::from_str(&og_trig_body).unwrap();
+    assert_eq!(og_trig["alias"], "dmfc:r630-prod:thermal-emergency");
+    assert_eq!(og_trig["priority"], "P1");
+
+    let og_close_url = resolve_webhook_target_url(&og_cfg, &resolve_ev);
+    assert_eq!(
+        og_close_url,
+        "https://api.opsgenie.com/v2/alerts/dmfc%3Ar630-prod%3Athermal-emergency/close?identifierType=alias"
+    );
+    let (_, _, og_res_body) = build_webhook_payload(&og_cfg, &resolve_ev);
+    let og_res: serde_json::Value = serde_json::from_str(&og_res_body).unwrap();
+    assert_eq!(og_res["note"], "CPU cooled to 58C");
+    let curl_stdin = build_curl_stdin_config_for_url(
+        &og_cfg,
+        &og_close_url,
+        "application/json",
+        &[],
+        &og_res_body,
+    );
+    assert!(curl_stdin.contains("header = \"Authorization: GenieKey og-api-secret\""));
+    assert!(curl_stdin.contains(&og_close_url));
+
+    // 3. Alertmanager v2: array payload without endsAt on trigger, with endsAt on resolve.
+    let am_cfg = WebhookConfig {
+        name: "am".to_string(),
+        enabled: true,
+        url: "http://198.51.100.20:9093/api/v2/alerts".to_string(),
+        format: WebhookFormat::Alertmanager,
+        cooldown_seconds: 300,
+        timeout_seconds: 5,
+        auth_header: None,
+        token: None,
+        user_key: None,
+        chat_id: None,
+        min_level: "warn".to_string(),
+        events: Vec::new(),
+    };
+    let (_, _, am_trig_body) = build_webhook_payload(&am_cfg, &trigger_ev);
+    let am_trig: serde_json::Value = serde_json::from_str(&am_trig_body).unwrap();
+    assert_eq!(am_trig[0]["labels"]["alertname"], "DmfcThermalEmergency");
+    assert_eq!(am_trig[0]["labels"]["severity"], "critical");
+    assert!(am_trig[0].get("startsAt").is_some());
+    assert!(am_trig[0].get("endsAt").is_none());
+
+    let (_, _, am_res_body) = build_webhook_payload(&am_cfg, &resolve_ev);
+    let am_res: serde_json::Value = serde_json::from_str(&am_res_body).unwrap();
+    assert_eq!(am_res[0]["labels"]["alertname"], "DmfcThermalEmergency");
+    assert!(am_res[0].get("endsAt").is_some());
+}
+
+#[test]
+fn web_api_history_diff_rollback_confirm_and_audit_endpoints() {
+    use dell_multi_fan_controller::audit::AuditLogger;
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let initial = json!({
+        "loop_interval_seconds": 30,
+        "servers": [{
+            "name": "r630-api",
+            "enabled": true,
+            "idrac_host": "192.0.2.10",
+            "idrac_username": "root",
+            "idrac_password": "api-secret-password",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let now_ep = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let auth = Arc::new(AuthManager::new(dir.path(), true));
+    let session = auth
+        .setup_admin(None, "AdminPass#2026!", true, now_ep)
+        .unwrap();
+    let cookie = format!("dmfc_session={session}");
+
+    let settings = Arc::new(SettingsStore::new(cfg_path.clone(), true));
+    let audit = Arc::new(AuditLogger::new(
+        Some(dir.path().join("audit.jsonl")),
+        1024 * 1024,
+    ));
+    let (ctrl, srvs) = load_config_with_env(&cfg_path, |_| None).unwrap();
+    let telemetry = Arc::new(RwLock::new(TelemetryState::new(
+        &ctrl, &srvs, 1000.0, false,
+    )));
+    let mut ctx = WebContext::read_only(telemetry, Arc::new(srvs), 20, false);
+    ctx.auth = Some(auth);
+    ctx.settings = Some(settings);
+    ctx.audit = Some(audit);
+    let runner = MockIpmi::from_outputs(&[]);
+
+    // Unauthenticated /api/audit -> 401.
+    let unauth_audit = route_request_full(
+        "GET",
+        "/api/audit",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &runner,
+    );
+    assert_eq!(unauth_audit.status_code, 401);
+
+    let authed_meta = HttpRequestMeta {
+        cookie_header: Some(&cookie),
+        csrf_header: Some("1"),
+        host_header: Some("127.0.0.1:8080"),
+        origin_header: Some("http://127.0.0.1:8080"),
+        peer_ip: Some("192.0.2.50"),
+        ..HttpRequestMeta::default()
+    };
+
+    // Save global timing with Commit-Confirmed (120s).
+    let save_resp = route_request_full(
+        "PUT",
+        "/api/settings/global",
+        authed_meta,
+        Some(r#"{"loop_interval_seconds":42,"confirm_timeout_seconds":120}"#),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(save_resp.status_code, 200);
+    let save_json: serde_json::Value = serde_json::from_slice(&save_resp.body).unwrap();
+    assert_eq!(save_json["settings"]["loop_interval_seconds"], 42);
+    assert!(save_json["settings"]["pending_confirm"].is_object());
+
+    // History lists snapshot; diff redacts inline password.
+    let hist_resp = route_request_full(
+        "GET",
+        "/api/settings/history",
+        authed_meta,
+        None,
+        &ctx,
+        &runner,
+    );
+    assert_eq!(hist_resp.status_code, 200);
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_resp.body).unwrap();
+    let snap_id = hist_json["snapshots"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let diff_resp = route_request_full(
+        "GET",
+        &format!("/api/settings/history/diff?id={snap_id}"),
+        authed_meta,
+        None,
+        &ctx,
+        &runner,
+    );
+    assert_eq!(diff_resp.status_code, 200);
+    let diff_str = String::from_utf8_lossy(&diff_resp.body);
+    assert!(!diff_str.contains("api-secret-password"));
+    assert!(diff_str.contains("__REDACTED__"));
+
+    // Cancel-confirm reverts loop_interval_seconds back to 30.
+    let cancel_resp = route_request_full(
+        "POST",
+        "/api/settings/cancel-confirm",
+        authed_meta,
+        Some("{}"),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(cancel_resp.status_code, 200);
+    let cancel_json: serde_json::Value = serde_json::from_slice(&cancel_resp.body).unwrap();
+    assert_eq!(cancel_json["settings"]["loop_interval_seconds"], 30);
+    assert!(cancel_json["settings"]["pending_confirm"].is_null());
+
+    // Audit endpoint returns structured entries including global_save & cancel_confirm.
+    let audit_resp = route_request_full(
+        "GET",
+        "/api/audit?limit=50",
+        authed_meta,
+        None,
+        &ctx,
+        &runner,
+    );
+    assert_eq!(audit_resp.status_code, 200);
+    let audit_json: serde_json::Value = serde_json::from_slice(&audit_resp.body).unwrap();
+    let actions: Vec<&str> = audit_json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"settings.global_save"));
+    assert!(actions.contains(&"settings.cancel_confirm"));
 }

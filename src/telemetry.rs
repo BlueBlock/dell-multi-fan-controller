@@ -2,10 +2,11 @@ use crate::advisor::{
     compute_curve_advice, compute_thermal_health_hints_with_threshold, CurveAdvice,
     ThermalHealthHint, ThermalHealthSample, ThermalSample, SOCKET_SKEW_HINT_THRESHOLD_C,
 };
-use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig};
+use crate::config::{ControlStrategy, ControllerConfig, HaRole, ServerConfig, UiProfile};
 use crate::controller::timestamp_now;
 use crate::external::ExternalSensorStatus;
 use crate::probe::{sanitize_command_error, scrub_text};
+use crate::settings::PendingConfirmView;
 use crate::summary::{discover_log_files, LogSummary};
 use jiff::{civil::DateTime as CivilDateTime, tz::TimeZone, Timestamp};
 use serde::Serialize;
@@ -218,6 +219,7 @@ pub struct LiveHostSnapshot {
     pub pre_static_raw_commands_count: usize,
     pub fan_curve: Vec<FanBandDto>,
     pub last_error: Option<String>,
+    pub consecutive_errors: u32,
     pub warnings: Vec<HostWarning>,
     pub ipmi_errors_total: u64,
     pub rpm_guard_reasserts_total: u64,
@@ -331,6 +333,7 @@ impl LiveHostSnapshot {
                 })
                 .collect(),
             last_error: None,
+            consecutive_errors: 0,
             warnings: Vec::new(),
             ipmi_errors_total: 0,
             rpm_guard_reasserts_total: 0,
@@ -557,6 +560,11 @@ pub struct TelemetryState {
     pub settings_writable: bool,
     pub auth_configured: bool,
     pub encryption_at_rest: bool,
+    pub ui_profile: String,
+    pub ui_profile_from_env: bool,
+    pub active_enterprise_features: Vec<String>,
+    pub syslog_warning: Option<String>,
+    pub pending_confirm: Option<PendingConfirmView>,
     pub override_ttl_minutes: u64,
     pub ha_role: String,
     pub ha_active: bool,
@@ -608,6 +616,11 @@ impl TelemetryState {
             settings_writable: false,
             auth_configured: false,
             encryption_at_rest: false,
+            ui_profile: controller_config.ui_profile.as_str().to_string(),
+            ui_profile_from_env: controller_config.ui_profile_from_env,
+            active_enterprise_features: controller_config.active_enterprise_features(),
+            syslog_warning: None,
+            pending_confirm: None,
             override_ttl_minutes: controller_config.override_ttl_minutes,
             ha_role: controller_config.ha.role.as_str().to_string(),
             ha_active,
@@ -621,6 +634,10 @@ impl TelemetryState {
 
     /// Build a healthy first-run telemetry state for Setup Mode while awaiting `servers.json`.
     pub fn awaiting_config(config_path: &Path, started_at_epoch: f64) -> Self {
+        let env_ui_profile = std::env::var("UI_PROFILE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .and_then(|v| UiProfile::parse(&v).ok());
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at_epoch,
@@ -638,6 +655,14 @@ impl TelemetryState {
             settings_writable: false,
             auth_configured: false,
             encryption_at_rest: false,
+            ui_profile: env_ui_profile
+                .unwrap_or(UiProfile::Standard)
+                .as_str()
+                .to_string(),
+            ui_profile_from_env: env_ui_profile.is_some(),
+            active_enterprise_features: Vec::new(),
+            syslog_warning: None,
+            pending_confirm: None,
             override_ttl_minutes: 120,
             ha_role: HaRole::Standalone.as_str().to_string(),
             ha_active: false,
@@ -652,6 +677,38 @@ impl TelemetryState {
     /// Update the sanitized validation error surfaced in Setup Mode while awaiting `servers.json`.
     pub fn set_awaiting_config_error(&mut self, error: Option<String>) {
         self.awaiting_config_error = error.map(|e| scrub_text(&e, &[]));
+    }
+
+    /// Synchronize controller-level UI profile and active enterprise features after config load/reload.
+    pub fn sync_controller_metadata(&mut self, controller_config: &ControllerConfig) {
+        self.ui_profile = controller_config.ui_profile.as_str().to_string();
+        self.ui_profile_from_env = controller_config.ui_profile_from_env;
+        self.active_enterprise_features = controller_config.active_enterprise_features();
+        self.loop_interval_seconds = controller_config.loop_interval_seconds;
+        self.max_runtime_minutes = controller_config.max_runtime_minutes;
+    }
+
+    /// Collect `(server_name, in_thermal_emergency, consecutive_errors)` health tuples for
+    /// Commit-Confirmed auto-revert evaluation.
+    pub fn host_confirm_health(&self) -> Vec<(String, bool, u32)> {
+        self.servers
+            .iter()
+            .map(|h| {
+                let in_emergency = (h.mode == "dell-dynamic" && h.reason != "override-dell-auto")
+                    || h.reason.contains("emergency")
+                    || h.cpu_temp_c.is_some_and(|t| t >= h.emergency_threshold_c);
+                (h.name.clone(), in_emergency, h.consecutive_errors)
+            })
+            .collect()
+    }
+
+    /// Return names of servers currently confirmed reachable (`idrac_reachable == Some(true)`).
+    pub fn reachable_server_names(&self) -> Vec<String> {
+        self.servers
+            .iter()
+            .filter(|h| h.idrac_reachable == Some(true))
+            .map(|h| h.name.clone())
+            .collect()
     }
 
     /// Replace the active server list in-place during a live Settings reload (server add/edit/remove),
@@ -691,6 +748,9 @@ impl TelemetryState {
         self.loop_interval_seconds = controller_config.loop_interval_seconds;
         self.max_host_timeout_seconds = max_host_timeout;
         self.max_runtime_minutes = controller_config.max_runtime_minutes;
+        self.ui_profile = controller_config.ui_profile.as_str().to_string();
+        self.ui_profile_from_env = controller_config.ui_profile_from_env;
+        self.active_enterprise_features = controller_config.active_enterprise_features();
         self.servers = next_servers;
         self.name_to_index = next_index;
         self.apply_hot_reload_configs(enabled_servers, now_epoch);
@@ -896,6 +956,7 @@ impl TelemetryState {
             host.active_override = tick.active_override;
             host.override_remaining_seconds = tick.override_remaining_seconds;
             host.last_error = None;
+            host.consecutive_errors = 0;
 
             host.push_history(HistoryPoint {
                 ts: ts.clone(),
@@ -1029,6 +1090,7 @@ impl TelemetryState {
         {
             let host = &mut self.servers[idx];
             host.ipmi_errors_total += 1;
+            host.consecutive_errors = host.consecutive_errors.saturating_add(1);
             host.mode = "error".to_string();
             host.reason = "ipmi-error".to_string();
             host.idrac_reachable = Some(false);
@@ -1887,6 +1949,13 @@ impl TelemetryState {
                 message: "Debug JSONL log path is not writable — check container /logs directory permissions for the container UID (default 1000; 568 on TrueNAS SCALE; 99 on Unraid). Control loop continues safely.".to_string(),
             });
         }
+        if let Some(ref syslog_msg) = self.syslog_warning {
+            fleet_warnings.push(HostWarning {
+                level: "warn".to_string(),
+                code: "syslog-delivery-error".to_string(),
+                message: syslog_msg.clone(),
+            });
+        }
         for host in &self.servers {
             for w in &host.warnings {
                 if w.level == "crit" || w.level == "warn" {
@@ -1907,6 +1976,12 @@ impl TelemetryState {
             None
         };
 
+        let pending_confirm_json = self.pending_confirm.as_ref().map(|p| {
+            let mut refreshed = p.clone();
+            refreshed.remaining_seconds = (p.deadline_epoch - now_epoch).max(0.0).ceil() as u64;
+            refreshed
+        });
+
         json!({
             "version": self.version,
             "demo_mode": self.demo_mode,
@@ -1923,6 +1998,10 @@ impl TelemetryState {
             "settings_writable": self.settings_writable,
             "auth_configured": self.auth_configured,
             "encryption_at_rest": self.encryption_at_rest,
+            "ui_profile": self.ui_profile,
+            "ui_profile_from_env": self.ui_profile_from_env,
+            "active_enterprise_features": self.active_enterprise_features,
+            "pending_confirm": pending_confirm_json,
             "override_ttl_minutes": self.override_ttl_minutes,
             "ha": {
                 "role": self.ha_role,

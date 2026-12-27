@@ -877,4 +877,341 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("enforces non-destructive Standard vs Enterprise UI profile, 3-tab Standard cleanliness, Audit & History, and background notice", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let currentProfile = "standard";
+    const activeFeatures = ["Syslog"];
+    const sampleRedacted = JSON.stringify(
+      {
+        loop_interval_seconds: 30,
+        ui_profile: "standard",
+        syslog: { enabled: true, host: "198.51.100.10", port: 514, protocol: "udp" },
+        servers: [{ name: "r630-main", enabled: true, idrac_host: "192.0.2.10", idrac_username: "root", idrac_password: "__REDACTED__" }],
+      },
+      null,
+      2
+    );
+
+    const makeSettingsView = () => ({
+      config_path: "/app/config/servers.json",
+      config_exists: true,
+      config_writable: true,
+      encryption_at_rest: true,
+      ui_profile: currentProfile,
+      ui_profile_from_env: false,
+      active_enterprise_features: activeFeatures,
+      loop_interval_seconds: 30,
+      command_timeout_seconds: 20,
+      max_runtime_minutes: 0,
+      config_watch_seconds: 15,
+      debug_log_path: null,
+      audit_log_path: null,
+      audit_log_max_mb: 10,
+      syslog: {
+        enabled: true,
+        host: "198.51.100.10",
+        port: 514,
+        protocol: "udp",
+        facility: 16,
+        app_name: "dell-multi-fan-controller",
+        include_audit: true,
+        include_alerts: true,
+      },
+      pending_confirm: null,
+      servers: [],
+    });
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = currentProfile;
+      body.ui_profile_from_env = false;
+      body.active_enterprise_features = activeFeatures;
+      body.pending_confirm = null;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: true,
+        }),
+      });
+    });
+    await page.route("**/api/settings", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(makeSettingsView()) });
+    });
+    await page.route("**/api/settings/ui-profile", async (route) => {
+      const req = route.request().postDataJSON();
+      currentProfile = req.ui_profile === "enterprise" ? "enterprise" : "standard";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, settings: makeSettingsView() }),
+      });
+    });
+    await page.route("**/api/settings/raw", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true, raw_json: sampleRedacted, redacted: true }),
+      });
+    });
+    await page.route("**/api/settings/history/diff**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          diff: {
+            id: "20261226-190000-0001-a1b2",
+            ts: "2026-12-26T19:00:00Z",
+            actor: "admin",
+            summary: "Updated global settings",
+            identical: false,
+            added_lines: 1,
+            removed_lines: 1,
+            diff_lines: [
+              { kind: "del", text: '  "loop_interval_seconds": 30,' },
+              { kind: "add", text: '  "loop_interval_seconds": 45,' },
+            ],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/settings/history", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          snapshots: [
+            {
+              id: "20261226-190000-0001-a1b2",
+              ts: "2026-12-26T19:00:00Z",
+              epoch: 1700000000,
+              actor: "admin",
+              summary: "Updated global settings",
+              size_bytes: 512,
+            },
+          ],
+          pending_confirm: null,
+        }),
+      });
+    });
+    await page.route("**/api/audit**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          writable: true,
+          path: "/logs/audit.jsonl",
+          entries: [
+            {
+              ts: "2026-12-26T19:05:00Z",
+              actor: "admin",
+              client_ip: "192.0.2.50",
+              action: "settings.global_save",
+              target: "global",
+              result: "ok",
+              detail: "Saved global settings",
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+
+    // Standard mode: Settings has exactly 3 visible tabs; Enterprise tab/Syslog/Commit-Confirmed hidden.
+    await page.locator("#btn-settings").click();
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#set-tabs-bar button:visible")).toHaveCount(3);
+    await expect(page.locator("#set-tab-audit")).toBeHidden();
+
+    // Advanced JSON tab still shows simple Restore Previous button in Standard mode, without Commit-Confirmed checkbox.
+    await page.locator("#set-tab-json").click();
+    await expect(page.locator("#btn-raw-restore-prev")).toBeVisible();
+    await expect(page.locator("#raw-commit-confirm-wrap")).toBeHidden();
+
+    // Global & Security shows quiet background-active notice when Syslog is active in Standard mode.
+    await page.locator("#set-tab-global").click();
+    await expect(page.locator("#gl-syslog-card")).toBeHidden();
+    await expect(page.locator("#bg-enterprise-notice")).toBeVisible();
+    await expect(page.locator("#bg-enterprise-notice")).toContainText("Active in background: Syslog");
+
+    // 1-click Switch to Enterprise unlocks 4th tab, Syslog card, and Commit-Confirmed checkboxes.
+    await page.locator("#btn-switch-enterprise-inline").click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
+    await expect(page.locator("#set-tabs-bar button:visible")).toHaveCount(4);
+    await expect(page.locator("#set-tab-audit")).toBeVisible();
+    await expect(page.locator("#gl-syslog-card")).toBeVisible();
+    await expect(page.locator("#gl-commit-confirm-wrap")).toBeVisible();
+    await expect(page.locator("#bg-enterprise-notice")).toBeHidden();
+
+    // Audit & History tab renders snapshots, redacted diff viewer, and structured audit entries.
+    await page.locator("#set-tab-audit").click();
+    await expect(page.locator("#history-list")).toContainText("Updated global settings");
+    await page.locator('[data-hist-diff="20261226-190000-0001-a1b2"]').click();
+    await expect(page.locator("#history-diff-box")).toBeVisible();
+    await expect(page.locator("#history-diff-lines")).toContainText('"loop_interval_seconds": 45');
+    await expect(page.locator("#audit-log-list")).toContainText("settings.global_save");
+
+    // Switching back to Standard hides Audit & History tab cleanly and shows the quiet notice again.
+    await page.locator("#set-tab-global").click();
+    await page.locator("#btn-prof-standard").click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+    await expect(page.locator("#set-tabs-bar button:visible")).toHaveCount(3);
+    await expect(page.locator("#bg-enterprise-notice")).toBeVisible();
+
+    health.assertHealthy();
+  });
+
+  test("surfaces Commit-Confirmed countdown banner and Syslog error deep-links in Standard mode (zero dead-end alerts)", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let pendingConfirm = {
+      rollback_snapshot_id: "20261226-191000-0001-cafe",
+      created_at_epoch: 1700000000,
+      deadline_epoch: 1700000120,
+      remaining_seconds: 95,
+      timeout_seconds: 120,
+      actor: "admin",
+      summary: "Updated server 'compute-1u-01'",
+    };
+    let currentProfile = "standard";
+    let confirmedCalls = 0;
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = true;
+      body.auth_configured = true;
+      body.ui_profile = currentProfile;
+      body.ui_profile_from_env = false;
+      body.active_enterprise_features = ["Syslog"];
+      body.pending_confirm = pendingConfirm;
+      body.warnings = [
+        ...(body.warnings || []),
+        {
+          level: "warn",
+          code: "syslog-delivery-error",
+          message: "Syslog forwarding failing (3 consecutive errors: connection refused).",
+        },
+      ];
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: true,
+          auth_configured: true,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: false,
+        }),
+      });
+    });
+    await page.route("**/api/settings/ui-profile", async (route) => {
+      const req = route.request().postDataJSON();
+      currentProfile = req.ui_profile;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ok: true,
+          settings: {
+            config_path: "/app/config/servers.json",
+            config_exists: true,
+            config_writable: true,
+            encryption_at_rest: false,
+            ui_profile: currentProfile,
+            ui_profile_from_env: false,
+            active_enterprise_features: ["Syslog"],
+            loop_interval_seconds: 30,
+            command_timeout_seconds: 20,
+            max_runtime_minutes: 0,
+            config_watch_seconds: 15,
+            debug_log_path: null,
+            audit_log_path: null,
+            audit_log_max_mb: 10,
+            syslog: { enabled: true, host: "198.51.100.10", port: 514, protocol: "tcp", facility: 16, app_name: "dell-multi-fan-controller", include_audit: true, include_alerts: true },
+            pending_confirm: pendingConfirm,
+            servers: [],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/settings", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_path: "/app/config/servers.json",
+          config_exists: true,
+          config_writable: true,
+          encryption_at_rest: false,
+          ui_profile: currentProfile,
+          ui_profile_from_env: false,
+          active_enterprise_features: ["Syslog"],
+          loop_interval_seconds: 30,
+          command_timeout_seconds: 20,
+          max_runtime_minutes: 0,
+          config_watch_seconds: 15,
+          debug_log_path: null,
+          audit_log_path: null,
+          audit_log_max_mb: 10,
+          syslog: { enabled: true, host: "198.51.100.10", port: 514, protocol: "tcp", facility: 16, app_name: "dell-multi-fan-controller", include_audit: true, include_alerts: true },
+          pending_confirm: pendingConfirm,
+          servers: [],
+        }),
+      });
+    });
+    await page.route("**/api/settings/confirm", async (route) => {
+      confirmedCalls += 1;
+      pendingConfirm = null;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ ok: true }),
+      });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "standard");
+
+    // Pending Commit-Confirmed countdown banner is visible in Standard mode with inline Confirm Now.
+    await expect(page.locator("#pending-confirm-banner")).toBeVisible();
+    await expect(page.locator("#pending-confirm-text")).toContainText("UNCONFIRMED CONFIG CHANGE");
+    await page.locator("#btn-confirm-now").click();
+    await expect(page.locator("#pending-confirm-banner")).toBeHidden();
+    expect(confirmedCalls).toBe(1);
+
+    // Syslog delivery error surfaces in Standard mode with inline 1-click deep-link to Enterprise Settings.
+    const deepLinkBtn = page.locator('#warnings-banner [data-open-enterprise="syslog"]');
+    await expect(deepLinkBtn).toBeVisible();
+    await deepLinkBtn.click();
+    await expect(page.locator("html")).toHaveAttribute("data-ui-profile", "enterprise");
+    await expect(page.locator("#settings-modal")).toHaveClass(/open/);
+    await expect(page.locator("#gl-syslog-card")).toBeVisible();
+
+    health.assertHealthy();
+  });
 });
