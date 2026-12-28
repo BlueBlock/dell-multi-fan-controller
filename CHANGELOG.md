@@ -4,6 +4,17 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.3] - 2026-12-28
+
+### Added & Fixed
+- **Reverse-Proxy Hardening (`src/auth.rs`, `src/web.rs`, `web/index.html`, `README.md`, #32):**
+  - Normalized scheme default ports (`:443` for `https`, `:80` for `http`) in CSRF `Origin` vs `Host` validation, and added peer-verified `X-Forwarded-Host` / RFC 7239 `Forwarded: host=...` fallback so proxies that rewrite `Host` (vanilla Nginx `$proxy_host`, Apache `ProxyPreserveHost Off`, or Traefik `passHostHeader: false`) still pass CSRF validation on login, Settings, and overrides.
+  - Automatically appends `; Secure` to session `Set-Cookie` headers when a trusted proxy sends `X-Forwarded-Proto: https`, `X-Forwarded-Ssl: on`, or RFC 7239 `Forwarded: proto=https` (while preserving plain LAN HTTP login).
+  - Added zero-dependency RFC 9112 `Transfer-Encoding: chunked` request body decoding (`400 Bad Request` on malformed chunks, `413 Payload Too Large` on overflow), `Expect: 100-continue` support, and doubled `MAX_HTTP_HEADER_BYTES` from `8 KB` to `16 KB` (with clean `431 Request Header Fields Too Large` handling) so large SSO JWTs/cookies never clip.
+  - Switched accepted HTTP client sockets explicitly back to blocking mode (`set_nonblocking(false)`) and half-closed writes cleanly (`Shutdown::Write`) on teardown so multi-packet request bodies and error responses work reliably across Windows, macOS, Linux, and reverse proxies without TCP resets.
+  - Updated Web UI `API_BASE` so stripped subpath reverse proxies work both with and without a trailing slash (`/fans` and `/fans/`), and added a **Reverse Proxy Setup (Traefik, Nginx, Caddy, Nginx Proxy Manager)** section to `README.md`.
+- **Tests:** Expanded automated verification to **170** Rust unit/integration tests and **24** Playwright Web UI E2E tests.
+
 ## [1.17.2] - 2026-12-28
 
 ### Fixed
