@@ -21,6 +21,36 @@ const MAX_HISTORY_POINTS_PER_HOST: usize = 2_880; // 24h at 30s intervals
 const MAX_FLEET_EVENTS: usize = 200;
 const LIVE_HEALTH_HINT_WINDOW_SECONDS: f64 = 14_400.0; // trailing 4h window so hints clear after maintenance
 
+/// Returns `true` only when a genuine thermal emergency is active.
+/// Explicitly excludes user-requested `override-dell-auto`, hardware `failed-fan-emergency` /
+/// `failed-fan-hold` (when temperatures remain below `emergency_threshold_c`), and
+/// `min-rpm-guard-boost` / `min-rpm-guard-hold`.
+pub fn is_thermal_emergency_state(
+    mode: &str,
+    reason: &str,
+    cpu_temp_c: Option<i32>,
+    emergency_threshold_c: i32,
+) -> bool {
+    if cpu_temp_c.is_some_and(|t| t >= emergency_threshold_c) {
+        return true;
+    }
+    if matches!(
+        reason,
+        "override-dell-auto" | "failed-fan-emergency" | "failed-fan-hold"
+    ) {
+        return false;
+    }
+    matches!(
+        reason,
+        "emergency-enter"
+            | "emergency-hold"
+            | "emergency-static-hold"
+            | "await-recovery"
+            | "monitor-emergency"
+    ) || reason.starts_with("redfish-emergency")
+        || (mode == "dell-dynamic" && !reason.starts_with("failed-fan"))
+}
+
 pub fn compute_socket_skew_c(cpu_temps_c: &BTreeMap<String, i32>) -> Option<i32> {
     if cpu_temps_c.len() < 2 {
         return None;
@@ -382,26 +412,65 @@ impl LiveHostSnapshot {
         }
     }
 
+    pub fn is_thermal_emergency(&self) -> bool {
+        is_thermal_emergency_state(
+            &self.mode,
+            &self.reason,
+            self.cpu_temp_c,
+            self.emergency_threshold_c,
+        )
+    }
+
     pub fn recompute_warnings(&mut self) {
         let mut warnings = Vec::new();
 
         if self.mode == "error" {
             let detail = self.last_error.as_deref().unwrap_or("IPMI error");
+            let bmc_lbl = if self.bmc_vendor == "dell" {
+                "iDRAC"
+            } else {
+                "BMC"
+            };
             warnings.push(HostWarning {
                 level: "crit".to_string(),
                 code: "ipmi-error".to_string(),
-                message: format!("iDRAC unreachable — IPMI communication failed ({detail})"),
+                message: format!("{bmc_lbl} unreachable — IPMI communication failed ({detail})"),
             });
         }
 
         if !self.failed_fans.is_empty() {
+            let (level, code, msg) = if self.reason.contains("min-rpm-guard") {
+                (
+                    "warn",
+                    "min-rpm-guard",
+                    format!(
+                        "Fan below min_fan_rpm_guard ({}) — static duty boosted for thermal safety",
+                        self.failed_fans.join(", ")
+                    ),
+                )
+            } else if self.mode == "dell-dynamic" {
+                (
+                    "crit",
+                    "failed-fan",
+                    format!(
+                        "Failed or stalled fan detected ({}) — handed off to BMC automatic control",
+                        self.failed_fans.join(", ")
+                    ),
+                )
+            } else {
+                (
+                    "crit",
+                    "failed-fan",
+                    format!(
+                        "Failed or stalled fan detected ({}) — remaining fans boosted for thermal safety",
+                        self.failed_fans.join(", ")
+                    ),
+                )
+            };
             warnings.push(HostWarning {
-                level: "crit".to_string(),
-                code: "failed-fan".to_string(),
-                message: format!(
-                    "Failed or stalled fan detected ({}) — remaining fans boosted for thermal safety",
-                    self.failed_fans.join(", ")
-                ),
+                level: level.to_string(),
+                code: code.to_string(),
+                message: msg,
             });
         }
 
@@ -438,12 +507,7 @@ impl LiveHostSnapshot {
             }
         }
 
-        if self.mode == "dell-dynamic"
-            || self.reason.contains("emergency")
-            || self
-                .cpu_temp_c
-                .is_some_and(|t| t >= self.emergency_threshold_c)
-        {
+        if self.is_thermal_emergency() {
             let msg = if self.monitor_only {
                 format!(
                     "CPU temperature reached alert threshold ({}C) in monitor-only mode",
@@ -827,9 +891,7 @@ impl TelemetryState {
         self.servers
             .iter()
             .map(|h| {
-                let in_emergency = (h.mode == "dell-dynamic" && h.reason != "override-dell-auto")
-                    || h.reason.contains("emergency")
-                    || h.cpu_temp_c.is_some_and(|t| t >= h.emergency_threshold_c);
+                let in_emergency = h.is_thermal_emergency();
                 (h.name.clone(), in_emergency, h.consecutive_errors)
             })
             .collect()
@@ -1137,7 +1199,9 @@ impl TelemetryState {
         let skip_reason_changed =
             prev_mode == "skip" && tick.mode == "skip" && prev_reason != tick.reason;
         if is_notable_event(&prev_mode, &tick.mode, &tick.reason) || skip_reason_changed {
-            let level = if tick.reason.contains("emergency")
+            let level = if tick.reason == "override-dell-auto" {
+                "info"
+            } else if tick.reason.contains("emergency")
                 || tick.reason.contains("failed-fan")
                 || tick.mode == "dell-dynamic"
             {
@@ -1803,11 +1867,7 @@ impl TelemetryState {
         out.push_str("# HELP dmfc_server_emergency_active Whether thermal emergency handling is active (1=yes, 0=no).\n");
         out.push_str("# TYPE dmfc_server_emergency_active gauge\n");
         for host in &self.servers {
-            let emerg = host.mode == "dell-dynamic"
-                || host.reason.contains("emergency")
-                || host
-                    .cpu_temp_c
-                    .is_some_and(|t| t >= host.emergency_threshold_c);
+            let emerg = host.is_thermal_emergency();
             out.push_str(&format!(
                 "dmfc_server_emergency_active{{server=\"{}\"}} {}\n",
                 prom_escape(&host.name),
@@ -2173,9 +2233,7 @@ impl TelemetryState {
         }
 
         let serialize_host = |h: &LiveHostSnapshot| {
-            let emerg = (h.mode == "dell-dynamic" && h.reason != "override-dell-auto")
-                || h.reason.contains("emergency")
-                || h.cpu_temp_c.is_some_and(|t| t >= h.emergency_threshold_c);
+            let emerg = h.is_thermal_emergency();
             json!({
                 "index": h.index,
                 "name": h.name,
@@ -2279,11 +2337,7 @@ impl TelemetryState {
         let emergency_count = self
             .servers
             .iter()
-            .filter(|s| {
-                s.mode == "dell-dynamic"
-                    || s.reason.contains("emergency")
-                    || s.cpu_temp_c.is_some_and(|t| t >= s.emergency_threshold_c)
-            })
+            .filter(|s| s.is_thermal_emergency())
             .count();
 
         let peak_cpu_temp = self.servers.iter().filter_map(|s| s.cpu_temp_c).max();

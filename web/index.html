@@ -3481,10 +3481,17 @@ details.ed-advanced-drawer[open] > summary::before {
       }
       return `<span class="badge badge-accent" title="Read-only IPMI telemetry (0 fan writes)">MONITOR-ONLY</span>`;
     }
-    if (server.mode === "dell-dynamic" && server.reason === "override-dell-auto") {
-      return `<span class="badge badge-purple">OVERRIDE · DELL AUTO</span>`;
+    if (server.mode === "dell-dynamic") {
+      const autoLabel = server.bmc_vendor === "dell" ? "DELL AUTO" : "BMC AUTO";
+      if (server.reason === "override-dell-auto") {
+        return `<span class="badge badge-purple">OVERRIDE · ${autoLabel}</span>`;
+      }
+      if ((server.reason || "").startsWith("failed-fan")) {
+        return `<span class="badge badge-crit">FAILED FAN · ${autoLabel}</span>`;
+      }
+      return `<span class="badge badge-crit">EMERGENCY · ${autoLabel}</span>`;
     }
-    if (server.mode === "dell-dynamic" || (server.reason || "").includes("emergency")) {
+    if ((server.reason || "").includes("emergency")) {
       return `<span class="badge badge-crit">EMERGENCY · ${esc(server.mode.toUpperCase())}</span>`;
     }
     if (server.mode === "skip") {
@@ -4489,7 +4496,13 @@ details.ed-advanced-drawer[open] > summary::before {
             <div class="val" style="font-size:0.98rem;margin-top:5px;color:var(--accent)">${server.bmc_vendor === "dell" ? "iDRAC Auto" : "BMC Auto"}</div>
             <div class="sub">Read-only (0 IPMI writes)</div>
           </div>`
-        : isPid
+        : server.mode === "dell-dynamic"
+          ? `<div class="metric-box">
+              <div class="label">Fan Control</div>
+              <div class="val" style="font-size:0.98rem;margin-top:5px;color:${server.reason === "override-dell-auto" ? "var(--purple)" : "var(--crit)"}">${server.bmc_vendor === "dell" ? "iDRAC Auto" : "BMC Auto"}</div>
+              <div class="sub">${server.reason === "override-dell-auto" ? "Temporary override active" : ((server.reason || "").startsWith("failed-fan") ? "Failed-fan BMC handoff" : "Thermal emergency handoff")}</div>
+            </div>`
+          : isPid
           ? `<div class="metric-box">
               <div class="label">PID Fan Duty</div>
               <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>

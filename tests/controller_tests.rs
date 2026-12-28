@@ -13025,3 +13025,398 @@ FAN5             | 45h | ok  | 29.5 | 2200 RPM
     assert_eq!(snap1.zones[1].curve_interpolation.as_deref(), Some("step"));
     assert_eq!(snap1.zones[1].emergency_threshold_c, None);
 }
+
+#[test]
+fn supermicro_min_rpm_guard_never_deadlocks_in_bmc_auto_escalates_and_holds_dwell() {
+    // Reproduces Issue #21 overnight deadlock config:
+    // Supermicro X10SRA-F with force_static_mode=false (default), Zone 0 Drive Bays (min 500),
+    // Zone 1 CPU FAN5 (min 2000, 0C->45%).
+    let mut srv = supermicro_test_server();
+    srv.name = "truenas-x10".to_string();
+    srv.force_static_mode = false;
+    srv.supermicro_zones = vec![0, 1];
+    srv.emergency_threshold_c = 75;
+    srv.failed_fan_boost_pct = 20;
+    srv.min_step_hold_seconds = 180;
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0,
+            name: Some("Drive Bays".to_string()),
+            sensors: vec!["System Temp".to_string()],
+            fans: vec!["FAN2".into(), "FAN3".into(), "FAN4".into()],
+            min_fan_rpm_guard: Some(500),
+            stale_fan_pct: Some(50),
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 25,
+                },
+                FanBand {
+                    temp_gte_c: 38,
+                    fan_pct: 45,
+                },
+                FanBand {
+                    temp_gte_c: 44,
+                    fan_pct: 70,
+                },
+            ],
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 1,
+            name: Some("CPU".to_string()),
+            sensors: vec!["CPU Temp".to_string()],
+            fans: vec!["FAN5".into()],
+            min_fan_rpm_guard: Some(2000),
+            fan_curve: vec![
+                FanBand {
+                    temp_gte_c: 0,
+                    fan_pct: 45,
+                },
+                FanBand {
+                    temp_gte_c: 55,
+                    fan_pct: 60,
+                },
+                FanBand {
+                    temp_gte_c: 68,
+                    fan_pct: 90,
+                },
+            ],
+            ..FanZoneConfig::default()
+        },
+    ];
+
+    let sdr_temp = "\
+CPU Temp         | 01h | ok  |  3.1 | 45 degrees C
+System Temp      | 0Bh | ok  |  7.1 | 28 degrees C
+";
+    let sdr_fan_low = "\
+FAN2             | 42h | ok  | 29.2 | 3000 RPM
+FAN3             | 43h | ok  | 29.3 | 3100 RPM
+FAN4             | 44h | ok  | 29.4 | 2800 RPM
+FAN5             | 45h | ok  | 29.5 | 1600 RPM
+";
+    let sdr_fan_ok = "\
+FAN2             | 42h | ok  | 29.2 | 3000 RPM
+FAN3             | 43h | ok  | 29.3 | 3100 RPM
+FAN4             | 44h | ok  | 29.4 | 2800 RPM
+FAN5             | 45h | ok  | 29.5 | 2600 RPM
+";
+
+    let mut logger = DebugLogger::new(None);
+    let st0 = initial_state(&srv);
+
+    // Tick 1 (cold start with BMC in Standard 0x00 mode and FAN5 idling at 1600 RPM, ok):
+    // Must NOT deadlock in DellDynamic! Must enter static Full mode and boost ONLY Zone 1 (45+20=65%),
+    // keeping Zone 0 isolated at 25% and preserving both zone DTOs.
+    let mock1 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan_low, " 00\n", " 00\n", "", "", ""]);
+    let (st1, snap1) = control_server_full(
+        &mock1,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st1.mode, ControlMode::Static);
+    assert!(snap1.reason.contains("min-rpm-guard-boost"));
+    assert_eq!(snap1.zones.len(), 2);
+    assert_eq!(snap1.zones[0].fan_pct, 25); // Zone 0 untouched!
+    assert_eq!(snap1.zones[1].fan_pct, 65); // Zone 1 boosted 45% -> 65%!
+    assert_eq!(
+        mock1.recorded_args(),
+        vec![
+            vec!["sdr", "type", "temperature"],
+            vec!["sdr", "type", "fan"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x00"],
+            vec!["raw", "0x30", "0x45", "0x01", "0x01"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x19"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x41"],
+        ]
+    );
+
+    // Verify TelemetryState warnings, Prometheus, and /api/status fleet counters emit NO false thermal emergency!
+    let ctrl = ControllerConfig::default();
+    let mut tele = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    tele.record_tick("truenas-x10", snap1, 1000.0);
+    assert!(tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "min-rpm-guard" && w.level == "warn"));
+    assert!(!tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "emergency-thermal"));
+    let prom = tele.prometheus_metrics(1000.0);
+    assert!(prom.contains("dmfc_server_emergency_active{server=\"truenas-x10\"} 0"));
+    assert_eq!(tele.status_json(1000.0)["fleet"]["emergency_servers"], 0);
+
+    // Tick 2 (t=1030, within 180s dwell, FAN5 recovered to 2600 RPM): holds 65% with ZERO redundant IPMI writes!
+    let mock2 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan_ok]);
+    let (st2, snap2) = control_server_full(
+        &mock2,
+        &srv,
+        &st1,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(mock2.recorded_args().len(), 2);
+    assert!(snap2.reason.contains("min-rpm-guard-hold"));
+    assert_eq!(snap2.zones[1].fan_pct, 65);
+
+    // Tick 3 (t=1200, dwell elapsed, FAN5 healthy at 2600 RPM): steps cleanly back to 45% (0x2d).
+    let mock3 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan_ok, " 01\n", "", ""]);
+    let (st3, snap3) = control_server_full(
+        &mock3,
+        &srv,
+        &st2,
+        20,
+        &mut logger,
+        1200.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap3.zones[0].fan_pct, 25);
+    assert_eq!(snap3.zones[1].fan_pct, 45);
+    assert_eq!(
+        mock3.recorded_args()[3..],
+        vec![
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x00", "0x19"],
+            vec!["raw", "0x30", "0x70", "0x66", "0x01", "0x01", "0x2d"],
+        ]
+    );
+
+    // Tick 4 (t=1230, FAN5 dips to 1600 RPM again) -> boosts Zone 1 to 65% (0x41).
+    let mock4 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan_low, " 01\n", "", ""]);
+    let (st4, snap4) = control_server_full(
+        &mock4,
+        &srv,
+        &st3,
+        20,
+        &mut logger,
+        1230.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap4.zones[1].fan_pct, 65);
+
+    // Tick 5 (t=1260, FAN5 STILL stuck at 1600 RPM even at 65% -> failing bearing) -> escalates to 85% (0x55)!
+    let mock5 = MockIpmi::from_outputs(&[sdr_temp, sdr_fan_low, " 01\n", "", ""]);
+    let (_st5, snap5) = control_server_full(
+        &mock5,
+        &srv,
+        &st4,
+        20,
+        &mut logger,
+        1260.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap5.zones[0].fan_pct, 25);
+    assert_eq!(snap5.zones[1].fan_pct, 85);
+}
+
+#[test]
+fn hardware_failed_fan_and_dell_auto_override_never_emit_false_thermal_emergency_and_preserve_zones(
+) {
+    let mut srv = supermicro_test_server();
+    srv.name = "truenas-x10".to_string();
+    srv.force_static_mode = false;
+    srv.supermicro_zones = vec![0, 1];
+    srv.emergency_threshold_c = 75;
+    srv.emergency_release_delta_c = 4;
+    srv.fan_zones = vec![
+        FanZoneConfig {
+            fan_id: 0,
+            name: Some("Drive Bays".to_string()),
+            sensors: vec!["System Temp".to_string()],
+            fans: vec!["FAN2".into()],
+            fan_curve: vec![FanBand {
+                temp_gte_c: 0,
+                fan_pct: 25,
+            }],
+            ..FanZoneConfig::default()
+        },
+        FanZoneConfig {
+            fan_id: 1,
+            name: Some("CPU".to_string()),
+            sensors: vec!["CPU Temp".to_string()],
+            fans: vec!["FAN5".into()],
+            fan_curve: vec![FanBand {
+                temp_gte_c: 0,
+                fan_pct: 45,
+            }],
+            ..FanZoneConfig::default()
+        },
+    ];
+
+    let sdr_cool =
+        "CPU Temp | 01h | ok | 3.1 | 45 degrees C\nSystem Temp | 0Bh | ok | 7.1 | 28 degrees C\n";
+    let sdr_hot =
+        "CPU Temp | 01h | ok | 3.1 | 78 degrees C\nSystem Temp | 0Bh | ok | 7.1 | 28 degrees C\n";
+    let sdr_warm =
+        "CPU Temp | 01h | ok | 3.1 | 73 degrees C\nSystem Temp | 0Bh | ok | 7.1 | 28 degrees C\n";
+    let sdr_fan_dead = "FAN2 | 42h | ok | 29.2 | 3000 RPM\nFAN5 | 45h | cr | 29.5 | 0 RPM\n";
+    let sdr_fan_ok = "FAN2 | 42h | ok | 29.2 | 3000 RPM\nFAN5 | 45h | ok | 29.5 | 2400 RPM\n";
+
+    let mut logger = DebugLogger::new(None);
+    let ctrl = ControllerConfig::default();
+    let mut tele = TelemetryState::new(&ctrl, std::slice::from_ref(&srv), 1000.0, false);
+    let st0 = initial_state(&srv);
+
+    // Tick 1: True hardware fan failure (0 RPM, cr) at 45C -> hands off to BMC auto (`failed-fan-emergency`),
+    // preserves `snap.zones`, and NEVER emits a false thermal emergency warning!
+    let mock1 = MockIpmi::from_outputs(&[sdr_cool, sdr_fan_dead, " 00\n", ""]);
+    let (st1, snap1) = control_server_full(
+        &mock1,
+        &srv,
+        &st0,
+        20,
+        &mut logger,
+        1000.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st1.mode, ControlMode::DellDynamic);
+    assert_eq!(snap1.reason, "failed-fan-emergency");
+    assert_eq!(snap1.zones.len(), 2);
+    tele.record_tick("truenas-x10", snap1, 1000.0);
+    assert!(tele.servers[0].warnings.iter().any(
+        |w| w.code == "failed-fan" && w.message.contains("handed off to BMC automatic control")
+    ));
+    assert!(!tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "emergency-thermal"));
+    assert!(tele
+        .prometheus_metrics(1000.0)
+        .contains("dmfc_server_emergency_active{server=\"truenas-x10\"} 0"));
+    assert_eq!(tele.status_json(1000.0)["fleet"]["emergency_servers"], 0);
+
+    // Tick 2: Hardware fan still dead -> holds in `failed-fan-hold` (NOT `emergency-hold`), preserves zones,
+    // still ZERO false thermal emergency!
+    let mock2 = MockIpmi::from_outputs(&[sdr_cool, sdr_fan_dead]);
+    let (st2, snap2) = control_server_full(
+        &mock2,
+        &srv,
+        &st1,
+        20,
+        &mut logger,
+        1030.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap2.reason, "failed-fan-hold");
+    assert_eq!(snap2.zones.len(), 2);
+    tele.record_tick("truenas-x10", snap2, 1030.0);
+    assert!(!tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "emergency-thermal"));
+
+    // Tick 3: Fan recovered -> exits DellDynamic cleanly back to static.
+    let mock3 = MockIpmi::from_outputs(&[sdr_cool, sdr_fan_ok, " 00\n", "", "", ""]);
+    let (st3, snap3) = control_server_full(
+        &mock3,
+        &srv,
+        &st2,
+        20,
+        &mut logger,
+        1060.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(st3.mode, ControlMode::Static);
+    assert_eq!(snap3.reason, "emergency-exit");
+    assert_eq!(snap3.zones.len(), 2);
+
+    // Tick 4: Temporary `Dell Auto` override preserves zones and emits ZERO thermal emergency!
+    let overrides = OverrideStore::new();
+    overrides.set("truenas-x10", OverrideMode::DellAuto, 300, 1090.0, "test");
+    let mock4 = MockIpmi::from_outputs(&[sdr_cool, sdr_fan_ok, ""]);
+    let (st4, snap4) = control_server_full(
+        &mock4,
+        &srv,
+        &st3,
+        20,
+        &mut logger,
+        1090.0,
+        None,
+        Some(&overrides),
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap4.reason, "override-dell-auto");
+    assert_eq!(snap4.zones.len(), 2);
+    tele.record_tick("truenas-x10", snap4, 1090.0);
+    assert!(!tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "emergency-thermal"));
+    assert_eq!(tele.status_json(1090.0)["fleet"]["emergency_servers"], 0);
+
+    // Tick 5-7: Genuine thermal emergency (78C -> 78C hold -> 73C await-recovery) preserves zones
+    // on EVERY tick AND fires `emergency-thermal` + `dmfc_server_emergency_active=1`.
+    overrides.clear("truenas-x10");
+    let mock5 = MockIpmi::from_outputs(&[sdr_hot, sdr_fan_ok]);
+    let (st5, snap5) = control_server_full(
+        &mock5,
+        &srv,
+        &st4,
+        20,
+        &mut logger,
+        1120.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap5.reason, "emergency-hold");
+    assert_eq!(snap5.zones.len(), 2);
+    tele.record_tick("truenas-x10", snap5, 1120.0);
+    assert!(tele.servers[0]
+        .warnings
+        .iter()
+        .any(|w| w.code == "emergency-thermal"));
+    assert!(tele
+        .prometheus_metrics(1120.0)
+        .contains("dmfc_server_emergency_active{server=\"truenas-x10\"} 1"));
+
+    let mock6 = MockIpmi::from_outputs(&[sdr_warm, sdr_fan_ok]);
+    let (_st6, snap6) = control_server_full(
+        &mock6,
+        &srv,
+        &st5,
+        20,
+        &mut logger,
+        1150.0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(snap6.reason, "await-recovery");
+    assert_eq!(snap6.zones.len(), 2);
+}
