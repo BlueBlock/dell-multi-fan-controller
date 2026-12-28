@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.1
+
+- Added clickable **per-zone Fan Curve tabs** (`Z0 CPU`, `Z1 Drive Bays`, etc.) in the Web UI **Fan Curve** card so hosts with independent zones display each zone's exact curve, emergency threshold, hover tooltip, and live operating point.
+- Switched HTTP responses from `Referrer-Policy: no-referrer` to `Referrer-Policy: same-origin` for Traefik / reverse-proxy `Referer` matching flexibility while keeping zero outbound cross-origin referrer leakage (#29).
+- Updated the host reachability badge to vendor-neutral **`IPMI ONLINE`** / **`IPMI UNREACHABLE`** (and `BMC Auto` for non-Dell monitor-only hosts) and refreshed the pinned `alpine:3.25` base image digest.
+
 ## 1.17.0
 
 - Added non-destructive **`ui_profile`** (`"standard"` clean homelab default vs. opt-in `"enterprise"` mode) so Home/Standard users keep a clutter-free dashboard while opting into advanced fleet tools whenever needed.

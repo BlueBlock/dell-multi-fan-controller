@@ -4,6 +4,22 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.1] - 2026-12-27
+
+### Added
+- **Per-Zone Fan Curve Switcher (`src/telemetry.rs`, `src/controller/zones.rs`, `src/web.rs`, `web/index.html`, #30):**
+  - Exposed optional per-zone curve metadata (`fan_curve`, `curve_interpolation`, `emergency_threshold_c`) on independent `ZoneStatusDto` entries (omitted when empty/non-independent).
+  - Added clickable per-zone tabs (`Z0 CPU`, `Z1 Drive Bays`, etc.) right on the Web UI **Fan Curve** card so multi-zone hosts plot each independent zone's own curve, emergency threshold, hover tooltip, and live `(temp, fan %)` operating point accurately.
+
+### Fixed & Changed
+- **Reverse-Proxy `Referer` Header Support (`src/web.rs`, #29, #30):**
+  - Switched HTTP response headers from `Referrer-Policy: no-referrer` to `Referrer-Policy: same-origin` so same-origin API fetches include the `Referer` header for reverse-proxy matching rules (e.g., Traefik `HeaderRegexp`) while still stripping `Referer` completely on outbound cross-origin links.
+- **Vendor-Neutral Reachability Badge (`web/index.html`, #21, #30):**
+  - Updated the host reachability badge from `iDRAC ONLINE` / `iDRAC UNREACHABLE` to **`IPMI ONLINE`** / **`IPMI UNREACHABLE`**, and updated non-Dell monitor-only host cards to display **`BMC Auto`**.
+- **Container Base Image Refresh (`deploy/Dockerfile`, #28):**
+  - Refreshed the pinned `alpine:3.25` base image digest (`deacde4`).
+- **Tests:** Expanded automated verification to **166** Rust unit/integration tests and **22** Playwright Web UI E2E tests.
+
 ## [1.17.0] - 2026-12-26
 
 ### Added
