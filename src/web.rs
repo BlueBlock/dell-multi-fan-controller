@@ -3785,6 +3785,9 @@ pub fn route_request_full<R: IpmiRunner>(
 }
 
 fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
+    // Accepted sockets inherit non-blocking mode from the listener on Windows/macOS;
+    // switch back to blocking I/O so read/write timeouts apply cleanly across multi-packet bodies.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -3910,6 +3913,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
                     }
                 }
             }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -3922,6 +3926,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
         let bytes = err_resp.to_http_bytes(false);
         let _ = stream.write_all(&bytes);
         let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
@@ -3941,6 +3946,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
         let bytes = err_resp.to_http_bytes(method == "HEAD");
         let _ = stream.write_all(&bytes);
         let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
@@ -4004,6 +4010,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
     let bytes = resp.to_http_bytes(method == "HEAD");
     let _ = stream.write_all(&bytes);
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 struct WorkerGuard(Arc<AtomicUsize>);
@@ -4042,7 +4049,10 @@ pub fn spawn_web_server(
                             "Service Unavailable",
                             &json!({"error": "Web UI worker pool saturated; retry shortly"}),
                         );
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.write_all(&busy.to_http_bytes(false));
+                        let _ = stream.flush();
+                        let _ = stream.shutdown(std::net::Shutdown::Write);
                         continue;
                     }
                     let c = Arc::clone(&ctx);

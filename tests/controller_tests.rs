@@ -13727,8 +13727,10 @@ fn chunked_http_body_decoder_and_live_tcp_proxy_requests() {
 
     let chunk1 = format!("{:x}\r\n{}\r\n", part1.len(), part1);
     let chunk2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", part2.len(), part2);
+    std::thread::sleep(std::time::Duration::from_millis(15));
     s1.write_all(chunk1.as_bytes()).unwrap();
     s1.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
     s1.write_all(chunk2.as_bytes()).unwrap();
     s1.flush().unwrap();
 
