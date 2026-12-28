@@ -4,6 +4,21 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.2] - 2026-12-28
+
+### Fixed
+- **Eliminated `min_fan_rpm_guard` BMC-Auto Deadlock (`src/controller/mod.rs`, #21, #31):**
+  - Separated true hardware fan faults (`0 RPM` or SDR `cr`/`nc`/`nr`) from healthy (`ok`, `> 0 RPM`) fans dipping below `min_fan_rpm_guard`.
+  - Healthy fans below `min_fan_rpm_guard` no longer hand control back to BMC auto (which on Supermicro X10/X11 boards slowed fans down further in `Standard` mode and permanently deadlocked the server in `emergency-hold`, even across container restarts). Instead, the controller stays in static control, actively boosts duty on only the affected zone(s), escalates (`+failed_fan_boost_pct`) on subsequent ticks if RPM stays low, and latches the boosted floor across the dwell window (`min-rpm-guard-hold`).
+  - Hardware failed-fan handoffs now hold under `failed-fan-hold` rather than sharing `emergency-hold`.
+- **Eliminated False `Thermal emergency active` Alarms (`src/telemetry.rs`, `src/mqtt.rs`, `src/main.rs`, #21, #31):**
+  - Added a single `is_thermal_emergency_state(...)` check wired across Web UI warnings, health confirmation, Prometheus (`dmfc_server_emergency_active`), `/api/rack`, `/api/status`, Home Assistant MQTT `emergency` binary sensor, and webhook/thermal-group emergency triggers so failed-fan handoffs, timed BMC-auto overrides, and `min-rpm-guard` boosts never raise thermal-emergency alerts when temperatures are below threshold.
+  - Fixed `failed-fan` warning copy during BMC-auto handoff to report automatic BMC control rather than claiming remaining fans were boosted, used vendor-neutral `"BMC unreachable"` text on non-Dell hosts, and changed `override-dell-auto` timeline events from `crit` to `info`.
+- **Preserved Per-Zone Telemetry & Vendor-Neutral BMC Auto UI (`src/controller/mod.rs`, `web/index.html`, #21, #31):**
+  - Populated `zones` and external-sensor data across all emergency, failed-fan, override, and recovery snapshots so zone chips, Fan Curve tabs, and zone history remain visible.
+  - Updated host badges to render `FAILED FAN · BMC AUTO` / `OVERRIDE · BMC AUTO` / `EMERGENCY · BMC AUTO` (with `DELL AUTO` on Dell hosts) and updated the `Fan Control` metric card to show `BMC Auto` / `iDRAC Auto` with the handoff reason instead of a stale static percentage.
+- **Tests:** Expanded automated verification to **168** Rust unit/integration tests and **23** Playwright Web UI E2E tests.
+
 ## [1.17.1] - 2026-12-27
 
 ### Added

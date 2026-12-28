@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.2
+
+- Fixed a `min_fan_rpm_guard` BMC-auto deadlock on Supermicro/multi-zone hosts where a healthy (`ok`) fan dipping below `min_fan_rpm_guard` handed control back to BMC auto and stayed permanently locked in `emergency-hold` (#21, #31); healthy low-RPM fans now stay in static mode, boost only affected zone(s), escalate if needed, and hold across the dwell window.
+- Eliminated false `Thermal emergency active` alerts (Web UI, Prometheus, Home Assistant MQTT, webhooks, and thermal groups) during failed-fan handoffs and timed BMC-auto overrides when temperatures are below threshold.
+- Preserved per-zone chips, Fan Curve tabs, and zone history across emergency/failed-fan/override states, and updated Web UI badges and duty cards to display vendor-neutral `FAILED FAN · BMC AUTO` / `BMC Auto`.
+
 ## 1.17.1
 
 - Added clickable **per-zone Fan Curve tabs** (`Z0 CPU`, `Z1 Drive Bays`, etc.) in the Web UI **Fan Curve** card so hosts with independent zones display each zone's exact curve, emergency threshold, hover tooltip, and live operating point.
