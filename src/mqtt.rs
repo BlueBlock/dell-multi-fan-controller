@@ -787,11 +787,12 @@ impl MqttPublisher {
         emergency_threshold_c: i32,
     ) {
         let is_active = snapshot.mode == "static" || snapshot.mode == "dell-dynamic";
-        let emergency = snapshot.mode == "dell-dynamic"
-            || snapshot.reason.contains("emergency")
-            || snapshot
-                .cpu_temp_c
-                .is_some_and(|t| t >= emergency_threshold_c);
+        let emergency = crate::telemetry::is_thermal_emergency_state(
+            &snapshot.mode,
+            &snapshot.reason,
+            snapshot.cpu_temp_c,
+            emergency_threshold_c,
+        );
 
         let mut fans_map = BTreeMap::new();
         let mut fan_names = Vec::with_capacity(snapshot.fans.len());

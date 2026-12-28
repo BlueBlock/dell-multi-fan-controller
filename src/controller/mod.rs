@@ -181,6 +181,12 @@ pub struct ServerState {
     pub group_precool_active: bool,
     /// Per-zone runtime state for independent `fan_zones` curves keyed by `fan_id`.
     pub zone_states: BTreeMap<u8, ZoneState>,
+    /// Epoch until which a `min_fan_rpm_guard` static boost floor is held to prevent sawtooth cycling.
+    pub min_rpm_boost_until_epoch: f64,
+    /// Latched primary static duty floor while holding a `min_fan_rpm_guard` boost.
+    pub min_rpm_boost_primary_floor: u8,
+    /// Per-zone latched duty floors while holding a `min_fan_rpm_guard` boost.
+    pub min_rpm_boost_zone_floors: BTreeMap<u8, u8>,
     /// Dell Redfish thermal profile captured on startup so graceful shutdown restores it cleanly.
     pub redfish_initial_profile: Option<DellThermalProfile>,
     /// Dell Redfish fan-speed offset captured on startup.
@@ -458,6 +464,7 @@ pub fn initial_state(server: &ServerConfig) -> ServerState {
         redfish_last_patch_epoch: 0.0,
         redfish_soundcap_unsupported: false,
         chassis_poll: ChassisPollState::default(),
+        ..ServerState::default()
     }
 }
 
@@ -821,18 +828,35 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
     };
 
     // Detect failed / stalled / below-min-RPM fans only when host is powered on.
-    // Respects per-zone `min_fan_rpm_guard` overrides when a fan is assigned to a zone.
-    let failed_fans: Vec<String> = parsed_fans
-        .iter()
-        .filter(|f| {
-            let min_guard = find_fan_zone_for_fan(server, &f.name)
-                .and_then(|z| z.min_fan_rpm_guard)
-                .or(server.min_fan_rpm_guard);
-            (server.detect_failed_fans && f.degraded)
-                || min_guard.is_some_and(|min_g| f.rpm < min_g)
-        })
-        .map(|f| format!("{} ({} RPM, {})", f.name, f.rpm, f.status))
-        .collect();
+    // Separate true hardware faults (0 RPM or SDR degraded status) from healthy (`ok`, >0 RPM)
+    // fans dipping below a user-configured `min_fan_rpm_guard` — handing an `ok` fan back to BMC
+    // auto mode (e.g. Supermicro Standard/Optimal) can slow that fan further and deadlock forever.
+    let mut hardware_failed_fans: Vec<String> = Vec::new();
+    let mut min_rpm_guard_fans: Vec<String> = Vec::new();
+    let mut min_rpm_affected_zones: HashSet<u8> = HashSet::new();
+    let mut min_rpm_unmapped = false;
+
+    for f in &parsed_fans {
+        let zone = find_fan_zone_for_fan(server, &f.name);
+        let min_guard = zone
+            .and_then(|z| z.min_fan_rpm_guard)
+            .or(server.min_fan_rpm_guard);
+        let desc = format!("{} ({} RPM, {})", f.name, f.rpm, f.status);
+        if server.detect_failed_fans && f.degraded {
+            hardware_failed_fans.push(desc);
+        } else if min_guard.is_some_and(|min_g| f.rpm < min_g) {
+            min_rpm_guard_fans.push(desc);
+            if let Some(z) = zone {
+                min_rpm_affected_zones.insert(z.fan_id);
+            } else {
+                min_rpm_unmapped = true;
+            }
+        }
+    }
+    let mut failed_fans: Vec<String> =
+        Vec::with_capacity(hardware_failed_fans.len() + min_rpm_guard_fans.len());
+    failed_fans.extend(hardware_failed_fans.iter().cloned());
+    failed_fans.extend(min_rpm_guard_fans.iter().cloned());
 
     // Check per-zone or server-wide max RPM runaway guard.
     let rpm_guard_exceeded = parsed_fans.iter().any(|f| {
@@ -955,6 +979,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             redfish_last_patch_epoch: state.redfish_last_patch_epoch,
             redfish_soundcap_unsupported: state.redfish_soundcap_unsupported,
             chassis_poll: state.chassis_poll.clone(),
+            ..ServerState::default()
         };
         let snap = HostTickSnapshot {
             mode: "monitor-only".to_string(),
@@ -1199,6 +1224,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             redfish_last_patch_epoch: rf_last_patch_epoch,
             redfish_soundcap_unsupported: rf_soundcap_unsupported,
             chassis_poll: state.chassis_poll.clone(),
+            ..ServerState::default()
         };
         let snap = HostTickSnapshot {
             mode: "redfish-profile".to_string(),
@@ -1277,8 +1303,10 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         || ext_emergency
         || zone_eval.any_emergency;
 
-    // Hard safety: thermal emergency OR failed fan when not force_static_mode.
-    if any_emergency || (!failed_fans.is_empty() && !server.force_static_mode) {
+    // Hard safety: thermal emergency OR true hardware fan fault when not force_static_mode.
+    // Note: `min_rpm_guard_fans` (healthy `ok` fans with RPM > 0 below `min_fan_rpm_guard`) are
+    // handled by active static duty boosting below rather than handing off to BMC auto mode.
+    if any_emergency || (!hardware_failed_fans.is_empty() && !server.force_static_mode) {
         if server.force_static_mode {
             let emergency_idx = server.fan_curve.len() - 1;
             let mut emergency_fan = server.fan_curve[emergency_idx].fan_pct;
@@ -1292,6 +1320,16 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 "[{}] temp={}C mode=static fan={}% reason=emergency-static-hold threshold={}C",
                 server.name, max_cpu, emergency_fan, server.emergency_threshold_c
             ));
+
+            let emergency_zone_dtos: Vec<ZoneStatusDto> =
+                build_all_zone_dtos(server, emergency_fan, &zone_eval.dtos)
+                    .into_iter()
+                    .map(|mut dto| {
+                        dto.fan_pct = emergency_fan;
+                        dto.reason = "emergency-static-hold".to_string();
+                        dto
+                    })
+                    .collect();
 
             let mut payload = Map::new();
             payload.insert("server".into(), Value::from(server.name.clone()));
@@ -1310,6 +1348,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             }
             insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+            insert_zones_and_external_temps(&mut payload, &emergency_zone_dtos, &ext_statuses);
             debug_logger.write_event(payload);
 
             let next = ServerState {
@@ -1359,16 +1398,25 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 temp_slope_c_per_min: slope_c_per_min,
                 extra_sdr_temps_c,
                 external_sensors: ext_statuses,
+                zones: emergency_zone_dtos,
                 ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
         }
 
-        let enter_reason = if !failed_fans.is_empty() && !any_emergency {
+        let is_failed_fan_only = !hardware_failed_fans.is_empty() && !any_emergency;
+        let enter_reason = if is_failed_fan_only {
             "failed-fan-emergency"
         } else {
             "emergency-enter"
         };
+        let hold_reason = if is_failed_fan_only {
+            "failed-fan-hold"
+        } else {
+            "emergency-hold"
+        };
+        let bmc_auto_zone_dtos = build_all_zone_dtos(server, state.fan_pct, &zone_eval.dtos);
+
         if state.mode != ControlMode::DellDynamic {
             apply_bmc_dynamic(runner, server, saved_supermicro_mode, timeout_seconds)?;
             let auto_desc = if server.bmc_vendor == BmcVendor::Supermicro {
@@ -1398,6 +1446,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             }
             insert_cpu_temps(&mut payload, &cpu_temps_c);
             insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+            insert_zones_and_external_temps(&mut payload, &bmc_auto_zone_dtos, &ext_statuses);
             debug_logger.write_event(payload);
 
             let next = ServerState {
@@ -1447,13 +1496,14 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 temp_slope_c_per_min: slope_c_per_min,
                 extra_sdr_temps_c,
                 external_sensors: ext_statuses,
+                zones: bmc_auto_zone_dtos,
                 ..HostTickSnapshot::default()
             };
             return Ok((next, snap));
         }
 
         log_line(&format!(
-            "[{}] temp={}C mode=dell-dynamic reason=emergency-hold threshold={}C",
+            "[{}] temp={}C mode=dell-dynamic reason={hold_reason} threshold={}C",
             server.name, max_cpu, server.emergency_threshold_c
         ));
 
@@ -1461,7 +1511,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         payload.insert("server".into(), Value::from(server.name.clone()));
         payload.insert("mode".into(), Value::from("dell-dynamic"));
         payload.insert("temp_c".into(), Value::from(max_cpu));
-        payload.insert("reason".into(), Value::from("emergency-hold"));
+        payload.insert("reason".into(), Value::from(hold_reason));
         payload.insert(
             "threshold_c".into(),
             Value::from(server.emergency_threshold_c),
@@ -1473,11 +1523,12 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         }
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+        insert_zones_and_external_temps(&mut payload, &bmc_auto_zone_dtos, &ext_statuses);
         debug_logger.write_event(payload);
 
         let snap = HostTickSnapshot {
             mode: "dell-dynamic".to_string(),
-            reason: "emergency-hold".to_string(),
+            reason: hold_reason.to_string(),
             idrac_reachable: Some(true),
             chassis_power: Some("on".to_string()),
             cpu_temp_c: Some(max_cpu),
@@ -1505,6 +1556,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             temp_slope_c_per_min: slope_c_per_min,
             extra_sdr_temps_c,
             external_sensors: ext_statuses,
+            zones: bmc_auto_zone_dtos,
             ..HostTickSnapshot::default()
         };
         let mut next_state = state.clone();
@@ -1564,6 +1616,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 temp_slope_c_per_min: slope_c_per_min,
                 extra_sdr_temps_c,
                 external_sensors: ext_statuses,
+                zones: build_all_zone_dtos(server, state.fan_pct, &zone_eval.dtos),
                 active_override: Some(ov.mode.as_label()),
                 override_remaining_seconds: Some(ov.remaining_seconds(now_epoch)),
                 ..HostTickSnapshot::default()
@@ -1706,8 +1759,10 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         if let Some(w) = power_watts {
             payload.insert("power_watts".into(), Value::from(w));
         }
+        let await_zone_dtos = build_all_zone_dtos(server, state.fan_pct, &zone_eval.dtos);
         insert_cpu_temps(&mut payload, &cpu_temps_c);
         insert_ambient_temps(&mut payload, inlet_temp, exhaust_temp);
+        insert_zones_and_external_temps(&mut payload, &await_zone_dtos, &ext_statuses);
         debug_logger.write_event(payload);
 
         let snap = HostTickSnapshot {
@@ -1740,6 +1795,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             temp_slope_c_per_min: slope_c_per_min,
             extra_sdr_temps_c,
             external_sensors: ext_statuses,
+            zones: await_zone_dtos,
             ..HostTickSnapshot::default()
         };
         let mut next_state = state.clone();
@@ -1929,8 +1985,16 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         }
     }
 
-    // Hard safety: under force_static_mode, a failed/stalled fan ALWAYS boosts remaining fans.
-    if !failed_fans.is_empty() {
+    // Hard safety:
+    // - True hardware-failed fans (under force_static_mode) boost ALL fans to at least curve top + boost.
+    // - Healthy (`ok`, >0 RPM) fans dipping below `min_fan_rpm_guard` stay in static mode (never
+    //   handing off to BMC auto which can slow the fan further and deadlock) and boost static duty
+    //   on the affected zone(s), latching through dwell (`min-rpm-guard-hold`) to avoid sawtooth cycling.
+    let mut next_min_rpm_until = 0.0_f64;
+    let mut next_min_rpm_primary_floor = 0_u8;
+    let mut next_min_rpm_zone_floors: BTreeMap<u8, u8> = BTreeMap::new();
+
+    if !hardware_failed_fans.is_empty() {
         let top = server.fan_curve.last().map_or(50, |b| b.fan_pct);
         desired_fan = desired_fan
             .saturating_add(server.failed_fan_boost_pct)
@@ -1955,6 +2019,72 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                     dto.reason = format!("{}+failed-fan-boost", dto.reason);
                 }
             }
+        }
+    } else if !min_rpm_guard_fans.is_empty() {
+        let step_pct = server.failed_fan_boost_pct.max(10);
+        next_min_rpm_until = now_epoch + eff_dwell.max(60) as f64;
+        if !server.all_zones_independent() {
+            let top = server.fan_curve.last().map_or(50, |b| b.fan_pct);
+            let base = if state.initialized {
+                state.min_rpm_boost_primary_floor.max(desired_fan)
+            } else {
+                desired_fan
+            };
+            let boosted = base.saturating_add(step_pct).max(top).min(100);
+            desired_fan = boosted;
+            next_min_rpm_primary_floor = boosted;
+        }
+        for (fan_id, z_pct) in &mut zone_eval.overrides {
+            if min_rpm_unmapped || min_rpm_affected_zones.contains(fan_id) {
+                let prev_floor = state
+                    .min_rpm_boost_zone_floors
+                    .get(fan_id)
+                    .copied()
+                    .unwrap_or(0);
+                let boosted = prev_floor.max(*z_pct).saturating_add(step_pct).min(100);
+                *z_pct = boosted;
+                next_min_rpm_zone_floors.insert(*fan_id, boosted);
+                if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                    dto.fan_pct = boosted;
+                    dto.reason = format!("{}+min-rpm-guard-boost", dto.reason);
+                }
+            } else if now_epoch < state.min_rpm_boost_until_epoch {
+                if let Some(&prev_floor) = state.min_rpm_boost_zone_floors.get(fan_id) {
+                    if prev_floor > *z_pct {
+                        *z_pct = prev_floor;
+                        next_min_rpm_zone_floors.insert(*fan_id, prev_floor);
+                        if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                            dto.fan_pct = prev_floor;
+                            dto.reason = format!("{}+min-rpm-guard-hold", dto.reason);
+                        }
+                    }
+                }
+            }
+        }
+        reason_parts.push("min-rpm-guard-boost".to_string());
+    } else if now_epoch < state.min_rpm_boost_until_epoch {
+        let mut holding_any = false;
+        if !server.all_zones_independent() && state.min_rpm_boost_primary_floor > desired_fan {
+            desired_fan = state.min_rpm_boost_primary_floor;
+            next_min_rpm_primary_floor = state.min_rpm_boost_primary_floor;
+            holding_any = true;
+        }
+        for (fan_id, z_pct) in &mut zone_eval.overrides {
+            if let Some(&floor) = state.min_rpm_boost_zone_floors.get(fan_id) {
+                if floor > *z_pct {
+                    *z_pct = floor;
+                    next_min_rpm_zone_floors.insert(*fan_id, floor);
+                    holding_any = true;
+                    if let Some(dto) = zone_eval.dtos.iter_mut().find(|d| d.fan_id == *fan_id) {
+                        dto.fan_pct = floor;
+                        dto.reason = format!("{}+min-rpm-guard-hold", dto.reason);
+                    }
+                }
+            }
+        }
+        if holding_any {
+            next_min_rpm_until = state.min_rpm_boost_until_epoch;
+            reason_parts.push("min-rpm-guard-hold".to_string());
         }
     }
 
@@ -2098,6 +2228,9 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             saved_supermicro_mode,
             group_precool_active: group_precool_active_next,
             zone_states: zone_eval.next_states,
+            min_rpm_boost_until_epoch: next_min_rpm_until,
+            min_rpm_boost_primary_floor: next_min_rpm_primary_floor,
+            min_rpm_boost_zone_floors: next_min_rpm_zone_floors,
             ..ServerState::default()
         };
         let snap = HostTickSnapshot {
@@ -2222,6 +2355,9 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         saved_supermicro_mode,
         group_precool_active: group_precool_active_next,
         zone_states: zone_eval.next_states,
+        min_rpm_boost_until_epoch: next_min_rpm_until,
+        min_rpm_boost_primary_floor: next_min_rpm_primary_floor,
+        min_rpm_boost_zone_floors: next_min_rpm_zone_floors,
         ..ServerState::default()
     };
     let snap = HostTickSnapshot {

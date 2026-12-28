@@ -2255,4 +2255,59 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("renders vendor-neutral FAILED FAN · BMC AUTO badge, BMC Auto duty box, and preserved zone tabs on Supermicro hosts", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    await page.route("**/api/status", async (route) => {
+      const resp = await route.fetch();
+      const data = await resp.json();
+      const sm = {
+        ...data.servers[1],
+        index: 0,
+        name: "truenas-x10",
+        bmc_vendor: "supermicro",
+        mode: "dell-dynamic",
+        reason: "failed-fan-hold",
+        cpu_temp_c: 45,
+        fan_pct: 25,
+        failed_fans: ["FAN5 (0 RPM, cr)"],
+        warnings: [
+          {
+            level: "crit",
+            code: "failed-fan",
+            message: "Failed or stalled fan detected (FAN5 (0 RPM, cr)) — handed off to BMC automatic control",
+          },
+        ],
+      };
+      data.servers = [sm];
+      data.fleet.total_servers = 1;
+      data.fleet.active_servers = 1;
+      data.fleet.emergency_servers = 0;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(data) });
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#version-badge")).toHaveText(/^v\d+\.\d+\.\d+/);
+    await expect(page.locator("#servers-grid .server-card")).toHaveCount(1);
+
+    const badges = page.locator('#server-0 [data-slot="badges"]');
+    await expect(badges).toContainText("FAILED FAN · BMC AUTO");
+    await expect(badges).toContainText("IPMI ONLINE");
+    await expect(badges).toContainText("SUPERMICRO EXP");
+    await expect(badges).not.toContainText("DELL-DYNAMIC");
+
+    // Fan Control metric box shows BMC Auto instead of a stale static percentage.
+    const metrics = page.locator('#server-0 [data-slot="metrics"]');
+    await expect(metrics).toContainText("BMC Auto");
+    await expect(metrics).toContainText("Failed-fan BMC handoff");
+
+    // No false thermal emergency banner, and both zone chips + Fan Curve zone tabs stay visible!
+    const warnings = page.locator('#server-0 [data-slot="warnings"]');
+    await expect(warnings).toContainText("handed off to BMC automatic control");
+    await expect(warnings).not.toContainText("Thermal emergency active");
+    await expect(page.locator('#server-0 [data-slot="ext-sensors"]')).toContainText("Z1 Drive Bays");
+    await expect(page.locator('#server-0 [data-slot="curve-tabs"]')).toBeVisible();
+
+    health.assertHealthy();
+  });
 });

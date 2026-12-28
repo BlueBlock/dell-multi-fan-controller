@@ -2535,9 +2535,12 @@ fn spawn_active_workers(
                         }
 
                         // Webhook alerts for emergency enter/exit and RPM-guard reasserts
-                        let now_emerg = (snapshot.mode == "dell-dynamic"
-                            && snapshot.reason != "override-dell-auto")
-                            || snapshot.reason.contains("emergency");
+                        let now_emerg = dell_multi_fan_controller::telemetry::is_thermal_emergency_state(
+                            &snapshot.mode,
+                            &snapshot.reason,
+                            snapshot.cpu_temp_c,
+                            server.emergency_threshold_c,
+                        );
                         if let Some(group_name) = server.effective_thermal_group() {
                             grp_coord.report_emergency(group_name, &server_name, now_emerg);
                         } else {
