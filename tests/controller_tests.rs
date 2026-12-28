@@ -13420,3 +13420,375 @@ fn hardware_failed_fan_and_dell_auto_override_never_emit_false_thermal_emergency
     assert_eq!(snap6.reason, "await-recovery");
     assert_eq!(snap6.zones.len(), 2);
 }
+
+#[test]
+fn reverse_proxy_csrf_origin_normalization_forwarded_host_and_secure_cookies() {
+    use dell_multi_fan_controller::auth::{
+        is_local_or_private_proxy_ip, verify_csrf_and_origin, verify_csrf_and_origin_with_proxy,
+    };
+    use dell_multi_fan_controller::config::ForwardAuthConfig;
+    use dell_multi_fan_controller::web::WebAuthRuntimeConfig;
+
+    // 1. Local/proxy peer classifier (loopback, link-local, Tailscale CGNAT, IPv6 ULA vs doc/public)
+    assert!(is_local_or_private_proxy_ip("127.0.0.1"));
+    assert!(is_local_or_private_proxy_ip("::1"));
+    assert!(is_local_or_private_proxy_ip("::ffff:127.0.0.1"));
+    assert!(is_local_or_private_proxy_ip("100.64.0.5"));
+    assert!(is_local_or_private_proxy_ip("169.254.1.10"));
+    assert!(is_local_or_private_proxy_ip("fc00::1"));
+    assert!(is_local_or_private_proxy_ip("fe80::1"));
+    assert!(!is_local_or_private_proxy_ip("192.0.2.10"));
+    assert!(!is_local_or_private_proxy_ip("198.51.100.99"));
+    assert!(!is_local_or_private_proxy_ip("not-an-ip"));
+
+    // 2. Default-port normalization (Origin omits :443/:80 while some proxies keep it on Host)
+    assert!(verify_csrf_and_origin(
+        Some("1"),
+        Some("https://fans.example.com"),
+        Some("fans.example.com:443"),
+    )
+    .is_ok());
+    assert!(verify_csrf_and_origin(
+        Some("1"),
+        Some("http://fans.example.com"),
+        Some("fans.example.com:80"),
+    )
+    .is_ok());
+    assert!(verify_csrf_and_origin(
+        Some("1"),
+        Some("https://[2001:db8::1]"),
+        Some("[2001:db8::1]:443"),
+    )
+    .is_ok());
+    // Scheme/port mismatch must still be rejected
+    assert!(verify_csrf_and_origin(
+        Some("1"),
+        Some("http://fans.example.com"),
+        Some("fans.example.com:443"),
+    )
+    .is_err());
+    // Trusted X-Forwarded-Host fallback when proxy rewrites Host to upstream container name
+    assert!(verify_csrf_and_origin_with_proxy(
+        Some("1"),
+        Some("https://fans.example.com"),
+        Some("dmfc:8080"),
+        Some("fans.example.com, internal.example.com"),
+    )
+    .is_ok());
+    assert!(verify_csrf_and_origin_with_proxy(
+        Some("1"),
+        Some("https://evil.example"),
+        Some("dmfc:8080"),
+        Some("fans.example.com"),
+    )
+    .is_err());
+
+    // 3. End-to-end router check: login + logout behind trusted HTTPS reverse proxy vs untrusted peer
+    let tmp = TempDir::new().unwrap();
+    let auth = Arc::new(AuthManager::with_options(
+        tmp.path(),
+        true,
+        1_000,
+        Some("setup-tok-proxy".to_string()),
+        false,
+        false,
+    ));
+    auth.setup_admin(Some("setup-tok-proxy"), "SuperSecret123!", false, 1000.0)
+        .unwrap();
+
+    let (_cfg, servers, tele) = build_demo_fixture();
+    let mut ctx = WebContext::read_only(Arc::new(RwLock::new(tele)), Arc::new(servers), 10, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    let runner = MockIpmi::from_outputs(&[]);
+    let login_body = r#"{"username":"admin","password":"SuperSecret123!"}"#;
+
+    // 3a. Trusted local reverse proxy (127.0.0.1) rewriting Host to dmfc:8080 + X-Forwarded-Host + X-Forwarded-Proto: https
+    let proxy_headers = vec![
+        (
+            "X-Forwarded-Host".to_string(),
+            "fans.example.com".to_string(),
+        ),
+        ("X-Forwarded-Proto".to_string(), "https".to_string()),
+    ];
+    let resp_https = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("https://fans.example.com"),
+            host_header: Some("dmfc:8080"),
+            peer_ip: Some("127.0.0.1"),
+            extra_headers: &proxy_headers,
+            ..HttpRequestMeta::default()
+        },
+        Some(login_body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_https.status_code, 200);
+    let set_cookie_https = resp_https
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(
+        set_cookie_https.contains("; Secure"),
+        "Expected Secure flag behind HTTPS proxy, got: {set_cookie_https}"
+    );
+
+    // 3b. Plain HTTP request (no X-Forwarded-Proto) omits `; Secure` so direct LAN HTTP continues to work
+    let resp_http = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("http://127.0.0.1:8080"),
+            host_header: Some("127.0.0.1:8080"),
+            peer_ip: Some("127.0.0.1"),
+            ..HttpRequestMeta::default()
+        },
+        Some(login_body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_http.status_code, 200);
+    let set_cookie_http = resp_http
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(
+        !set_cookie_http.contains("; Secure"),
+        "Plain HTTP login must not set Secure cookie: {set_cookie_http}"
+    );
+
+    // 3c. Logout behind RFC 7239 `Forwarded: proto=https;host="fans.example.com"` also sets `; Secure`
+    let rfc7239_headers = vec![(
+        "Forwarded".to_string(),
+        "for=198.51.100.5;proto=https;host=\"fans.example.com\"".to_string(),
+    )];
+    let resp_logout = route_request_full(
+        "POST",
+        "/api/auth/logout",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("https://fans.example.com"),
+            host_header: Some("dmfc:8080"),
+            peer_ip: Some("::1"),
+            extra_headers: &rfc7239_headers,
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_logout.status_code, 200);
+    let clear_cookie = resp_logout
+        .extra_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| v.as_str())
+        .unwrap();
+    assert!(clear_cookie.contains("Max-Age=0"));
+    assert!(clear_cookie.contains("; Secure"));
+
+    // 3d. Untrusted public peer (198.51.100.99) spoofing X-Forwarded-Host must be REJECTED (403)
+    let resp_spoof = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("https://fans.example.com"),
+            host_header: Some("dmfc:8080"),
+            peer_ip: Some("198.51.100.99"),
+            extra_headers: &proxy_headers,
+            ..HttpRequestMeta::default()
+        },
+        Some(login_body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_spoof.status_code, 403);
+
+    // 3e. When forward_auth is enabled with explicit trusted_proxy_cidrs, ONLY matching CIDRs are trusted
+    *ctx.web_auth_config.write().unwrap() = WebAuthRuntimeConfig::from_parts(
+        false,
+        true,
+        Some(ForwardAuthConfig {
+            enabled: true,
+            trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+            ..ForwardAuthConfig::default()
+        }),
+    );
+    let resp_cidr_ok = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("https://fans.example.com"),
+            host_header: Some("dmfc:8080"),
+            peer_ip: Some("192.0.2.10"),
+            extra_headers: &proxy_headers,
+            ..HttpRequestMeta::default()
+        },
+        Some(login_body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_cidr_ok.status_code, 200);
+    let resp_cidr_denied = route_request_full(
+        "POST",
+        "/api/auth/login",
+        HttpRequestMeta {
+            csrf_header: Some("1"),
+            origin_header: Some("https://fans.example.com"),
+            host_header: Some("dmfc:8080"),
+            peer_ip: Some("127.0.0.1"),
+            extra_headers: &proxy_headers,
+            ..HttpRequestMeta::default()
+        },
+        Some(login_body),
+        &ctx,
+        &runner,
+    );
+    assert_eq!(resp_cidr_denied.status_code, 403);
+}
+
+#[test]
+fn chunked_http_body_decoder_and_live_tcp_proxy_requests() {
+    use dell_multi_fan_controller::web::{decode_chunked_body, ChunkDecodeError};
+
+    // 1. Unit tests for RFC 9112 chunked decoder
+    assert_eq!(
+        decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n", 1024),
+        Ok(Some(b"hello".to_vec()))
+    );
+    assert_eq!(
+        decode_chunked_body(
+            b"4;ext=1\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\nX-Trailer: ok\r\n\r\n",
+            1024
+        ),
+        Ok(Some(b"{\"a\":1}".to_vec()))
+    );
+    assert_eq!(decode_chunked_body(b"5\r\nhel", 1024), Ok(None));
+    assert_eq!(
+        decode_chunked_body(b"0\r\n\r\n", 1024),
+        Ok(Some(Vec::new()))
+    );
+    assert_eq!(
+        decode_chunked_body(b"6\r\n123456\r\n0\r\n\r\n", 4),
+        Err(ChunkDecodeError::TooLarge)
+    );
+    assert_eq!(
+        decode_chunked_body(b"zz\r\nhello\r\n0\r\n\r\n", 1024),
+        Err(ChunkDecodeError::Malformed)
+    );
+    assert_eq!(
+        decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n", 1024),
+        Err(ChunkDecodeError::Malformed)
+    );
+
+    // 2. Live TCP round-trips via spawn_web_server
+    let (_cfg, servers, tele) = build_demo_fixture();
+    let overrides = OverrideStore::default();
+    let mut ctx = WebContext::read_only(Arc::new(RwLock::new(tele)), Arc::new(servers), 10, false);
+    ctx.override_store = Some(overrides.clone());
+    ctx.control_token = Some(SecretString::new("proxy-test-token"));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (addr, handle) = spawn_web_server("127.0.0.1:0", Arc::new(ctx), Arc::clone(&stop)).unwrap();
+
+    // 2a. Chunked POST /api/override with Expect: 100-continue + rewritten Host + X-Forwarded-Host
+    let mut s1 = TcpStream::connect(&addr).unwrap();
+    s1.set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let payload = r#"{"server":"compute-1u-01","profile":"fixed:55","ttl_seconds":120}"#;
+    let part1 = &payload[..25];
+    let part2 = &payload[25..];
+    let req_head = "POST /api/override HTTP/1.1\r\n\
+         Host: dmfc:8080\r\n\
+         X-Forwarded-Host: fans.example.com\r\n\
+         Origin: https://fans.example.com\r\n\
+         Authorization: Bearer proxy-test-token\r\n\
+         X-DMFC-CSRF: 1\r\n\
+         Expect: 100-continue\r\n\
+         Transfer-Encoding: chunked\r\n\r\n";
+    s1.write_all(req_head.as_bytes()).unwrap();
+    s1.flush().unwrap();
+
+    let mut continue_buf = [0u8; 64];
+    let n_cont = s1.read(&mut continue_buf).unwrap();
+    let cont_str = String::from_utf8_lossy(&continue_buf[..n_cont]);
+    assert!(
+        cont_str.starts_with("HTTP/1.1 100 Continue"),
+        "Expected 100 Continue, got: {cont_str}"
+    );
+
+    let chunk1 = format!("{:x}\r\n{}\r\n", part1.len(), part1);
+    let chunk2 = format!("{:x}\r\n{}\r\n0\r\n\r\n", part2.len(), part2);
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    s1.write_all(chunk1.as_bytes()).unwrap();
+    s1.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    s1.write_all(chunk2.as_bytes()).unwrap();
+    s1.flush().unwrap();
+
+    let mut resp1 = String::new();
+    s1.read_to_string(&mut resp1).unwrap();
+    assert!(
+        resp1.starts_with("HTTP/1.1 200 OK"),
+        "Expected 200 OK for chunked override, got: {resp1}"
+    );
+    assert!(overrides.get_active("compute-1u-01", 1000.0).is_some());
+
+    // 2b. Large SSO cookie/JWT header (~10 KB, previously truncated at 8 KB) succeeds under 16 KB cap
+    let mut s2 = TcpStream::connect(&addr).unwrap();
+    let big_cookie = "a".repeat(10_000);
+    let req2 = format!(
+        "GET /healthz HTTP/1.1\r\nHost: fans.example.com\r\nCookie: sso={big_cookie}\r\n\r\n"
+    );
+    s2.write_all(req2.as_bytes()).unwrap();
+    s2.flush().unwrap();
+    let mut resp2 = String::new();
+    s2.read_to_string(&mut resp2).unwrap();
+    assert!(
+        resp2.starts_with("HTTP/1.1 200 OK"),
+        "Expected 200 OK for 10 KB header, got: {resp2}"
+    );
+
+    // 2c. Oversized header (> 16 KB) cleanly returns 431 Request Header Fields Too Large
+    let mut s3 = TcpStream::connect(&addr).unwrap();
+    let huge_cookie = "b".repeat(17_000);
+    let req3 = format!(
+        "GET /healthz HTTP/1.1\r\nHost: fans.example.com\r\nCookie: sso={huge_cookie}\r\n\r\n"
+    );
+    let _ = s3.write_all(req3.as_bytes());
+    let _ = s3.flush();
+    let mut resp3 = String::new();
+    let _ = s3.read_to_string(&mut resp3);
+    assert!(
+        resp3.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+        "Expected 431 for >16 KB headers, got: {resp3}"
+    );
+
+    // 2d. Malformed chunked body returns 400 Bad Request
+    let mut s4 = TcpStream::connect(&addr).unwrap();
+    let req4 = "POST /api/override HTTP/1.1\r\n\
+        Host: 127.0.0.1:8080\r\n\
+        Authorization: Bearer proxy-test-token\r\n\
+        X-DMFC-CSRF: 1\r\n\
+        Transfer-Encoding: chunked\r\n\r\n\
+        NOTHEX\r\nhello\r\n0\r\n\r\n";
+    s4.write_all(req4.as_bytes()).unwrap();
+    s4.flush().unwrap();
+    let mut resp4 = String::new();
+    s4.read_to_string(&mut resp4).unwrap();
+    assert!(
+        resp4.starts_with("HTTP/1.1 400 Bad Request"),
+        "Expected 400 Bad Request for malformed chunked body, got: {resp4}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = handle.join();
+}

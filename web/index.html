@@ -3270,11 +3270,14 @@ details.ed-advanced-drawer[open] > summary::before {
 
   setInterval(renderPendingConfirmBanner, 1000);
 
-  // Resolve API paths relative to the current pathname so the UI works both standalone (/)
-  // and behind subpath reverse proxies or Home Assistant Ingress (/api/hassio_ingress/<token>/).
+  // Resolve API paths relative to the current pathname so the UI works standalone (/),
+  // behind subpath reverse proxies with or without a trailing slash (/fans or /fans/),
+  // and behind Home Assistant Ingress (/api/hassio_ingress/<token>/).
   const API_BASE = (() => {
     const p = window.location.pathname || "/";
-    return p.endsWith("/") ? p : p.replace(/\/[^/]*$/, "/");
+    if (p.endsWith("/")) return p;
+    if (/\/index\.html?$/i.test(p)) return p.replace(/\/[^/]*$/, "/");
+    return p + "/";
   })();
   function apiUrl(path) {
     return API_BASE + String(path).replace(/^\/+/, "");

@@ -2310,4 +2310,40 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     health.assertHealthy();
   });
+
+  test("works behind a stripped subpath reverse proxy without a trailing slash (/fans)", async ({ page, baseURL }) => {
+    const health = attachHealthMonitors(page);
+    const prefix = "/fans";
+    const prefixedApiHits = [];
+    const rootApiHits = [];
+
+    await page.route("**/*", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === prefix || url.pathname.startsWith(`${prefix}/`)) {
+        const stripped = url.pathname.slice(prefix.length) || "/";
+        if (stripped.startsWith("/api/")) prefixedApiHits.push(stripped);
+        const upstream = await page.request.fetch(`${baseURL}${stripped}${url.search}`, {
+          method: route.request().method(),
+        });
+        await route.fulfill({
+          status: upstream.status(),
+          headers: upstream.headers(),
+          body: await upstream.body(),
+        });
+      } else if (url.pathname.startsWith("/api/")) {
+        rootApiHits.push(url.pathname);
+        await route.fulfill({ status: 404, body: "Root API path leaked outside /fans subpath" });
+      } else {
+        await route.continue();
+      }
+    });
+
+    await page.goto(prefix);
+    await waitForDashboardReady(page);
+    expect(rootApiHits, "API calls must stay inside /fans subpath").toEqual([]);
+    expect(prefixedApiHits).toContain("/api/status");
+    expect(prefixedApiHits).toContain("/api/events");
+    expect(prefixedApiHits).toContain("/api/history");
+    health.assertHealthy();
+  });
 });

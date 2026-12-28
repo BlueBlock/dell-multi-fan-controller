@@ -586,6 +586,40 @@ Ready-to-use deployment templates live in `deploy/` and `dell-multi-fan-controll
 | `failback_delay_seconds` | integer | `60` | Continuous primary recovery seconds before promoted standby yields back (`>= 5`) |
 | `primary_timeout_seconds` | integer | `5` | Per-probe HTTP connect/read timeout in seconds (`>= 1`) |
 
+### Reverse Proxy Setup (Traefik, Nginx, Caddy, Nginx Proxy Manager)
+
+The embedded Web UI is a single self-contained HTML page using standard JSON `fetch()` polling (no external CDNs, no WebSockets, and no SSE buffering quirks). It sends `Referrer-Policy: same-origin` and `X-Frame-Options: SAMEORIGIN`, supports up to 16 KB request headers and `Transfer-Encoding: chunked` request bodies, automatically appends `; Secure` to session cookies when a trusted proxy sends `X-Forwarded-Proto: https`, and works on both dedicated subdomains and stripped subpaths (`/fans` or `/fans/`).
+
+- **Traefik (Docker labels — subdomain):**
+  ```yaml
+  labels:
+    - "traefik.enable=true"
+    - "traefik.http.routers.dmfc.rule=Host(`fans.example.com`)"
+    - "traefik.http.routers.dmfc.entrypoints=websecure"
+    - "traefik.http.routers.dmfc.tls=true"
+    - "traefik.http.services.dmfc.loadbalancer.server.port=8080"
+  ```
+  *(For a subpath like `PathPrefix(\`/fans\`)`, pair it with a `stripprefix` middleware stripping `/fans`; both `/fans` and `/fans/` resolve API calls cleanly.)*
+- **Nginx:**
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:8080;
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Host $host;
+      proxy_set_header X-Forwarded-Proto $scheme;
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  }
+  ```
+- **Caddy:**
+  ```caddyfile
+  fans.example.com {
+      reverse_proxy 127.0.0.1:8080
+  }
+  ```
+- **Nginx Proxy Manager (NPM):** Point a Proxy Host to `http://<container-or-host>:8080` (no WebSockets toggle required).
+
+*(Tip: When `forward_auth` is enabled, `X-Forwarded-Host` and `X-Forwarded-Proto` are trusted strictly from `forward_auth.trusted_proxy_cidrs`; when `forward_auth` is off, they are accepted from local/private/Tailscale proxy peers so proxies that rewrite `Host` still pass CSRF `Origin` validation.)*
+
 ### Multi-User RBAC & Reverse-Proxy Forward-Auth SSO
 
 Single-admin home installs continue to use a single-password login modal with zero role clutter. For shared teams or enterprise ops, switch **Interface Mode** to `Enterprise` in **Settings → Global & Security** (or set `"ui_profile": "enterprise"`) to manage local **Users & Roles (RBAC)** and **Reverse-Proxy Forward-Auth SSO**:
