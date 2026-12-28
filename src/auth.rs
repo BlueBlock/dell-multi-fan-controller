@@ -1566,11 +1566,58 @@ pub fn extract_cookie(cookie_header: Option<&str>, name: &str) -> Option<String>
     None
 }
 
-/// Verify CSRF header (`X-DMFC-CSRF: 1`) and same-origin `Origin` vs `Host` (when `Origin` is present).
+/// Return `true` when `ip_str` parses as a loopback, RFC 1918 private, CGNAT/Tailscale,
+/// link-local, or IPv6 ULA address suitable for a local/homelab reverse proxy peer.
+pub fn is_local_or_private_proxy_ip(ip_str: &str) -> bool {
+    let trimmed = ip_str.trim().trim_start_matches('[').trim_end_matches(']');
+    let Ok(addr) = trimmed.parse::<IpAddr>() else {
+        return false;
+    };
+    let normalized = match addr {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    match normalized {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            v6.is_loopback() || is_ula || is_link_local
+        }
+    }
+}
+
+fn normalize_host_for_scheme(host: &str, scheme: &str) -> String {
+    let lower = host.trim().trim_matches('"').to_ascii_lowercase();
+    match scheme {
+        "https" => lower.strip_suffix(":443").unwrap_or(&lower).to_string(),
+        "http" => lower.strip_suffix(":80").unwrap_or(&lower).to_string(),
+        _ => lower,
+    }
+}
+
+/// Verify CSRF header (`X-DMFC-CSRF: 1`) and same-origin `Origin` vs `Host` (when `Origin` is present),
+/// normalizing scheme default ports (`:443` for `https`, `:80` for `http`).
 pub fn verify_csrf_and_origin(
     csrf_header: Option<&str>,
     origin_header: Option<&str>,
     host_header: Option<&str>,
+) -> Result<(), String> {
+    verify_csrf_and_origin_with_proxy(csrf_header, origin_header, host_header, None)
+}
+
+/// Verify CSRF header (`X-DMFC-CSRF: 1`) and same-origin `Origin` against `Host` or an already
+/// peer-verified `X-Forwarded-Host` / RFC 7239 `Forwarded` host (normalizing scheme default ports).
+pub fn verify_csrf_and_origin_with_proxy(
+    csrf_header: Option<&str>,
+    origin_header: Option<&str>,
+    host_header: Option<&str>,
+    trusted_forwarded_host: Option<&str>,
 ) -> Result<(), String> {
     if csrf_header.map(str::trim) != Some("1") {
         return Err("Missing required X-DMFC-CSRF header".to_string());
@@ -1579,13 +1626,31 @@ pub fn verify_csrf_and_origin(
         if origin.eq_ignore_ascii_case("null") {
             return Err("Rejected null Origin header".to_string());
         }
-        let origin_host = origin
-            .strip_prefix("https://")
-            .or_else(|| origin.strip_prefix("http://"))
-            .map(|rest| rest.split('/').next().unwrap_or_default())
-            .unwrap_or_default();
-        if let Some(host) = host_header.map(str::trim).filter(|s| !s.is_empty()) {
-            if !origin_host.eq_ignore_ascii_case(host) {
+        let (scheme, rest) = if origin.len() >= 8 && origin[..8].eq_ignore_ascii_case("https://") {
+            ("https", &origin[8..])
+        } else if origin.len() >= 7 && origin[..7].eq_ignore_ascii_case("http://") {
+            ("http", &origin[7..])
+        } else {
+            return Err("Cross-origin request rejected (unsupported Origin scheme)".to_string());
+        };
+        let origin_host = rest.split('/').next().unwrap_or_default().trim();
+        if origin_host.is_empty() {
+            return Err("Cross-origin request rejected (empty Origin host)".to_string());
+        }
+        let norm_origin = normalize_host_for_scheme(origin_host, scheme);
+
+        let raw_host = host_header.map(str::trim).filter(|s| !s.is_empty());
+        let fwd_host = trusted_forwarded_host
+            .and_then(|v| v.split(',').next())
+            .map(|v| v.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty());
+
+        if raw_host.is_some() || fwd_host.is_some() {
+            let matches_host =
+                raw_host.is_some_and(|h| normalize_host_for_scheme(h, scheme) == norm_origin);
+            let matches_fwd =
+                fwd_host.is_some_and(|h| normalize_host_for_scheme(h, scheme) == norm_origin);
+            if !matches_host && !matches_fwd {
                 return Err(
                     "Cross-origin request rejected (Origin does not match Host)".to_string()
                 );
@@ -1597,12 +1662,25 @@ pub fn verify_csrf_and_origin(
 
 /// Build an `HttpOnly; SameSite=Strict` session `Set-Cookie` header value.
 pub fn build_session_cookie(token: &str, max_age_secs: u64) -> String {
+    build_session_cookie_with_secure(token, max_age_secs, false)
+}
+
+/// Build an `HttpOnly; SameSite=Strict` session `Set-Cookie` header value, appending `; Secure`
+/// when `secure` is `true` (e.g., behind a trusted HTTPS reverse proxy).
+pub fn build_session_cookie_with_secure(token: &str, max_age_secs: u64, secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}"
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}{sec}"
     )
 }
 
 /// Build a clearing `Set-Cookie` header value for logout.
 pub fn build_clear_session_cookie() -> String {
-    format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    build_clear_session_cookie_with_secure(false)
+}
+
+/// Build a clearing `Set-Cookie` header value for logout, appending `; Secure` when `secure` is `true`.
+pub fn build_clear_session_cookie_with_secure(secure: bool) -> String {
+    let sec = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{sec}")
 }

@@ -1,8 +1,9 @@
 use crate::audit::{AuditEntry, AuditLogger};
 use crate::auth::{
-    build_clear_session_cookie, build_session_cookie, constant_time_eq, extract_cookie,
-    ip_matches_any_cidr, parse_cidr_list, verify_csrf_and_origin, AuthManager, IpCidr,
-    ResolvedIdentity, Role, CSRF_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
+    build_clear_session_cookie_with_secure, build_session_cookie_with_secure, constant_time_eq,
+    extract_cookie, ip_matches_any_cidr, is_local_or_private_proxy_ip, parse_cidr_list,
+    verify_csrf_and_origin_with_proxy, AuthManager, IpCidr, ResolvedIdentity, Role,
+    CSRF_HEADER_NAME, SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECS,
 };
 use crate::baseline::{BaselineStore, FAN_BEARING_DRIFT_CODE, THERMAL_DRIFT_CODE};
 use crate::calibrate::{
@@ -40,9 +41,84 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../web/index.html");
-const MAX_HTTP_HEADER_BYTES: usize = 8192;
+const MAX_HTTP_HEADER_BYTES: usize = 16_384;
 const MAX_HTTP_BODY_BYTES: usize = 262_144;
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
+
+/// Error returned while decoding an HTTP/1.1 `Transfer-Encoding: chunked` request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkDecodeError {
+    Malformed,
+    TooLarge,
+}
+
+/// Incrementally decode an HTTP/1.1 `Transfer-Encoding: chunked` request body (RFC 9112 §7.1).
+///
+/// - Returns `Ok(None)` when more bytes are still needed from the TCP stream.
+/// - Returns `Ok(Some(body))` once the terminating `0\r\n...\r\n` chunk and trailers complete.
+/// - Returns `Err(ChunkDecodeError::TooLarge)` if the decoded body exceeds `max_bytes`.
+/// - Returns `Err(ChunkDecodeError::Malformed)` if chunk framing or hex sizes are invalid.
+pub fn decode_chunked_body(
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ChunkDecodeError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            if raw.len().saturating_sub(pos) > 128 {
+                return Err(ChunkDecodeError::Malformed);
+            }
+            return Ok(None);
+        };
+        let line_end = pos + rel_crlf;
+        let line =
+            std::str::from_utf8(&raw[pos..line_end]).map_err(|_| ChunkDecodeError::Malformed)?;
+        let size_hex = line.split(';').next().unwrap_or_default().trim();
+        if size_hex.is_empty() {
+            return Err(ChunkDecodeError::Malformed);
+        }
+        let chunk_size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| ChunkDecodeError::Malformed)?;
+        pos = line_end + 2;
+
+        if chunk_size == 0 {
+            // Consume optional trailer header lines until the terminating blank line `\r\n`.
+            loop {
+                if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+                    return Ok(Some(out));
+                }
+                let Some(trailer_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    if raw.len().saturating_sub(pos) > 4096 {
+                        return Err(ChunkDecodeError::Malformed);
+                    }
+                    return Ok(None);
+                };
+                if trailer_rel == 0 {
+                    return Ok(Some(out));
+                }
+                pos += trailer_rel + 2;
+            }
+        }
+
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(ChunkDecodeError::TooLarge);
+        }
+        let needed = pos.checked_add(chunk_size).and_then(|v| v.checked_add(2));
+        let Some(next_pos) = needed else {
+            return Err(ChunkDecodeError::TooLarge);
+        };
+        if raw.len() < next_pos {
+            return Ok(None);
+        }
+        if &raw[pos + chunk_size..next_pos] != b"\r\n" {
+            return Err(ChunkDecodeError::Malformed);
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_size]);
+        pos = next_pos;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -886,6 +962,97 @@ pub fn route_request_full<R: IpmiRunner>(
         .map(|g| g.clone())
         .unwrap_or_default();
 
+    fn is_trusted_forwarding_peer(peer_ip: Option<&str>, web_auth: &WebAuthRuntimeConfig) -> bool {
+        let Some(ip) = peer_ip else {
+            return false;
+        };
+        if web_auth.forward_auth.as_ref().is_some_and(|fa| fa.enabled) {
+            ip_matches_any_cidr(ip, &web_auth.parsed_proxy_cidrs)
+        } else {
+            is_local_or_private_proxy_ip(ip)
+        }
+    }
+
+    fn extract_forwarded_param<'a>(forwarded: &'a str, key: &str) -> Option<&'a str> {
+        let first_hop = forwarded.split(',').next()?.trim();
+        for part in first_hop.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let val = v.trim().trim_matches('"');
+                    if !val.is_empty() {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn trusted_forwarded_host(
+        meta: &HttpRequestMeta<'_>,
+        web_auth: &WebAuthRuntimeConfig,
+    ) -> Option<String> {
+        if !is_trusted_forwarding_peer(meta.peer_ip, web_auth) {
+            return None;
+        }
+        if let Some(xfh) = meta.header("x-forwarded-host") {
+            let first = xfh
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .trim_matches('"');
+            if !first.is_empty() {
+                return Some(first.to_string());
+            }
+        }
+        meta.header("forwarded")
+            .and_then(|f| extract_forwarded_param(f, "host"))
+            .map(ToString::to_string)
+    }
+
+    fn request_is_https_via_proxy(
+        meta: &HttpRequestMeta<'_>,
+        web_auth: &WebAuthRuntimeConfig,
+    ) -> bool {
+        if !is_trusted_forwarding_peer(meta.peer_ip, web_auth) {
+            return false;
+        }
+        if let Some(xfp) = meta.header("x-forwarded-proto") {
+            if xfp
+                .split(',')
+                .next()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+            {
+                return true;
+            }
+        }
+        if meta
+            .header("x-forwarded-ssl")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("on"))
+        {
+            return true;
+        }
+        meta.header("forwarded")
+            .and_then(|f| extract_forwarded_param(f, "proto"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+    }
+
+    fn verify_request_csrf_and_origin(
+        meta: &HttpRequestMeta<'_>,
+        web_auth: &WebAuthRuntimeConfig,
+    ) -> Result<(), String> {
+        let fwd_host = trusted_forwarded_host(meta, web_auth);
+        verify_csrf_and_origin_with_proxy(
+            meta.csrf_header,
+            meta.origin_header,
+            meta.host_header,
+            fwd_host.as_deref(),
+        )
+    }
+
+    let cookie_secure = request_is_https_via_proxy(&meta, &web_auth);
+
     // --- Auth & Setup Status (GET) ---
     if (method == "GET" || method == "HEAD") && path == "/api/auth/status" {
         let config_writable = ctx.settings.as_ref().is_some_and(|s| s.is_writable())
@@ -935,9 +1102,7 @@ pub fn route_request_full<R: IpmiRunner>(
             );
         };
         if method != "GET" && method != "HEAD" {
-            if let Err(err) =
-                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-            {
+            if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
                 return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
             }
         }
@@ -1207,9 +1372,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 | "/api/auth/change-password"
         )
     {
-        if let Err(err) =
-            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-        {
+        if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
             return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
         }
         let Some(ref auth) = ctx.auth else {
@@ -1239,7 +1402,10 @@ pub fn route_request_full<R: IpmiRunner>(
                 "User signed out",
             );
             return HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": false}))
-                .with_header("Set-Cookie", build_clear_session_cookie());
+                .with_header(
+                    "Set-Cookie",
+                    build_clear_session_cookie_with_secure(cookie_secure),
+                );
         }
 
         let parsed: Value = match serde_json::from_str(body.unwrap_or_default()) {
@@ -1282,7 +1448,7 @@ pub fn route_request_full<R: IpmiRunner>(
                     )
                     .with_header(
                         "Set-Cookie",
-                        build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                        build_session_cookie_with_secure(&session_tok, SESSION_MAX_AGE_SECS as u64, cookie_secure),
                     )
                 }
                 Err((code, msg)) => {
@@ -1335,7 +1501,11 @@ pub fn route_request_full<R: IpmiRunner>(
                     )
                     .with_header(
                         "Set-Cookie",
-                        build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                        build_session_cookie_with_secure(
+                            &session_tok,
+                            SESSION_MAX_AGE_SECS as u64,
+                            cookie_secure,
+                        ),
                     )
                 }
                 Err((code, msg)) => {
@@ -1420,7 +1590,11 @@ pub fn route_request_full<R: IpmiRunner>(
                     HttpResponse::json(200, "OK", &json!({"ok": true, "authenticated": true}))
                         .with_header(
                             "Set-Cookie",
-                            build_session_cookie(&session_tok, SESSION_MAX_AGE_SECS as u64),
+                            build_session_cookie_with_secure(
+                                &session_tok,
+                                SESSION_MAX_AGE_SECS as u64,
+                                cookie_secure,
+                            ),
                         )
                 }
                 Err((code, msg)) => {
@@ -1490,9 +1664,7 @@ pub fn route_request_full<R: IpmiRunner>(
         || path == "/api/calibrate/cancel"
     {
         if method != "GET" && method != "HEAD" {
-            if let Err(err) =
-                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-            {
+            if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
                 return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
             }
         }
@@ -1846,9 +2018,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 &json!({"error": "POST method required"}),
             );
         }
-        if let Err(err) =
-            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-        {
+        if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
             return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
         }
         let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
@@ -1957,9 +2127,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 return HttpResponse::json(200, "OK", &json!(build_demo_settings_view(ctx)));
             }
             if method == "PUT" && path == "/api/settings/ui-profile" {
-                if let Err(err) =
-                    verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-                {
+                if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
                     return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
                 }
                 let parsed: Value =
@@ -1989,9 +2157,7 @@ pub fn route_request_full<R: IpmiRunner>(
         };
 
         if method != "GET" && method != "HEAD" {
-            if let Err(err) =
-                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-            {
+            if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
                 return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
             }
         }
@@ -2905,9 +3071,7 @@ pub fn route_request_full<R: IpmiRunner>(
 
     // --- Operator+ Route: POST /api/hints/ack ---
     if method == "POST" && path == "/api/hints/ack" {
-        if let Err(err) =
-            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-        {
+        if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
             return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
         }
         let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
@@ -3034,9 +3198,7 @@ pub fn route_request_full<R: IpmiRunner>(
 
     // --- Operator+ Route: POST /api/probe (or POST /api/probe/<idx>) ---
     if method == "POST" && (path == "/api/probe" || path.starts_with("/api/probe/")) {
-        if let Err(err) =
-            verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-        {
+        if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
             return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
         }
         let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
@@ -3121,9 +3283,7 @@ pub fn route_request_full<R: IpmiRunner>(
                     &json!({"error": "Forbidden: 'operator' role required"}),
                 );
             }
-            if let Err(err) =
-                verify_csrf_and_origin(meta.csrf_header, meta.origin_header, meta.host_header)
-            {
+            if let Err(err) = verify_request_csrf_and_origin(&meta, &web_auth) {
                 return HttpResponse::json(403, "Forbidden", &json!({"error": err}));
             }
             (id.username.clone(), Some(id.role.as_str()))
@@ -3628,10 +3788,14 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let mut buf = vec![0u8; MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES];
+    let mut buf = vec![0u8; MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES + 4096];
     let mut total = 0usize;
     let mut header_end: Option<usize> = None;
     let mut expected_body_len: usize = 0;
+    let mut is_chunked = false;
+    let mut sent_continue = false;
+    let mut chunked_decoded: Option<Vec<u8>> = None;
+    let mut framing_error: Option<HttpResponse> = None;
 
     loop {
         match stream.read(&mut buf[total..]) {
@@ -3641,25 +3805,107 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
                 if header_end.is_none() {
                     if let Some(pos) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
                         let hend = pos + 4;
+                        if hend > MAX_HTTP_HEADER_BYTES {
+                            framing_error = Some(HttpResponse::json(
+                                431,
+                                "Request Header Fields Too Large",
+                                &json!({"error": "HTTP request headers exceed maximum size"}),
+                            ));
+                            break;
+                        }
                         header_end = Some(hend);
                         let head_str = String::from_utf8_lossy(&buf[..pos]);
+                        let mut expects_continue = false;
                         for line in head_str.lines().skip(1) {
                             if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    expected_body_len = v
-                                        .trim()
-                                        .parse::<usize>()
-                                        .unwrap_or(0)
-                                        .min(MAX_HTTP_BODY_BYTES);
+                                let key = k.trim();
+                                let val = v.trim();
+                                if key.eq_ignore_ascii_case("transfer-encoding") {
+                                    if val
+                                        .split(',')
+                                        .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+                                    {
+                                        is_chunked = true;
+                                    }
+                                } else if key.eq_ignore_ascii_case("content-length") {
+                                    if let Ok(len) = val.parse::<usize>() {
+                                        if len > MAX_HTTP_BODY_BYTES {
+                                            framing_error = Some(HttpResponse::json(
+                                                413,
+                                                "Payload Too Large",
+                                                &json!({"error": "HTTP request body exceeds maximum size"}),
+                                            ));
+                                            break;
+                                        }
+                                        expected_body_len = len;
+                                    }
+                                } else if key.eq_ignore_ascii_case("expect")
+                                    && val.eq_ignore_ascii_case("100-continue")
+                                {
+                                    expects_continue = true;
                                 }
                             }
                         }
+                        if framing_error.is_some() {
+                            break;
+                        }
+                        if is_chunked {
+                            // Per RFC 9112 §6.3, Transfer-Encoding overrides Content-Length.
+                            expected_body_len = 0;
+                        }
+                        if expects_continue
+                            && !sent_continue
+                            && (is_chunked
+                                || (expected_body_len > 0 && total < hend + expected_body_len))
+                        {
+                            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+                            let _ = stream.flush();
+                            sent_continue = true;
+                        }
                     } else if total >= MAX_HTTP_HEADER_BYTES {
+                        framing_error = Some(HttpResponse::json(
+                            431,
+                            "Request Header Fields Too Large",
+                            &json!({"error": "HTTP request headers exceed maximum size"}),
+                        ));
                         break;
                     }
                 }
                 if let Some(hend) = header_end {
-                    if total >= hend + expected_body_len || total >= buf.len() {
+                    if is_chunked {
+                        match decode_chunked_body(&buf[hend..total], MAX_HTTP_BODY_BYTES) {
+                            Ok(Some(decoded)) => {
+                                chunked_decoded = Some(decoded);
+                                break;
+                            }
+                            Ok(None) => {
+                                if total >= buf.len() {
+                                    framing_error = Some(HttpResponse::json(
+                                        413,
+                                        "Payload Too Large",
+                                        &json!({"error": "Chunked HTTP request body exceeds maximum size"}),
+                                    ));
+                                    break;
+                                }
+                            }
+                            Err(ChunkDecodeError::TooLarge) => {
+                                framing_error = Some(HttpResponse::json(
+                                    413,
+                                    "Payload Too Large",
+                                    &json!({"error": "Chunked HTTP request body exceeds maximum size"}),
+                                ));
+                                break;
+                            }
+                            Err(ChunkDecodeError::Malformed) => {
+                                framing_error = Some(HttpResponse::json(
+                                    400,
+                                    "Bad Request",
+                                    &json!({"error": "Malformed chunked HTTP request body"}),
+                                ));
+                                break;
+                            }
+                        }
+                    } else if total >= hend + expected_body_len || total >= buf.len() {
                         break;
                     }
                 }
@@ -3672,12 +3918,31 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
         return;
     }
 
+    if let Some(err_resp) = framing_error {
+        let bytes = err_resp.to_http_bytes(false);
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+        return;
+    }
+
     let hend = header_end.unwrap_or(total);
     let head_text = String::from_utf8_lossy(&buf[..hend]);
     let first_line = head_text.lines().next().unwrap_or_default();
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
+
+    if is_chunked && chunked_decoded.is_none() {
+        let err_resp = HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": "Incomplete chunked HTTP request body"}),
+        );
+        let bytes = err_resp.to_http_bytes(method == "HEAD");
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+        return;
+    }
 
     let mut auth_header: Option<String> = None;
     let mut cookie_header: Option<String> = None;
@@ -3707,7 +3972,9 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, ctx: Arc<WebContext>) {
         }
     }
 
-    let body_slice = if hend < total {
+    let body_slice = if let Some(decoded) = chunked_decoded {
+        Some(String::from_utf8_lossy(&decoded).into_owned())
+    } else if hend < total {
         Some(String::from_utf8_lossy(&buf[hend..total.min(hend + expected_body_len)]).into_owned())
     } else {
         None
