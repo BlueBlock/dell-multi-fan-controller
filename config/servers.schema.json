@@ -192,6 +192,27 @@
         "min_fan_delta_pct": { "type": "integer", "minimum": 1, "maximum": 25, "default": 2 },
         "control_strategy": { "type": "string", "enum": ["curve", "pid"], "default": "curve" },
         "pid_profile": { "type": ["string", "null"], "enum": ["gentle", "balanced", "responsive", null] },
+        "pid": {
+          "type": ["object", "null"],
+          "properties": {
+            "target_temp_c": { "type": "integer" },
+            "min_fan_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "max_fan_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "deadband_c": { "type": "integer", "minimum": 0 },
+            "kp": { "type": "number", "minimum": 0 },
+            "ki": { "type": "number", "minimum": 0 },
+            "kd": { "type": "number", "minimum": 0 },
+            "max_step_up_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+            "max_step_down_pct": { "type": "integer", "minimum": 1, "maximum": 100 }
+          }
+        },
+        "pre_static_raw_commands": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        },
         "schedules": { "type": "array", "items": { "$ref": "#/$defs/scheduleRule" } },
         "poll_power_watts": { "type": "boolean", "default": false },
         "poll_chassis_health": { "type": "boolean", "default": false },

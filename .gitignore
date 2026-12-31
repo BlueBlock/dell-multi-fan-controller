@@ -14,6 +14,7 @@ logs/
 tests/webui/node_modules/
 tests/webui/test-results/
 tests/webui/playwright-report/
+tests/webui/audit-gallery/
 
 # Editor / OS
 .vscode/

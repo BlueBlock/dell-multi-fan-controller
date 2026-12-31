@@ -324,7 +324,10 @@ pub fn maybe_change_band(
 
     if desired < state.band_index {
         let (eff_hyst, eff_dwell) = effective_damping(server, state.adaptive_damping_level);
-        let current_floor = server.fan_curve[state.band_index].temp_gte_c;
+        let current_floor = server
+            .fan_curve
+            .get(state.band_index)
+            .map_or(0, |b| b.temp_gte_c);
         let down_allowed_temp = current_floor - eff_hyst;
         let held_long_enough = (now_epoch - state.last_change_epoch) >= eff_dwell as f64;
         if max_cpu_temp <= down_allowed_temp && held_long_enough {
