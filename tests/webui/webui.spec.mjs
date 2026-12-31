@@ -2364,4 +2364,173 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     expect(prefixedApiHits).toContain("/api/history");
     health.assertHealthy();
   });
+
+  test("enforces universal UI invariants across vendor/state matrix (zero vendor leakage, unique chart colors, clean tooltips, no raw undefined/NaN)", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+
+    await page.route("**/api/status", async (route) => {
+      const resp = await route.fetch();
+      const data = await resp.json();
+      const baseMultiZone = {
+        ...data.servers[1],
+        chassis_health: data.servers[1].chassis_health
+          ? { ...data.servers[1].chassis_health, bmc_firmware: "Supermicro BMC 3.88" }
+          : null,
+      };
+      const baseMonitor = {
+        ...data.servers[2],
+        chassis_health: data.servers[2].chassis_health
+          ? { ...data.servers[2].chassis_health, bmc_firmware: "iLO 5 3.04" }
+          : null,
+      };
+
+      const smIndepSteady = {
+        ...baseMultiZone,
+        index: 0,
+        name: "x10-indep-steady",
+        bmc_vendor: "supermicro",
+        mode: "static",
+        reason: "hold band",
+        cpu_temp_c: 48,
+        fan_pct: 55,
+        fan_curve: [],
+        top_level_curve_unused: true,
+        failed_fans: [],
+        warnings: [],
+      };
+      const smMinRpmBoost = {
+        ...baseMultiZone,
+        index: 1,
+        name: "x10-min-rpm-boost",
+        bmc_vendor: "supermicro",
+        mode: "static",
+        reason: "hold band+min-rpm-guard-boost",
+        cpu_temp_c: 46,
+        fan_pct: 60,
+        fan_curve: [],
+        top_level_curve_unused: true,
+        failed_fans: ["FAN5 (1800 RPM < 2000 min)"],
+        warnings: [
+          {
+            level: "warn",
+            code: "min-rpm-guard",
+            message: "Fan below min_fan_rpm_guard (FAN5 (1800 RPM < 2000 min)) — static duty boosted for thermal safety",
+          },
+        ],
+      };
+      const smOverrideAuto = {
+        ...baseMultiZone,
+        index: 2,
+        name: "x11-override-auto",
+        bmc_vendor: "supermicro",
+        mode: "dell-dynamic",
+        reason: "override-dell-auto",
+        cpu_temp_c: 44,
+        fan_pct: 30,
+        failed_fans: [],
+        warnings: [],
+      };
+      const smUnreachable = {
+        ...baseMultiZone,
+        index: 3,
+        name: "x11-bmc-offline",
+        bmc_vendor: "supermicro",
+        mode: "error",
+        reason: "ipmi-error",
+        idrac_reachable: false,
+        cpu_temp_c: null,
+        warnings: [
+          {
+            level: "crit",
+            code: "ipmi-error",
+            message: "BMC unreachable: timeout",
+          },
+        ],
+      };
+      const genericRo = {
+        ...baseMonitor,
+        index: 4,
+        name: "hpe-generic-ro",
+        bmc_vendor: "generic",
+        monitor_only: true,
+        mode: "monitor-only",
+        reason: "monitor-only",
+        warnings: [],
+      };
+
+      data.servers = [smIndepSteady, smMinRpmBoost, smOverrideAuto, smUnreachable, genericRo];
+      data.fleet.total_servers = 5;
+      data.fleet.active_servers = 3;
+      data.fleet.monitor_only_servers = 1;
+      data.fleet.emergency_servers = 0;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(data) });
+    });
+
+    await page.route("**/api/history**", async (route) => {
+      const url = new URL(route.request().url());
+      const reqIdx = Number(url.searchParams.get("server") || 0);
+      // Reuse demo server 1's rich multi-zone history for cards 0..3 and server 2's monitor-only history for card 4.
+      const sourceIdx = reqIdx === 4 ? 2 : 1;
+      url.searchParams.set("server", String(sourceIdx));
+      const upstream = await page.request.get(url.toString());
+      await route.fulfill({
+        status: upstream.status(),
+        headers: upstream.headers(),
+        body: await upstream.body(),
+      });
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#version-badge")).toHaveText(/^v\d+\.\d+\.\d+/);
+    await expect(page.locator("#servers-grid .server-card")).toHaveCount(5);
+
+    // 1. Universal DOM text hygiene: zero raw "undefined", "NaN", or "[object Object]" anywhere on page.
+    for (const unit of ["c", "f"]) {
+      if (unit === "f") await page.locator("#btn-unit").click();
+      const bodyText = await page.locator("#servers-grid").innerText();
+      expect(bodyText).not.toMatch(/\bundefined\b|\bNaN\b|\[object Object\]/);
+
+      // 2. Non-Dell cards (all 5 cards here are Supermicro or Generic) must NEVER leak "iDRAC" or "DELL-DYNAMIC"!
+      for (let i = 0; i < 5; i++) {
+        const cardText = await page.locator(`#server-${i}`).innerText();
+        expect(cardText, `Card ${i} leaked Dell/iDRAC copy`).not.toMatch(/iDRAC|DELL-DYNAMIC|Dell Auto/i);
+      }
+    }
+    await page.locator("#btn-unit").click(); // restore °C
+
+    // 3. Specific state badge & duty-box accuracy
+    await expect(page.locator('#server-2 [data-slot="badges"]')).toContainText("OVERRIDE · BMC AUTO");
+    await expect(page.locator('#server-2 [data-slot="metrics"]')).toContainText("BMC Auto");
+    await expect(page.locator('#server-3 [data-slot="badges"]')).toContainText("IPMI UNREACHABLE");
+    await expect(page.locator('#server-4 [data-slot="badges"]')).toContainText("GENERIC IPMI");
+    await expect(page.locator('#server-4 [data-slot="metrics"]')).toContainText("BMC Auto");
+
+    // 4. Unique History chart legend-dot color invariant on multi-zone card (#server-0):
+    //    No two legend dots on the same chart may share identical resolved RGB colors!
+    const resolvedDotColors = await page.locator('#server-0 [data-slot="hist-legend"] .legend-dot').evaluateAll((els) =>
+      els.map((el) => getComputedStyle(el).backgroundColor)
+    );
+    expect(resolvedDotColors.length).toBeGreaterThanOrEqual(5);
+    expect(new Set(resolvedDotColors).size, `Duplicate legend colors found: ${resolvedDotColors.join(", ")}`).toBe(
+      resolvedDotColors.length
+    );
+
+    // 5. All-independent-zones Supermicro card omits aggregate Fan % and displays Peak RPM cleanly in tooltip footer.
+    await expect(page.locator('#server-0 [data-slot="hist-legend"]')).not.toContainText("Fan %");
+    const hist0 = page.locator('#server-0 [data-history-host="0"]');
+    await expect(hist0.locator('[data-fan-series="aggregate"]')).toHaveCount(0);
+    await hist0.scrollIntoViewIfNeeded();
+    const box0 = await hist0.boundingBox();
+    await page.mouse.move(box0.x + box0.width * 0.65, box0.y + box0.height * 0.5);
+    const tip0 = hist0.locator(".chart-tooltip");
+    await expect(tip0).toBeVisible();
+    await expect(tip0.locator(".tip-grid")).not.toContainText("Fan ");
+    await expect(tip0.locator(".tip-meta")).toContainText("Peak RPM:");
+    const tip0Box = await tip0.boundingBox();
+    expect(tip0Box.x).toBeGreaterThanOrEqual(box0.x);
+    expect(tip0Box.x + tip0Box.width).toBeLessThanOrEqual(box0.x + box0.width + 2);
+    await page.mouse.move(5, 5);
+
+    health.assertHealthy();
+  });
 });

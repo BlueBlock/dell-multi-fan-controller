@@ -7,7 +7,8 @@
   "scripts": {
     "test": "playwright test",
     "test:headed": "playwright test --headed",
-    "screenshots": "node capture-screenshots.mjs"
+    "screenshots": "node capture-screenshots.mjs",
+    "screenshots:audit": "node capture-audit.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.66.0"

@@ -4555,14 +4555,14 @@ details.ed-advanced-drawer[open] > summary::before {
           : `<div class="metric-box">
               <div class="label">Target Fan Duty</div>
               <div class="val" style="color:var(--purple)">${server.mode === "skip" ? "--" : `${server.fan_pct}%`}</div>
-              <div class="sub">${server.curve_interpolation === "linear" ? "Linear glide" : `Band ${server.band_index} (≥${fmtTemp(server.band_floor_c)})`}</div>
+              <div class="sub">${hasAllIndependentZones(server) ? `${(server.zones || []).length} independent zones` : (server.curve_interpolation === "linear" ? "Linear glide" : `Band ${server.band_index} (≥${fmtTemp(server.band_floor_c)})`)}</div>
             </div>`;
 
       const dampingHtml = isMonitorOnly
         ? `<div class="metric-box">
             <div class="label">Telemetry Mode</div>
             <div class="val" style="font-size:0.95rem;margin-top:5px">Monitor Only</div>
-            <div class="sub">Alert ≥${fmtTemp(server.emergency_threshold_c)} · iDRAC9/10 safe</div>
+            <div class="sub">Alert ≥${fmtTemp(server.emergency_threshold_c)} · ${server.bmc_vendor === "dell" ? "iDRAC9/10 safe" : "Read-only safe"}</div>
           </div>`
         : `<div class="metric-box">
             <div class="label">Damping &amp; Guard</div>

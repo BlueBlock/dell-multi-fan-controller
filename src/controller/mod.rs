@@ -581,6 +581,25 @@ pub fn control_server_with_snapshot<R: IpmiRunner>(
     )
 }
 
+/// Safe lookup for `server.fan_curve[idx].fan_pct`, falling back cleanly when `fan_curve` is
+/// empty (e.g., all-independent-zones or PID-only configs) or shortened by a live hot-reload.
+fn band_pct_or(server: &ServerConfig, idx: usize, fallback: u8) -> u8 {
+    server
+        .fan_curve
+        .get(idx)
+        .or_else(|| server.fan_curve.last())
+        .map_or(fallback, |b| b.fan_pct)
+}
+
+/// Safe lookup for `server.fan_curve[idx].temp_gte_c`, returning `0` when `fan_curve` is empty.
+fn band_floor_or_zero(server: &ServerConfig, idx: usize) -> i32 {
+    server
+        .fan_curve
+        .get(idx)
+        .or_else(|| server.fan_curve.last())
+        .map_or(0, |b| b.temp_gte_c)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn control_server_full<R: IpmiRunner>(
     runner: &R,
@@ -1308,8 +1327,20 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
     // handled by active static duty boosting below rather than handing off to BMC auto mode.
     if any_emergency || (!hardware_failed_fans.is_empty() && !server.force_static_mode) {
         if server.force_static_mode {
-            let emergency_idx = server.fan_curve.len() - 1;
-            let mut emergency_fan = server.fan_curve[emergency_idx].fan_pct;
+            let emergency_idx = server.fan_curve.len().saturating_sub(1);
+            let fallback_emerg_fan = server
+                .pid
+                .as_ref()
+                .map(|p| p.max_fan_pct)
+                .or_else(|| {
+                    server
+                        .fan_zones
+                        .iter()
+                        .filter_map(|z| z.fan_curve.last().map(|b| b.fan_pct))
+                        .max()
+                })
+                .unwrap_or(100);
+            let mut emergency_fan = band_pct_or(server, emergency_idx, fallback_emerg_fan);
             if !failed_fans.is_empty() {
                 emergency_fan = emergency_fan
                     .saturating_add(server.failed_fan_boost_pct)
@@ -1384,7 +1415,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: emergency_fan,
                 band_index: emergency_idx,
-                band_floor_c: server.fan_curve[emergency_idx].temp_gte_c,
+                band_floor_c: band_floor_or_zero(server, emergency_idx),
                 fans: fan_readings,
                 failed_fans,
                 max_fan_rpm,
@@ -1482,7 +1513,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: state.fan_pct,
                 band_index: state.band_index,
-                band_floor_c: server.fan_curve[state.band_index].temp_gte_c,
+                band_floor_c: band_floor_or_zero(server, state.band_index),
                 fans: fan_readings,
                 failed_fans,
                 max_fan_rpm,
@@ -1630,7 +1661,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             let desired_idx = band_for_temp(max_cpu, &server.fan_curve);
             let (after_inlet, inlet_boost_active) = apply_inlet_boost_with_hysteresis(
                 server,
-                server.fan_curve[desired_idx].fan_pct,
+                band_pct_or(server, desired_idx, state.fan_pct.max(20)),
                 inlet_temp,
                 state.inlet_boost_active,
             );
@@ -1717,7 +1748,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
                 exhaust_temp_c: exhaust_temp,
                 fan_pct: exit_headline_fan,
                 band_index: desired_idx,
-                band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
+                band_floor_c: band_floor_or_zero(server, desired_idx),
                 fans: fan_readings,
                 failed_fans,
                 max_fan_rpm,
@@ -1811,8 +1842,11 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         eval_state.initialized = false;
     }
     eval_state.adaptive_damping_level = damping_level;
-    // Clamp band_index safely in case a hot-reload shortened `fan_curve`.
-    eval_state.band_index = eval_state.band_index.min(server.fan_curve.len() - 1);
+    // Clamp band_index safely in case a hot-reload shortened `fan_curve` (or `fan_curve` is empty
+    // for PID-only / all-independent-zones configs).
+    eval_state.band_index = eval_state
+        .band_index
+        .min(server.fan_curve.len().saturating_sub(1));
 
     let (desired_idx, raw_fan_pct, base_reason, next_pid_integral) = if server.control_strategy
         == ControlStrategy::Pid
@@ -1824,8 +1858,30 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             (idx, pid_pct, pid_reason, next_int)
         } else {
             let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
-            (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+            (
+                idx,
+                band_pct_or(server, idx, eval_state.fan_pct.max(20)),
+                r,
+                0.0,
+            )
         }
+    } else if server.fan_curve.is_empty() {
+        let fallback_pct = zone_eval
+            .overrides
+            .iter()
+            .map(|(_, pct)| *pct)
+            .max()
+            .unwrap_or(eval_state.fan_pct.max(20));
+        (
+            0,
+            fallback_pct,
+            if !eval_state.initialized {
+                "startup-init"
+            } else {
+                "hold band"
+            },
+            0.0,
+        )
     } else if server.curve_interpolation == CurveInterpolation::Linear {
         let pred_temp =
             effective_predictive_temp(max_cpu, slope_c_per_min, server.predictive_lead_seconds);
@@ -1846,7 +1902,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             let held_long_enough = (now_epoch - eval_state.last_change_epoch) >= eff_dwell as f64;
             if held_long_enough
                 && (eval_state.fan_pct - target_pct >= server.min_fan_delta_pct
-                    || target_pct == server.fan_curve[0].fan_pct)
+                    || target_pct == server.fan_curve.first().map_or(10, |b| b.fan_pct))
             {
                 (idx, target_pct, "linear-down", 0.0)
             } else {
@@ -1862,13 +1918,18 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         if eval_state.initialized && pred_temp > max_cpu && pred_idx > eval_state.band_index {
             (
                 pred_idx,
-                server.fan_curve[pred_idx].fan_pct,
+                band_pct_or(server, pred_idx, eval_state.fan_pct.max(20)),
                 "predictive band up",
                 0.0,
             )
         } else {
             let (idx, r) = maybe_change_band(server, &eval_state, max_cpu, now_epoch);
-            (idx, server.fan_curve[idx].fan_pct, r, 0.0)
+            (
+                idx,
+                band_pct_or(server, idx, eval_state.fan_pct.max(20)),
+                r,
+                0.0,
+            )
         }
     };
 
@@ -2185,7 +2246,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         payload.insert("band_index".into(), Value::from(desired_idx));
         payload.insert(
             "band_floor_c".into(),
-            Value::from(server.fan_curve[desired_idx].temp_gte_c),
+            Value::from(band_floor_or_zero(server, desired_idx)),
         );
         payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
         if let Some(w) = power_watts {
@@ -2245,7 +2306,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
             exhaust_temp_c: exhaust_temp,
             fan_pct: headline_fan_pct,
             band_index: desired_idx,
-            band_floor_c: server.fan_curve[desired_idx].temp_gte_c,
+            band_floor_c: band_floor_or_zero(server, desired_idx),
             fans: fan_readings,
             failed_fans,
             max_fan_rpm,
@@ -2315,7 +2376,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
     payload.insert("band_index".into(), Value::from(eval_state.band_index));
     payload.insert(
         "band_floor_c".into(),
-        Value::from(server.fan_curve[eval_state.band_index].temp_gte_c),
+        Value::from(band_floor_or_zero(server, eval_state.band_index)),
     );
     payload.insert("max_fan_rpm".into(), json_opt_u32(max_fan_rpm));
     if let Some(w) = power_watts {
@@ -2372,7 +2433,7 @@ pub fn control_server_coordinated_with_redfish<R: IpmiRunner, RF: RedfishRunner>
         exhaust_temp_c: exhaust_temp,
         fan_pct: state.fan_pct,
         band_index: eval_state.band_index,
-        band_floor_c: server.fan_curve[eval_state.band_index].temp_gte_c,
+        band_floor_c: band_floor_or_zero(server, eval_state.band_index),
         fans: fan_readings,
         failed_fans,
         max_fan_rpm,
@@ -2440,7 +2501,12 @@ fn apply_shutdown_for_one_with_redfish<R: IpmiRunner, RF: RedfishRunner>(
         return;
     }
     let result = if server.force_static_mode {
-        let floor = server.fan_curve[0].fan_pct;
+        let floor = server
+            .fan_curve
+            .first()
+            .map(|b| b.fan_pct)
+            .or_else(|| server.pid.as_ref().map(|p| p.min_fan_pct))
+            .unwrap_or(20);
         let (safety_fan, reason) = match server.shutdown_fan_pct {
             Some(explicit) => (explicit, "shutdown-safety-static"),
             None => match live_state {
