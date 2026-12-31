@@ -243,6 +243,8 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
 
     // History hover tooltip + crosshair.
     const histWrap = page.locator('#server-0 [data-history-host="0"]');
+    await expect(page.locator('#server-0 [data-slot="hist-legend"]')).toContainText("Fan %");
+    await expect(histWrap.locator('[data-fan-series="aggregate"]')).toHaveCount(1);
     await histWrap.scrollIntoViewIfNeeded();
     const histBox = await histWrap.boundingBox();
     expect(histBox).not.toBeNull();
@@ -250,6 +252,8 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     const histTip = histWrap.locator(".chart-tooltip");
     await expect(histTip).toBeVisible();
     await expect(histTip.locator(".tip-head")).not.toBeEmpty();
+    await expect(histTip.locator(".tip-grid")).toContainText("Fan ");
+    await expect(histTip.locator(".tip-meta")).toContainText("Peak RPM:");
     await expect(histWrap.locator(".chart-crosshair")).toHaveCSS("display", "inline");
     expect(Number(await histWrap.locator(".chart-crosshair").getAttribute("x1"))).toBeGreaterThan(30);
     await expect(histWrap.locator(".chart-hover-dot")).toBeVisible();
@@ -273,21 +277,35 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(zoneTabs1.locator('[data-curve-zone-tab="z:1"]')).toHaveClass(/active/);
     await expect(page.locator('#server-1 [data-slot="curve-sub"]')).toHaveText("3 bands");
 
-    // Server 1 (storage-2u-nvme) renders external sensor & per-zone history chart overlays + legend + tooltip.
+    // Server 1 (storage-2u-nvme) has all-independent zones: omits redundant aggregate Fan %
+    // line/legend/tooltip, uses distinct non-colliding zone colors, and labels Peak RPM clearly.
     const histWrap1 = page.locator('#server-1 [data-history-host="1"]');
     await expect(histWrap1.locator('[data-ext-series="nvme-max"]')).toHaveCount(1);
+    await expect(histWrap1.locator('[data-zone-series="CPU"]')).toHaveCount(1);
     await expect(histWrap1.locator('[data-zone-series="Drive Bays"]')).toHaveCount(1);
-    await expect(page.locator('#server-1 [data-slot="hist-legend"]')).toContainText("nvme-max");
-    await expect(page.locator('#server-1 [data-slot="hist-legend"]')).toContainText("Drive Bays %");
+    await expect(histWrap1.locator('[data-fan-series="aggregate"]')).toHaveCount(0);
+    const zone1Color = await histWrap1.locator('[data-zone-series="Drive Bays"]').getAttribute("stroke");
+    expect(zone1Color).not.toBe("#38bdf8");
+    const legend1 = page.locator('#server-1 [data-slot="hist-legend"]');
+    await expect(legend1).toContainText("nvme-max");
+    await expect(legend1).toContainText("CPU %");
+    await expect(legend1).toContainText("Drive Bays %");
+    await expect(legend1).not.toContainText("Fan %");
     await histWrap1.scrollIntoViewIfNeeded();
     const histBox1 = await histWrap1.boundingBox();
     expect(histBox1).not.toBeNull();
     await page.mouse.move(histBox1.x + histBox1.width * 0.65, histBox1.y + histBox1.height * 0.5);
     const histTip1 = histWrap1.locator(".chart-tooltip");
     await expect(histTip1).toBeVisible();
-    await expect(histTip1).toContainText("nvme-max");
-    await expect(histTip1).toContainText("Drive Bays");
+    await expect(histTip1.locator(".tip-grid")).toContainText("nvme-max");
+    await expect(histTip1.locator(".tip-grid")).toContainText("Drive Bays");
+    await expect(histTip1.locator(".tip-grid")).not.toContainText("Fan ");
+    await expect(histTip1.locator(".tip-meta")).toContainText("Peak RPM:");
     await page.mouse.move(5, 5);
+
+    // Server 2 (monitor-only) labels its plotted RPM line consistently as Peak RPM.
+    await expect(page.locator('#server-2 [data-slot="hist-legend"]')).toContainText("Peak RPM");
+    await expect(page.locator('#server-2 [data-history-host="2"] [data-rpm-series="peak"]')).toHaveCount(1);
 
     health.assertHealthy();
   });
