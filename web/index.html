@@ -725,6 +725,17 @@ summary:focus-visible,
   white-space: nowrap;
 }
 
+.chart-tooltip .tip-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 4px;
+  padding-top: 3px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.7rem;
+}
+
 .host-warnings {
   display: flex;
   flex-direction: column;
@@ -3636,11 +3647,24 @@ details.ed-advanced-drawer[open] > summary::before {
     }
   }
 
+  function hasAllIndependentZones(server) {
+    if (!server) return false;
+    const allZones = server.zones || [];
+    const indepZones = allZones.filter(z => z.independent && Array.isArray(z.fan_curve) && z.fan_curve.length > 0);
+    if (indepZones.length < 2) return false;
+    return Boolean(
+      server.top_level_curve_unused
+      || indepZones.length === allZones.length
+      || !Array.isArray(server.fan_curve)
+      || server.fan_curve.length === 0
+    );
+  }
+
   function getCurveTabOptions(server) {
     const allZones = server.zones || [];
     const indepZones = allZones.filter(z => z.independent && Array.isArray(z.fan_curve) && z.fan_curve.length > 0);
     if (!indepZones.length) return [];
-    const allZonesAreIndep = indepZones.length >= 2 && (server.top_level_curve_unused || indepZones.length === allZones.length);
+    const allZonesAreIndep = hasAllIndependentZones(server);
     const tabs = [];
     if (!allZonesAreIndep) {
       tabs.push({ key: "base", label: "Base" });
@@ -3826,7 +3850,7 @@ details.ed-advanced-drawer[open] > summary::before {
   }
 
   const EXT_SERIES_COLORS = ["#f472b6", "#2dd4bf", "#fb923c", "#a3e635"];
-  const ZONE_SERIES_COLORS = ["#c084fc", "#38bdf8", "#fb7185", "#34d399"];
+  const ZONE_SERIES_COLORS = ["#e879f9", "#fb7185", "#14b8a6", "#f97316"];
 
   function extractHistorySeriesKeys(validPoints) {
     const extKeys = [];
@@ -3844,15 +3868,20 @@ details.ed-advanced-drawer[open] > summary::before {
     return { extKeys, zoneKeys };
   }
 
-  function renderHistoryLegendHtml(points, monitorOnly = false) {
+  function renderHistoryLegendHtml(points, monitorOnly = false, hideAggregateFan = false) {
     const valid = (points || []).filter(p => p.cpu_temp_c != null || p.inlet_temp_c != null || p.exhaust_temp_c != null || p.fan_pct != null || (monitorOnly && p.max_fan_rpm != null));
     const { extKeys, zoneKeys } = extractHistorySeriesKeys(valid);
+    const omitAggregateFan = !monitorOnly && hideAggregateFan && zoneKeys.length >= 2;
     const items = [
       `<span><span class="legend-dot" style="background:var(--accent)"></span>CPU</span>`,
       `<span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>`,
       `<span><span class="legend-dot" style="background:var(--warn)"></span>Exhaust</span>`,
-      `<span><span class="legend-dot" style="background:var(--purple)"></span>${monitorOnly ? "Max RPM" : "Fan %"}</span>`,
     ];
+    if (monitorOnly) {
+      items.push(`<span><span class="legend-dot" style="background:var(--purple)"></span>Peak RPM</span>`);
+    } else if (!omitAggregateFan) {
+      items.push(`<span><span class="legend-dot" style="background:var(--purple)"></span>Fan %</span>`);
+    }
     extKeys.forEach((k, i) => {
       items.push(`<span><span class="legend-dot" style="background:${EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length]}"></span>${esc(k)}</span>`);
     });
@@ -3864,7 +3893,7 @@ details.ed-advanced-drawer[open] > summary::before {
     return items.join("");
   }
 
-  function renderHistorySvgInner(points, monitorOnly = false, containerWidth = 0) {
+  function renderHistorySvgInner(points, monitorOnly = false, containerWidth = 0, hideAggregateFan = false) {
     const W = Math.max(240, Math.round(containerWidth || (monitorOnly ? 600 : 340)));
     const H = 168, padL = 34, padR = monitorOnly ? 38 : 34, padT = 14, padB = 26;
     const plotW = W - padL - padR;
@@ -3875,6 +3904,7 @@ details.ed-advanced-drawer[open] > summary::before {
     }
 
     const { extKeys, zoneKeys } = extractHistorySeriesKeys(valid);
+    const omitAggregateFan = !monitorOnly && hideAggregateFan && zoneKeys.length >= 2;
     const temps = valid.flatMap(p => {
       const base = [p.cpu_temp_c, p.inlet_temp_c, p.exhaust_temp_c];
       for (const k of extKeys) {
@@ -3912,7 +3942,7 @@ details.ed-advanced-drawer[open] > summary::before {
     const exhaustPath = buildPath(p => p.exhaust_temp_c, yT);
     const rightPath = monitorOnly
       ? buildPath(p => p.max_fan_rpm, yR)
-      : buildPath(p => p.fan_pct, yP);
+      : (!omitAggregateFan ? buildPath(p => p.fan_pct, yP) : "");
     const extPaths = extKeys.map((k, i) => ({
       key: k,
       color: EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length],
@@ -3953,8 +3983,8 @@ details.ed-advanced-drawer[open] > summary::before {
         ${inletPath ? `<path d="${inletPath}" fill="none" stroke="var(--ok)" stroke-width="1.3" stroke-dasharray="3 3" opacity="0.8"/>` : ""}
         ${exhaustPath ? `<path d="${exhaustPath}" fill="none" stroke="var(--warn)" stroke-width="1.3" stroke-dasharray="2 3" opacity="0.8"/>` : ""}
         ${extPaths.map(s => `<path data-ext-series="${esc(s.key)}" d="${s.d}" fill="none" stroke="${s.color}" stroke-width="1.5" stroke-dasharray="4 2" opacity="0.9"/>`).join("")}
-        ${zonePaths.map(s => `<path data-zone-series="${esc(s.key)}" d="${s.d}" fill="none" stroke="${s.color}" stroke-width="1.4" stroke-dasharray="5 2" opacity="0.85"/>`).join("")}
-        ${rightPath ? `<path d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
+        ${zonePaths.map(s => `<path data-zone-series="${esc(s.key)}" d="${s.d}" fill="none" stroke="${s.color}" stroke-width="${omitAggregateFan ? "1.8" : "1.4"}" stroke-dasharray="${omitAggregateFan ? "6 2" : "5 2"}" opacity="${omitAggregateFan ? "0.95" : "0.85"}"/>`).join("")}
+        ${rightPath ? `<path ${monitorOnly ? 'data-rpm-series="peak"' : 'data-fan-series="aggregate"'} d="${rightPath}" fill="none" stroke="var(--purple)" stroke-width="1.8" opacity="0.9"/>` : ""}
         ${cpuPath ? `<path d="${cpuPath}" fill="none" stroke="var(--accent)" stroke-width="2.2"/>` : ""}
         <line class="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--text-muted)" stroke-width="1" stroke-dasharray="2 2" style="display:none"/>
         <circle class="chart-hover-dot" cx="0" cy="0" r="4" fill="var(--accent)" stroke="var(--surface)" stroke-width="1.6" style="display:none"/>
@@ -4008,7 +4038,7 @@ details.ed-advanced-drawer[open] > summary::before {
               <span><span class="legend-dot" style="background:var(--accent)"></span>CPU</span>
               <span><span class="legend-dot" style="background:var(--ok)"></span>Inlet</span>
               <span><span class="legend-dot" style="background:var(--warn)"></span>Exhaust</span>
-              <span><span class="legend-dot" style="background:var(--purple)"></span>${isMonitorOnly ? "Max RPM" : "Fan %"}</span>
+              <span><span class="legend-dot" style="background:var(--purple)"></span>${isMonitorOnly ? "Peak RPM" : "Fan %"}</span>
             </span>
           </div>
           <div class="chart-wrap" data-history-host="${server.index}" data-monitor-only="${isMonitorOnly ? "1" : "0"}">
@@ -4172,26 +4202,37 @@ details.ed-advanced-drawer[open] > summary::before {
         }
 
         tip.style.display = "block";
+        const srv = latestStatus && latestStatus.servers ? latestStatus.servers[server.index] : server;
         const sockEntries = Object.entries(p.cpu_temps_c || {});
         const cpuTip = p.cpu_temp_c != null
           ? `<span class="tip-item"><span class="legend-dot" style="background:var(--accent);margin:0"></span>CPU ${fmtTemp(p.cpu_temp_c)}${sockEntries.length >= 2 ? ` (${sockEntries.map(([k, v]) => `${esc(k)} ${fmtTemp(v, false)}`).join("/")})` : ""}</span>`
           : null;
         const extEntries = Object.entries(p.external_temps_c || {});
         const zoneEntries = Object.entries(p.zone_fan_pct || {});
+        const omitAggregateFan = !monitorOnly && hasAllIndependentZones(srv) && zoneEntries.length >= 2;
         const items = [
           cpuTip,
           p.inlet_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--ok);margin:0"></span>Inlet ${fmtTemp(p.inlet_temp_c)}</span>` : null,
           p.exhaust_temp_c != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--warn);margin:0"></span>Exh ${fmtTemp(p.exhaust_temp_c)}</span>` : null,
           ...extEntries.map(([k, v], i) => `<span class="tip-item"><span class="legend-dot" style="background:${EXT_SERIES_COLORS[i % EXT_SERIES_COLORS.length]};margin:0"></span>${esc(k)} ${fmtTemp(v)}</span>`),
-          p.fan_pct != null ? `<span class="tip-item"><span class="legend-dot" style="background:var(--purple);margin:0"></span>Fan ${p.fan_pct}%</span>` : null,
+          (!monitorOnly && !omitAggregateFan && p.fan_pct != null)
+            ? `<span class="tip-item"><span class="legend-dot" style="background:var(--purple);margin:0"></span>Fan ${p.fan_pct}%</span>`
+            : null,
+          (monitorOnly && p.max_fan_rpm != null)
+            ? `<span class="tip-item"><span class="legend-dot" style="background:var(--purple);margin:0"></span>Peak RPM ${p.max_fan_rpm.toLocaleString()}</span>`
+            : null,
           ...zoneEntries.map(([k, v], i) => {
             const zt = p.zone_temp_c && p.zone_temp_c[k] != null ? ` (${fmtTemp(p.zone_temp_c[k])})` : "";
             return `<span class="tip-item"><span class="legend-dot" style="background:${ZONE_SERIES_COLORS[i % ZONE_SERIES_COLORS.length]};margin:0"></span>${esc(k)} ${v}%${zt}</span>`;
           }),
-          p.max_fan_rpm != null ? `<span class="tip-item">RPM ${p.max_fan_rpm.toLocaleString()}</span>` : null,
-          p.power_watts != null ? `<span class="tip-item">${p.power_watts}W</span>` : null,
         ].filter(Boolean).join("");
-        tip.innerHTML = `<div class="tip-head">${esc(p.ts || "")}</div><div class="tip-grid">${items}</div>`;
+        const metaItems = [
+          (!monitorOnly && p.max_fan_rpm != null)
+            ? `<span class="tip-item">Peak RPM: ${p.max_fan_rpm.toLocaleString()}</span>`
+            : null,
+          p.power_watts != null ? `<span class="tip-item">Power: ${p.power_watts}W</span>` : null,
+        ].filter(Boolean).join("");
+        tip.innerHTML = `<div class="tip-head">${esc(p.ts || "")}</div><div class="tip-grid">${items}</div>${metaItems ? `<div class="tip-meta">${metaItems}</div>` : ""}`;
         const rawX = ev.clientX - wrapRect.left;
         const tipX = rawX + 12 + tip.offsetWidth > wrapRect.width - 6
           ? Math.max(6, rawX - tip.offsetWidth - 12)
@@ -4612,10 +4653,11 @@ details.ed-advanced-drawer[open] > summary::before {
     const histTitle = article.querySelector('[data-slot="hist-title"]');
     if (histTitle) histTitle.textContent = `History (${historyMinutes >= 60 ? `${historyMinutes / 60}h` : `${historyMinutes}m`})`;
     const histPts = historyCache[server.index] || [];
+    const hideAggregateFan = hasAllIndependentZones(server);
     const histLegend = article.querySelector('[data-slot="hist-legend"]');
-    if (histLegend) histLegend.innerHTML = renderHistoryLegendHtml(histPts, isMonitorOnly);
+    if (histLegend) histLegend.innerHTML = renderHistoryLegendHtml(histPts, isMonitorOnly, hideAggregateFan);
     const histSvg = article.querySelector('[data-slot="hist-svg"]');
-    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(histPts, isMonitorOnly, histSvg.clientWidth);
+    if (histSvg) histSvg.innerHTML = renderHistorySvgInner(histPts, isMonitorOnly, histSvg.clientWidth, hideAggregateFan);
   }
 
   function serverMatchesEnterpriseFilters(s) {
