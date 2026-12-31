@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.17.4
+
+- Hardened controller band indexing against empty `fan_curve` (PID-only / all-independent-zones) and live hot-reloads that shorten `fan_curve` mid-emergency (#34).
+- Polished the Web UI History chart for multi-zone independent hosts: omits duplicate aggregate `Fan %`, uses distinct non-colliding zone colors, clearly labels `Peak RPM:` and `Power:` in a tooltip footer, shows `N independent zones` on all-independent-zones cards, and replaces hardcoded `"iDRAC9/10 safe"` with `"Read-only safe"` on non-Dell monitor-only hosts (#21, #33, #34).
+- Synced `pid` and `pre_static_raw_commands` into `config/servers.schema.json` and expanded automated tests to 179 Rust + 25 Playwright E2E tests.
+
 ## 1.17.3
 
 - Hardened the embedded Web UI HTTP server and frontend for homelab reverse proxies (Traefik, Nginx, Caddy, NPM, Cloudflare Tunnel, Tailscale Serve, HA Ingress) (#32):

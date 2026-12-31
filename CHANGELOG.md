@@ -4,6 +4,19 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.4] - 2026-12-31
+
+### Fixed & Changed
+- **Controller `fan_curve` Panic Hardening (`src/controller/mod.rs`, `src/controller/math.rs`, #34):**
+  - Replaced 15 unchecked `server.fan_curve.len() - 1` / `server.fan_curve[idx]` accesses with safe `.saturating_sub(1)` and `.get(idx)` helpers so PID-only configs, all-independent-zones configs with no top-level curve, and live hot-reloads that shorten `fan_curve` mid-emergency can never panic.
+- **History Chart Legend, Colors & Hover Tooltip Polish (`web/index.html`, #21, #33, #34):**
+  - Omitted the redundant aggregate `Fan %` line, legend item, and tooltip entry on all-independent-zones hosts (keeping `Fan %` for single-curve and hybrid hosts).
+  - Updated per-zone History series colors (`#e879f9`, `#fb7185`, `#14b8a6`, `#f97316`) so zone dots and lines no longer collide with `CPU` blue, `Inlet` green, `Exhaust` amber, or `Fan %` violet.
+  - Separated unplotted summary stats into a clean `.tip-meta` footer row labeled **`Peak RPM:`** (and **`Power:`** when enabled), aligned `monitor_only` legend/tooltip labels consistently to **`Peak RPM`**, updated all-independent-zones `Target Fan Duty` cards to display `N independent zones`, and changed non-Dell `monitor_only` cards from hardcoded `"iDRAC9/10 safe"` to `"Read-only safe"`.
+- **JSON Schema Parity & Expanded Automated Verification (`config/servers.schema.json`, `tests/`, #34):**
+  - Added missing `pid` and `pre_static_raw_commands` definitions to `config/servers.schema.json`.
+  - Expanded automated verification to **179** Rust unit/integration tests (adding dedicated multi-tick scenario matrix, live TCP reverse-proxy, and config/schema parity test suites) and **25** Playwright Web UI E2E tests (adding vendor/state/palette invariant coverage and an `npm run screenshots:audit` interactive HTML gallery generator).
+
 ## [1.17.3] - 2026-12-28
 
 ### Added & Fixed
