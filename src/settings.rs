@@ -181,6 +181,7 @@ pub struct ForwardAuthSettingsDto {
     pub operator_groups: Vec<String>,
     pub viewer_groups: Vec<String>,
     pub default_role: String,
+    pub logout_url: Option<String>,
 }
 
 impl From<&ForwardAuthConfig> for ForwardAuthSettingsDto {
@@ -194,6 +195,7 @@ impl From<&ForwardAuthConfig> for ForwardAuthSettingsDto {
             operator_groups: c.operator_groups.clone(),
             viewer_groups: c.viewer_groups.clone(),
             default_role: c.default_role.as_str().to_string(),
+            logout_url: c.logout_url.clone(),
         }
     }
 }
@@ -216,6 +218,8 @@ pub struct ForwardAuthSettingsInput {
     pub viewer_groups: Vec<String>,
     #[serde(default)]
     pub default_role: Option<String>,
+    #[serde(default)]
+    pub logout_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2118,19 +2122,27 @@ impl SettingsStore {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Remote-Groups");
-            root.insert(
-                "forward_auth".into(),
-                json!({
-                    "enabled": fa.enabled,
-                    "trusted_proxy_cidrs": cidrs,
-                    "user_header": user_hdr,
-                    "groups_header": groups_hdr,
-                    "admin_groups": clean_vec(&fa.admin_groups),
-                    "operator_groups": clean_vec(&fa.operator_groups),
-                    "viewer_groups": clean_vec(&fa.viewer_groups),
-                    "default_role": def_role.as_str(),
-                }),
+            let mut fa_obj = Map::new();
+            fa_obj.insert("enabled".into(), json!(fa.enabled));
+            fa_obj.insert("trusted_proxy_cidrs".into(), json!(cidrs));
+            fa_obj.insert("user_header".into(), json!(user_hdr));
+            fa_obj.insert("groups_header".into(), json!(groups_hdr));
+            fa_obj.insert("admin_groups".into(), json!(clean_vec(&fa.admin_groups)));
+            fa_obj.insert(
+                "operator_groups".into(),
+                json!(clean_vec(&fa.operator_groups)),
             );
+            fa_obj.insert("viewer_groups".into(), json!(clean_vec(&fa.viewer_groups)));
+            fa_obj.insert("default_role".into(), json!(def_role.as_str()));
+            if let Some(logout_url) = fa
+                .logout_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                fa_obj.insert("logout_url".into(), json!(logout_url));
+            }
+            root.insert("forward_auth".into(), Value::Object(fa_obj));
             changed_parts.push("forward_auth");
         }
         if let Some(ref tg) = req.thermal_groups {

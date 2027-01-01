@@ -881,6 +881,7 @@ pub struct ForwardAuthConfig {
     pub operator_groups: Vec<String>,
     pub viewer_groups: Vec<String>,
     pub default_role: ForwardAuthDefaultRole,
+    pub logout_url: Option<String>,
 }
 
 impl Default for ForwardAuthConfig {
@@ -894,6 +895,7 @@ impl Default for ForwardAuthConfig {
             operator_groups: Vec::new(),
             viewer_groups: Vec::new(),
             default_role: ForwardAuthDefaultRole::None,
+            logout_url: None,
         }
     }
 }
@@ -1452,6 +1454,8 @@ struct RawForwardAuthConfig {
     viewer_groups: Vec<String>,
     #[serde(default)]
     default_role: Option<String>,
+    #[serde(default)]
+    logout_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2321,6 +2325,117 @@ fn validate_http_header_name(name: &str, label: &str) -> Result<String, String> 
     Ok(trimmed.to_string())
 }
 
+/// Validate an optional Forward-Auth SSO logout URL.
+///
+/// Accepts either:
+/// - a same-origin root-relative path starting with `/` (rejecting `//` protocol-relative URLs
+///   and `\` backslashes), e.g. `/outpost.goauthentik.io/sign_out`, `/oauth2/sign_out`,
+///   `/cdn-cgi/access/logout`; or
+/// - an explicit `https://` or `http://` URL with a valid host and no embedded userinfo (`@`),
+///   e.g. `https://auth.example.com/logout`.
+pub fn validate_forward_auth_logout_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("forward_auth.logout_url cannot be empty".to_string());
+    }
+    if trimmed.len() > 2048 {
+        return Err("forward_auth.logout_url exceeds 2048 characters".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err(
+            "forward_auth.logout_url contains invalid whitespace, backslash, or control characters"
+                .to_string(),
+        );
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.starts_with("//") {
+            return Err(
+                "forward_auth.logout_url must not be a protocol-relative URL ('//...')".to_string(),
+            );
+        }
+        return Ok(trimmed.to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &trimmed["https://".len()..]
+    } else if lower.starts_with("http://") {
+        &trimmed["http://".len()..]
+    } else {
+        return Err(
+            "forward_auth.logout_url must be a root-relative path (e.g. '/outpost.goauthentik.io/sign_out') or an http(s):// URL"
+                .to_string(),
+        );
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("forward_auth.logout_url is missing a host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("forward_auth.logout_url must not include embedded userinfo ('@')".to_string());
+    }
+
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return Err("forward_auth.logout_url has an unclosed IPv6 host bracket".to_string());
+        };
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "forward_auth.logout_url has an invalid IPv6 host: '[{ipv6_host}]'"
+            ));
+        }
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return Err(
+                    "forward_auth.logout_url has invalid characters after IPv6 host".to_string(),
+                );
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                return Err(format!(
+                    "forward_auth.logout_url has invalid port '{port_str}'"
+                ));
+            };
+            if port == 0 {
+                return Err("forward_auth.logout_url port must be 1..65535".to_string());
+            }
+        }
+    } else {
+        let (host, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        {
+            return Err(format!(
+                "forward_auth.logout_url has an invalid host: '{host}'"
+            ));
+        }
+        if let Some(port_str) = port_opt {
+            let Ok(port) = port_str.parse::<u16>() else {
+                return Err(format!(
+                    "forward_auth.logout_url has invalid port '{port_str}'"
+                ));
+            };
+            if port == 0 {
+                return Err("forward_auth.logout_url port must be 1..65535".to_string());
+            }
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
 fn resolve_forward_auth_config(
     raw: Option<RawForwardAuthConfig>,
 ) -> Result<Option<ForwardAuthConfig>, String> {
@@ -2373,6 +2488,16 @@ fn resolve_forward_auth_config(
         None => ForwardAuthDefaultRole::None,
     };
 
+    let logout_url = match raw
+        .logout_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(u) => Some(validate_forward_auth_logout_url(u)?),
+        None => None,
+    };
+
     Ok(Some(ForwardAuthConfig {
         enabled: raw.enabled,
         trusted_proxy_cidrs: cidrs,
@@ -2382,6 +2507,7 @@ fn resolve_forward_auth_config(
         operator_groups: clean_groups(raw.operator_groups),
         viewer_groups: clean_groups(raw.viewer_groups),
         default_role,
+        logout_url,
     }))
 }
 

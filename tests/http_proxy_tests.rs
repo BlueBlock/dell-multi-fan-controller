@@ -193,6 +193,7 @@ fn live_tcp_https_proxy_login_secure_cookie_and_forward_auth_sso_round_trip() {
             user_header: "Remote-User".to_string(),
             groups_header: "Remote-Groups".to_string(),
             admin_groups: vec!["dmfc-admins".to_string()],
+            logout_url: Some("/outpost.goauthentik.io/sign_out".to_string()),
             ..ForwardAuthConfig::default()
         }),
     )));
@@ -213,6 +214,19 @@ fn live_tcp_https_proxy_login_secure_cookie_and_forward_auth_sso_round_trip() {
     assert_eq!(sso_json["username"], "alice");
     assert_eq!(sso_json["role"], "admin");
     assert_eq!(sso_json["auth_method"], "forward_auth");
+    assert_eq!(
+        sso_json["forward_auth_logout_url"],
+        "/outpost.goauthentik.io/sign_out"
+    );
+
+    // 1b. Unauthenticated /api/auth/status must NOT disclose forward_auth_logout_url.
+    let anon_req = "GET /api/auth/status HTTP/1.1\r\nHost: fans.example.com\r\n\r\n";
+    let anon_resp = send_raw_http(&addr, &[anon_req.as_bytes()], 0);
+    let (anon_h, anon_b) = split_headers_and_body(&anon_resp);
+    assert!(anon_h.starts_with("HTTP/1.1 200 OK"));
+    let anon_json: serde_json::Value = serde_json::from_str(anon_b).unwrap();
+    assert_eq!(anon_json["authenticated"], false);
+    assert!(anon_json["forward_auth_logout_url"].is_null());
 
     // 2. Chunked HTTPS-proxied login (Host rewritten to container name + X-Forwarded-Host + X-Forwarded-Proto: https)
     //    succeeds and emits `HttpOnly; SameSite=Strict; Path=/; ...; Secure`.

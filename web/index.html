@@ -2787,6 +2787,18 @@ details.ed-advanced-drawer[open] > summary::before {
               Trusts proxy identity headers <strong>only</strong> when the actual TCP socket peer IP matches <code>trusted_proxy_cidrs</code> (never <code>X-Forwarded-For</code>). Unmapped users default to <code>none</code> (no privileges).
             </div>
             <div class="field-group">
+              <label for="fa-provider-preset">Provider Preset (auto-fills headers &amp; default logout path)</label>
+              <select class="select" id="fa-provider-preset">
+                <option value="custom">Custom headers</option>
+                <option value="authelia">Authelia / Tinyauth (Remote-User / Remote-Groups)</option>
+                <option value="authentik">Authentik Proxy Outpost (X-authentik-username / X-authentik-groups)</option>
+                <option value="cloudflare">Cloudflare Access (Cf-Access-Authenticated-User-Email / X-Access-Groups)</option>
+                <option value="tailscale">Tailscale Serve (Tailscale-User-Login / Tailscale-User-Groups)</option>
+                <option value="oauth2_proxy">OAuth2-Proxy (X-Forwarded-User / X-Forwarded-Groups)</option>
+              </select>
+              <div id="fa-preset-hint" style="font-size:0.75rem;color:var(--text-muted);margin-top:3px"></div>
+            </div>
+            <div class="field-group">
               <label for="fa-cidrs">Trusted Proxy CIDRs (comma-separated, required when enabled)</label>
               <input class="input" id="fa-cidrs" placeholder="e.g. 192.0.2.10/32, 198.51.100.0/24, 2001:db8::/32">
             </div>
@@ -2813,6 +2825,10 @@ details.ed-advanced-drawer[open] > summary::before {
                 <label for="fa-viewer-groups">Viewer Groups (comma-separated)</label>
                 <input class="input" id="fa-viewer-groups" placeholder="e.g. dmfc-viewers, readonly">
               </div>
+            </div>
+            <div class="field-group">
+              <label for="fa-logout-url">Optional SSO Logout URL (enables Sign Out button for Forward-Auth users)</label>
+              <input class="input" id="fa-logout-url" placeholder="e.g. /outpost.goauthentik.io/sign_out or https://auth.example.com/logout">
             </div>
             <div class="form-row">
               <div class="field-group">
@@ -4993,6 +5009,53 @@ details.ed-advanced-drawer[open] > summary::before {
     return Boolean(data.web_ui_control_enabled);
   }
 
+  function safeForwardAuthLogoutUrl(raw) {
+    if (typeof raw !== "string") return null;
+    const s = raw.trim();
+    if (!s || s.length > 2048) return null;
+    if (/[\x00-\x1f\x7f\s\\]/.test(s)) return null;
+    if (s.startsWith("/") && !s.startsWith("//")) return s;
+    const lower = s.toLowerCase();
+    if (lower.startsWith("https://") || lower.startsWith("http://")) {
+      try {
+        const parsed = new URL(s);
+        if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.hostname && !parsed.username && !parsed.password) {
+          return s;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function activeSsoLogoutUrl() {
+    if (!authState || !authState.authenticated || authState.auth_method !== "forward_auth") return null;
+    return safeForwardAuthLogoutUrl(authState.forward_auth_logout_url);
+  }
+
+  function updateSettingsLogoutButton() {
+    const btnSetLogout = document.getElementById("btn-set-logout");
+    if (!btnSetLogout) return;
+    const authed = Boolean(authState && authState.authenticated);
+    const isLocalSession = Boolean(authState && !authState.via_ha_ingress && authState.auth_method !== "forward_auth");
+    const ssoLogoutUrl = activeSsoLogoutUrl();
+    btnSetLogout.style.display = (authed && (isLocalSession || Boolean(ssoLogoutUrl))) ? "inline-flex" : "none";
+    btnSetLogout.title = ssoLogoutUrl ? `Sign out via SSO (${ssoLogoutUrl})` : "Sign out of current session";
+  }
+
+  async function performSignOut(fromSettingsModal) {
+    const ssoLogoutUrl = activeSsoLogoutUrl();
+    if (!ssoLogoutUrl || (authState && authState.config_writable)) {
+      await apiJson("api/auth/logout", "POST", {}).catch(() => {});
+    }
+    if (ssoLogoutUrl) {
+      window.location.assign(ssoLogoutUrl);
+      return;
+    }
+    authState = await apiJson("api/auth/status").catch(() => null);
+    if (fromSettingsModal) closeModalEl(settingsModal);
+    refreshAll(!fromSettingsModal);
+  }
+
   function updateRoleTopbarUi(data) {
     const badge = document.getElementById("user-role-badge");
     const btnSignIn = document.getElementById("btn-topbar-signin");
@@ -5002,6 +5065,7 @@ details.ed-advanced-drawer[open] > summary::before {
     const role = authed ? (authState.role || "admin") : null;
     const multiUser = Boolean(authState && authState.multi_user_enabled);
     const isSso = Boolean(authState && authState.auth_method === "forward_auth");
+    const ssoLogoutUrl = activeSsoLogoutUrl();
     const showRolePill = authed && (multiUser || isSso || role !== "admin");
 
     if (badge) {
@@ -5029,8 +5093,12 @@ details.ed-advanced-drawer[open] > summary::before {
       btnSignIn.style.display = showSignIn ? "inline-flex" : "none";
     }
     if (btnSignOut) {
-      const showSignOut = !demoMode && authed && authState.auth_method === "session" && role !== "admin";
+      const showSignOut = !demoMode && authed && (
+        (authState.auth_method === "session" && role !== "admin")
+        || Boolean(ssoLogoutUrl)
+      );
       btnSignOut.style.display = showSignOut ? "inline-flex" : "none";
+      btnSignOut.title = ssoLogoutUrl ? `Sign out via SSO (${ssoLogoutUrl})` : "Sign out of current session";
     }
   }
 
@@ -6486,8 +6554,14 @@ details.ed-advanced-drawer[open] > summary::before {
     if (faOp) faOp.value = Array.isArray(fa.operator_groups) ? fa.operator_groups.join(", ") : "";
     const faVw = document.getElementById("fa-viewer-groups");
     if (faVw) faVw.value = Array.isArray(fa.viewer_groups) ? fa.viewer_groups.join(", ") : "";
+    const faLogout = document.getElementById("fa-logout-url");
+    if (faLogout) faLogout.value = fa.logout_url || "";
     const faDef = document.getElementById("fa-default-role");
     if (faDef) faDef.value = fa.default_role || "none";
+    syncForwardAuthPresetUi(
+      detectForwardAuthPreset(faUser ? faUser.value : "Remote-User", faGroups ? faGroups.value : "Remote-Groups"),
+      false,
+    );
     const reqAuth = document.getElementById("gl-require-auth");
     if (reqAuth) reqAuth.checked = Boolean(view.web_ui_require_auth);
     const pubMet = document.getElementById("gl-public-metrics");
@@ -6634,8 +6708,7 @@ details.ed-advanced-drawer[open] > summary::before {
       const effRole = effectiveAuthRole();
       document.getElementById("set-http-warn").style.display = (isPlainHttpRemote() && !authState.via_ha_ingress) ? "flex" : "none";
       document.getElementById("set-ingress-badge").style.display = authState.via_ha_ingress ? "inline-flex" : "none";
-      const isLocalSession = !authState.via_ha_ingress && authState.auth_method !== "forward_auth";
-      document.getElementById("btn-set-logout").style.display = (authState.authenticated && isLocalSession) ? "inline-flex" : "none";
+      updateSettingsLogoutButton();
       if ((authState.authenticated && effRole === "admin") || (latestStatus && latestStatus.demo_mode && !authState.auth_configured)) {
         await loadSettingsWorkspace();
         if (initialTab) {
@@ -6763,11 +6836,7 @@ details.ed-advanced-drawer[open] > summary::before {
 
   document.getElementById("btn-settings")?.addEventListener("click", () => openSettingsModal());
   document.getElementById("btn-topbar-signin")?.addEventListener("click", () => openSettingsModal());
-  document.getElementById("btn-topbar-logout")?.addEventListener("click", async () => {
-    await apiJson("api/auth/logout", "POST", {}).catch(() => {});
-    authState = await apiJson("api/auth/status").catch(() => null);
-    refreshAll(true);
-  });
+  document.getElementById("btn-topbar-logout")?.addEventListener("click", () => performSignOut(false));
   document.getElementById("btn-close-settings")?.addEventListener("click", () => closeModalEl(settingsModal));
   document.getElementById("btn-close-settings-foot")?.addEventListener("click", () => closeModalEl(settingsModal));
   settingsModal?.addEventListener("click", (e) => { if (e.target === settingsModal) closeModalEl(settingsModal); });
@@ -6832,18 +6901,13 @@ details.ed-advanced-drawer[open] > summary::before {
         refreshAll(false);
         return;
       }
-      document.getElementById("btn-set-logout").style.display = "inline-flex";
+      updateSettingsLogoutButton();
       await loadSettingsWorkspace();
       document.getElementById("set-status").textContent = "Unlocked";
     } catch (err) { setSettingsError(err.message); }
   });
 
-  document.getElementById("btn-set-logout")?.addEventListener("click", async () => {
-    await apiJson("api/auth/logout", "POST", {}).catch(() => {});
-    authState = await apiJson("api/auth/status").catch(() => null);
-    closeModalEl(settingsModal);
-    refreshAll(false);
-  });
+  document.getElementById("btn-set-logout")?.addEventListener("click", () => performSignOut(true));
 
   function switchSettingsTab(tab) {
     activeSettingsTab = tab;
@@ -7747,9 +7811,105 @@ details.ed-advanced-drawer[open] > summary::before {
     } catch (err) { setSettingsError(err.message); }
   });
 
+  const FORWARD_AUTH_PRESETS = {
+    authelia: {
+      userHeader: "Remote-User",
+      groupsHeader: "Remote-Groups",
+      defaultLogoutUrl: "",
+      logoutPlaceholder: "e.g. https://auth.example.com/logout",
+      hint: "Authelia & Tinyauth send Remote-User and comma-separated Remote-Groups. Set Logout URL to your auth portal (e.g. https://auth.example.com/logout).",
+    },
+    authentik: {
+      userHeader: "X-authentik-username",
+      groupsHeader: "X-authentik-groups",
+      defaultLogoutUrl: "/outpost.goauthentik.io/sign_out",
+      logoutPlaceholder: "/outpost.goauthentik.io/sign_out",
+      hint: "Authentik Proxy Outpost sends X-authentik-username and pipe-separated (|) X-authentik-groups, with sign-out at /outpost.goauthentik.io/sign_out.",
+    },
+    cloudflare: {
+      userHeader: "Cf-Access-Authenticated-User-Email",
+      groupsHeader: "X-Access-Groups",
+      defaultLogoutUrl: "/cdn-cgi/access/logout",
+      logoutPlaceholder: "/cdn-cgi/access/logout",
+      hint: "Set Trusted Proxy CIDRs to your local cloudflared / reverse-proxy IP. If you don't inject X-Access-Groups, set Default Role to viewer.",
+    },
+    tailscale: {
+      userHeader: "Tailscale-User-Login",
+      groupsHeader: "Tailscale-User-Groups",
+      defaultLogoutUrl: "",
+      logoutPlaceholder: "(optional — Tailscale identity is managed by your Tailscale client)",
+      hint: "For local tailscale serve on the same host, Trusted Proxy CIDRs is typically 127.0.0.1/32, ::1/128.",
+    },
+    oauth2_proxy: {
+      userHeader: "X-Forwarded-User",
+      groupsHeader: "X-Forwarded-Groups",
+      defaultLogoutUrl: "/oauth2/sign_out",
+      logoutPlaceholder: "/oauth2/sign_out",
+      hint: "Standard OAuth2-Proxy forward-auth headers (with nginx auth_request you may instead use X-Auth-Request-User / X-Auth-Request-Groups).",
+    },
+  };
+  const PRESET_DEFAULT_LOGOUT_URLS = new Set(
+    Object.values(FORWARD_AUTH_PRESETS).map(p => p.defaultLogoutUrl).filter(Boolean),
+  );
+
+  function detectForwardAuthPreset(userHeader, groupsHeader) {
+    const u = String(userHeader || "").trim().toLowerCase();
+    const g = String(groupsHeader || "").trim().toLowerCase();
+    for (const [key, preset] of Object.entries(FORWARD_AUTH_PRESETS)) {
+      if (preset.userHeader.toLowerCase() === u && preset.groupsHeader.toLowerCase() === g) {
+        return key;
+      }
+    }
+    return "custom";
+  }
+
+  function syncForwardAuthPresetUi(presetKey, applyFields = false) {
+    const sel = document.getElementById("fa-provider-preset");
+    const hint = document.getElementById("fa-preset-hint");
+    const userEl = document.getElementById("fa-user-header");
+    const groupsEl = document.getElementById("fa-groups-header");
+    const logoutEl = document.getElementById("fa-logout-url");
+    const preset = FORWARD_AUTH_PRESETS[presetKey] || null;
+    if (sel && sel.value !== (preset ? presetKey : "custom")) {
+      sel.value = preset ? presetKey : "custom";
+    }
+    if (applyFields && preset) {
+      if (userEl) userEl.value = preset.userHeader;
+      if (groupsEl) groupsEl.value = preset.groupsHeader;
+      if (logoutEl) {
+        const cur = logoutEl.value.trim();
+        if (!cur || PRESET_DEFAULT_LOGOUT_URLS.has(cur)) {
+          logoutEl.value = preset.defaultLogoutUrl;
+        }
+      }
+    }
+    if (logoutEl) {
+      logoutEl.placeholder = preset
+        ? preset.logoutPlaceholder
+        : "e.g. /outpost.goauthentik.io/sign_out or https://auth.example.com/logout";
+    }
+    if (hint) {
+      hint.textContent = preset
+        ? preset.hint
+        : "Enter the exact identity headers injected by your reverse proxy.";
+    }
+  }
+
+  document.getElementById("fa-provider-preset")?.addEventListener("change", (e) => {
+    syncForwardAuthPresetUi(e.target.value, true);
+  });
+  ["fa-user-header", "fa-groups-header"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("input", () => {
+      const u = document.getElementById("fa-user-header")?.value || "";
+      const g = document.getElementById("fa-groups-header")?.value || "";
+      syncForwardAuthPresetUi(detectForwardAuthPreset(u, g), false);
+    });
+  });
+
   document.getElementById("btn-forward-auth-save")?.addEventListener("click", async () => {
     setSettingsError("");
     try {
+      const logoutUrl = (document.getElementById("fa-logout-url")?.value || "").trim();
       const res = await apiJson("api/settings/global", "PUT", {
         web_ui_require_auth: Boolean(document.getElementById("gl-require-auth")?.checked),
         web_ui_public_metrics_health: Boolean(document.getElementById("gl-public-metrics")?.checked),
@@ -7762,12 +7922,14 @@ details.ed-advanced-drawer[open] > summary::before {
           operator_groups: parseCsvList(document.getElementById("fa-operator-groups")?.value),
           viewer_groups: parseCsvList(document.getElementById("fa-viewer-groups")?.value),
           default_role: document.getElementById("fa-default-role")?.value || "none",
+          logout_url: logoutUrl || null,
         },
       });
       settingsCache = res.settings;
       syncSettingsViewMeta(settingsCache);
       authState = await apiJson("api/auth/status").catch(() => authState);
       updateRoleTopbarUi(latestStatus);
+      updateSettingsLogoutButton();
       document.getElementById("set-status").textContent = "Forward-Auth SSO & Web Access settings saved live.";
     } catch (err) { setSettingsError(err.message); }
   });

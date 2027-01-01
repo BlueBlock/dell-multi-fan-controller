@@ -1404,6 +1404,7 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
       operator_groups: ["dmfc-ops"],
       viewer_groups: ["dmfc-viewers"],
       default_role: "none",
+      logout_url: null,
     };
 
     const activeFeatures = () => {
@@ -1561,6 +1562,33 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await page.locator("#btn-rbac-add-user").click();
     await expect(page.locator("#rbac-users-list")).toContainText("view-alex");
 
+    // Forward-Auth provider preset auto-detects Authelia, switches cleanly to Authentik/Cloudflare,
+    // preserves custom logout URLs across preset changes, and saves logout_url live.
+    await expect(page.locator("#fa-provider-preset")).toHaveValue("authelia");
+    await page.locator("#fa-provider-preset").selectOption("authentik");
+    await expect(page.locator("#fa-user-header")).toHaveValue("X-authentik-username");
+    await expect(page.locator("#fa-groups-header")).toHaveValue("X-authentik-groups");
+    await expect(page.locator("#fa-logout-url")).toHaveValue("/outpost.goauthentik.io/sign_out");
+    await expect(page.locator("#fa-preset-hint")).toContainText("Authentik Proxy Outpost");
+
+    await page.locator("#fa-provider-preset").selectOption("cloudflare");
+    await expect(page.locator("#fa-user-header")).toHaveValue("Cf-Access-Authenticated-User-Email");
+    await expect(page.locator("#fa-logout-url")).toHaveValue("/cdn-cgi/access/logout");
+
+    // Custom logout URL is preserved when switching presets.
+    await page.locator("#fa-logout-url").fill("https://auth.example.com/custom-logout");
+    await page.locator("#fa-provider-preset").selectOption("tailscale");
+    await expect(page.locator("#fa-user-header")).toHaveValue("Tailscale-User-Login");
+    await expect(page.locator("#fa-logout-url")).toHaveValue("https://auth.example.com/custom-logout");
+
+    await page.locator("#fa-logout-url").fill("/outpost.goauthentik.io/sign_out");
+    await page.locator("#fa-provider-preset").selectOption("authentik");
+    await page.locator("#btn-forward-auth-save").click();
+    await expect(page.locator("#set-status")).toContainText("Forward-Auth SSO & Web Access settings saved live.");
+    expect(forwardAuth.user_header).toBe("X-authentik-username");
+    expect(forwardAuth.groups_header).toBe("X-authentik-groups");
+    expect(forwardAuth.logout_url).toBe("/outpost.goauthentik.io/sign_out");
+
     // Close modal, switch back to Standard, and verify 1-click View Audit Log opens Audit tab showing spoof entry.
     await page.locator("#btn-prof-standard").click();
     await page.locator("#btn-close-settings").click();
@@ -1568,6 +1596,70 @@ test.describe("Dell Multi-Fan Controller Web UI (--demo-ui)", () => {
     await expect(page.locator("#settings-modal")).toHaveClass(/open/);
     await expect(page.locator("#set-pane-audit")).toBeVisible();
     await expect(page.locator("#audit-log-list")).toContainText("auth.forward_auth_spoof");
+
+    health.assertHealthy();
+  });
+
+  test("Forward-Auth SSO Sign Out button respects validated forward_auth_logout_url and rejects unsafe schemes", async ({ page }) => {
+    const health = attachHealthMonitors(page);
+    let ssoLogoutUrl = "/outpost.goauthentik.io/sign_out";
+    let navigatedToLogout = false;
+
+    await page.route("**/api/status", async (route) => {
+      const upstream = await route.fetch();
+      const body = await upstream.json();
+      body.demo_mode = false;
+      body.settings_writable = false;
+      body.auth_configured = false;
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+    });
+    await page.route("**/api/auth/status", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          config_writable: false,
+          auth_configured: false,
+          needs_setup: false,
+          authenticated: true,
+          via_ha_ingress: false,
+          encryption_at_rest: false,
+          username: "alice",
+          role: "viewer",
+          auth_method: "forward_auth",
+          multi_user_enabled: false,
+          user_count: 0,
+          require_auth: true,
+          forward_auth_enabled: true,
+          forward_auth_logout_url: ssoLogoutUrl,
+        }),
+      });
+    });
+    await page.route("**/outpost.goauthentik.io/sign_out", async (route) => {
+      navigatedToLogout = true;
+      await route.fulfill({ status: 200, contentType: "text/html", body: "<html><body>Signed out</body></html>" });
+    });
+
+    await page.goto("/");
+    await waitForDashboardReady(page);
+    await expect(page.locator("#user-role-badge")).toContainText("alice · Viewer · SSO");
+    await expect(page.locator("#btn-topbar-logout")).toBeVisible();
+    await expect(page.locator("#btn-topbar-logout")).toHaveAttribute(
+      "title",
+      "Sign out via SSO (/outpost.goauthentik.io/sign_out)",
+    );
+
+    // Unsafe logout URLs must hide the Sign Out button client-side as defense-in-depth.
+    ssoLogoutUrl = "javascript:alert(1)";
+    await page.locator("#btn-refresh").click();
+    await expect(page.locator("#btn-topbar-logout")).toBeHidden();
+
+    // Restore valid Authentik sign-out URL and verify clicking Sign Out navigates cleanly without calling /api/auth/logout in :ro mode.
+    ssoLogoutUrl = "/outpost.goauthentik.io/sign_out";
+    await page.locator("#btn-refresh").click();
+    await expect(page.locator("#btn-topbar-logout")).toBeVisible();
+    await page.locator("#btn-topbar-logout").click();
+    await expect.poll(() => navigatedToLogout).toBe(true);
 
     health.assertHealthy();
   });

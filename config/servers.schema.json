@@ -32,7 +32,8 @@
         "admin_groups": { "type": "array", "items": { "type": "string" } },
         "operator_groups": { "type": "array", "items": { "type": "string" } },
         "viewer_groups": { "type": "array", "items": { "type": "string" } },
-        "default_role": { "type": "string", "enum": ["none", "viewer", "operator"], "default": "none" }
+        "default_role": { "type": "string", "enum": ["none", "viewer", "operator"], "default": "none" },
+        "logout_url": { "type": ["string", "null"] }
       }
     },
     "override_ttl_minutes": { "type": "integer", "minimum": 1, "maximum": 1440, "default": 120 },

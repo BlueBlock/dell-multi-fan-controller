@@ -10144,6 +10144,7 @@ fn forward_auth_cidr_matching_spoof_rejection_require_auth_and_standard_preserva
                 operator_groups: vec!["dmfc-ops".to_string()],
                 viewer_groups: vec!["dmfc-viewers".to_string()],
                 default_role: Some(ForwardAuthDefaultRole::None.as_str().to_string()),
+                logout_url: None,
             }),
             ..GlobalSettingsUpdate::default()
         })
@@ -10160,6 +10161,7 @@ fn forward_auth_cidr_matching_spoof_rejection_require_auth_and_standard_preserva
             operator_groups: vec!["dmfc-ops".to_string()],
             viewer_groups: vec!["dmfc-viewers".to_string()],
             default_role: ForwardAuthDefaultRole::None,
+            logout_url: None,
         }),
     );
     assert_eq!(
@@ -10206,6 +10208,259 @@ fn forward_auth_cidr_matching_spoof_rejection_require_auth_and_standard_preserva
         .status_code,
         200
     );
+}
+
+#[test]
+fn forward_auth_logout_url_validation_privacy_gating_and_settings_round_trip() {
+    use dell_multi_fan_controller::config::{
+        parse_config_str_with_env, validate_forward_auth_logout_url, ForwardAuthDefaultRole,
+    };
+    use dell_multi_fan_controller::settings::{ForwardAuthSettingsInput, GlobalSettingsUpdate};
+
+    // 1. Valid root-relative paths and explicit http(s):// URLs pass cleanly.
+    for valid in [
+        "/outpost.goauthentik.io/sign_out",
+        "/oauth2/sign_out?rd=%2F",
+        "/cdn-cgi/access/logout",
+        "https://auth.example.com/logout",
+        "https://auth.example.com/logout?hint=user@example.com",
+        "http://192.0.2.10:9091/logout",
+        "https://[2001:db8::1]:8443/logout",
+    ] {
+        assert_eq!(
+            validate_forward_auth_logout_url(valid).unwrap(),
+            valid,
+            "expected valid logout_url: {valid}"
+        );
+    }
+
+    // 2. Unsafe schemes, protocol-relative URLs, backslashes, userinfo, control chars, and bad hosts are rejected.
+    let too_long = format!("https://auth.example.com/{}", "a".repeat(2040));
+    for invalid in [
+        "",
+        "   ",
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "data:text/html,<script>alert(1)</script>",
+        "vbscript:msgbox(1)",
+        "//evil.example.com/logout",
+        "/\\evil.example.com/logout",
+        "outpost.goauthentik.io/sign_out",
+        "https://user:pass@auth.example.com/logout",
+        "https://auth.example.com@evil.example.com/logout",
+        "https:///logout",
+        "https://auth.example.com:0/logout",
+        "https://auth.example.com:99999/logout",
+        "https://[not-ipv6]/logout",
+        "https://auth..example.com/logout",
+        "https://auth.example.com/logout\r\nX-Injected: 1",
+        "https://auth.example.com/logout\u{00a0}next",
+        "https://auth.example.com/logout next",
+        too_long.as_str(),
+    ] {
+        assert!(
+            validate_forward_auth_logout_url(invalid).is_err(),
+            "expected invalid logout_url to fail: {invalid:?}"
+        );
+    }
+
+    // 3. /api/auth/status exposes forward_auth_logout_url ONLY to authenticated Forward-Auth callers,
+    //    never to anonymous or local-session callers.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("servers.json");
+    let cfg_json = json!({
+        "loop_interval_seconds": 30,
+        "ui_profile": "enterprise",
+        "forward_auth": {
+            "enabled": true,
+            "trusted_proxy_cidrs": ["192.0.2.10/32"],
+            "user_header": "X-authentik-username",
+            "groups_header": "X-authentik-groups",
+            "admin_groups": ["authentik Admins"],
+            "viewer_groups": ["noc-viewers"],
+            "default_role": "none",
+            "logout_url": "  /outpost.goauthentik.io/sign_out  "
+        },
+        "servers": [{
+            "name": "r730-ak",
+            "enabled": true,
+            "idrac_host": "192.0.2.20",
+            "idrac_username": "root",
+            "idrac_password": "pw",
+            "fan_curve": [{ "temp_gte_c": 0, "fan_pct": 15 }]
+        }]
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+    let (ctrl, srvs) = parse_config_str_with_env(
+        &fs::read_to_string(&cfg_path).unwrap(),
+        "servers.json",
+        |_| None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        ctrl.forward_auth
+            .as_ref()
+            .and_then(|f| f.logout_url.as_deref()),
+        Some("/outpost.goauthentik.io/sign_out")
+    );
+
+    let auth = Arc::new(AuthManager::with_options(
+        dir.path(),
+        true,
+        1_000,
+        Some("dmfc-ak-setup".to_string()),
+        false,
+        false,
+    ));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let local_tok = auth
+        .setup_admin(Some("dmfc-ak-setup"), "AdminPass#2026", false, now)
+        .unwrap();
+
+    let settings = Arc::new(SettingsStore::new(cfg_path.clone(), true));
+    let tel = Arc::new(RwLock::new(TelemetryState::new(&ctrl, &srvs, now, false)));
+    let mut ctx = WebContext::read_only(tel, Arc::new(srvs), 20, false);
+    ctx.auth = Some(Arc::clone(&auth));
+    ctx.settings = Some(Arc::clone(&settings));
+    ctx.set_web_auth_config(
+        ctrl.web_ui_require_auth,
+        ctrl.web_ui_public_metrics_health,
+        ctrl.forward_auth.clone(),
+    );
+    let noop = MockIpmi::from_outputs(&[]);
+
+    // Anonymous caller -> null logout URL
+    let anon = route_request_full(
+        "GET",
+        "/api/auth/status",
+        HttpRequestMeta::default(),
+        None,
+        &ctx,
+        &noop,
+    );
+    let anon_json: serde_json::Value = serde_json::from_slice(&anon.body).unwrap();
+    assert_eq!(anon_json["authenticated"], false);
+    assert!(anon_json["forward_auth_logout_url"].is_null());
+
+    // Local session caller -> null logout URL
+    let cookie = format!("dmfc_session={local_tok}");
+    let local_status = route_request_full(
+        "GET",
+        "/api/auth/status",
+        HttpRequestMeta {
+            cookie_header: Some(&cookie),
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    let local_json: serde_json::Value = serde_json::from_slice(&local_status.body).unwrap();
+    assert_eq!(local_json["authenticated"], true);
+    assert_eq!(local_json["auth_method"], "session");
+    assert!(local_json["forward_auth_logout_url"].is_null());
+
+    // Trusted Authentik Forward-Auth caller -> receives validated logout URL
+    let ak_hdrs = vec![
+        ("X-authentik-username".to_string(), "alice".to_string()),
+        (
+            "X-authentik-groups".to_string(),
+            "staff|noc-viewers".to_string(),
+        ),
+    ];
+    let sso_status = route_request_full(
+        "GET",
+        "/api/auth/status",
+        HttpRequestMeta {
+            peer_ip: Some("192.0.2.10"),
+            extra_headers: &ak_hdrs,
+            ..HttpRequestMeta::default()
+        },
+        None,
+        &ctx,
+        &noop,
+    );
+    let sso_json: serde_json::Value = serde_json::from_slice(&sso_status.body).unwrap();
+    assert_eq!(sso_json["authenticated"], true);
+    assert_eq!(sso_json["auth_method"], "forward_auth");
+    assert_eq!(sso_json["role"], "viewer");
+    assert_eq!(
+        sso_json["forward_auth_logout_url"],
+        "/outpost.goauthentik.io/sign_out"
+    );
+
+    // 4. Settings save rejects invalid logout_url, persists valid logout_url, and cleanly removes when cleared.
+    assert!(settings
+        .save_global_settings(&GlobalSettingsUpdate {
+            forward_auth: Some(ForwardAuthSettingsInput {
+                enabled: true,
+                trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+                user_header: Some("X-authentik-username".to_string()),
+                groups_header: Some("X-authentik-groups".to_string()),
+                admin_groups: vec!["authentik Admins".to_string()],
+                operator_groups: vec![],
+                viewer_groups: vec!["noc-viewers".to_string()],
+                default_role: Some(ForwardAuthDefaultRole::None.as_str().to_string()),
+                logout_url: Some("javascript:alert(1)".to_string()),
+            }),
+            ..GlobalSettingsUpdate::default()
+        })
+        .is_err());
+
+    let saved = settings
+        .save_global_settings(&GlobalSettingsUpdate {
+            forward_auth: Some(ForwardAuthSettingsInput {
+                enabled: true,
+                trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+                user_header: Some("X-authentik-username".to_string()),
+                groups_header: Some("X-authentik-groups".to_string()),
+                admin_groups: vec!["authentik Admins".to_string()],
+                operator_groups: vec![],
+                viewer_groups: vec!["noc-viewers".to_string()],
+                default_role: Some(ForwardAuthDefaultRole::None.as_str().to_string()),
+                logout_url: Some("https://auth.example.com/logout".to_string()),
+            }),
+            ..GlobalSettingsUpdate::default()
+        })
+        .unwrap();
+    assert_eq!(
+        saved
+            .forward_auth
+            .as_ref()
+            .and_then(|f| f.logout_url.as_deref()),
+        Some("https://auth.example.com/logout")
+    );
+
+    let cleared = settings
+        .save_global_settings(&GlobalSettingsUpdate {
+            forward_auth: Some(ForwardAuthSettingsInput {
+                enabled: true,
+                trusted_proxy_cidrs: vec!["192.0.2.10/32".to_string()],
+                user_header: Some("X-authentik-username".to_string()),
+                groups_header: Some("X-authentik-groups".to_string()),
+                admin_groups: vec!["authentik Admins".to_string()],
+                operator_groups: vec![],
+                viewer_groups: vec!["noc-viewers".to_string()],
+                default_role: Some(ForwardAuthDefaultRole::None.as_str().to_string()),
+                logout_url: Some("   ".to_string()),
+            }),
+            ..GlobalSettingsUpdate::default()
+        })
+        .unwrap();
+    assert_eq!(
+        cleared
+            .forward_auth
+            .as_ref()
+            .and_then(|f| f.logout_url.as_deref()),
+        None
+    );
+    let raw_disk: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(raw_disk["forward_auth"].get("logout_url").is_none());
 }
 
 #[test]

@@ -629,6 +629,7 @@ Single-admin home installs continue to use a single-password login modal with ze
   - `Operator`: `Viewer` + temporary fan overrides (`POST /api/override`), thermal hint acknowledgements (`POST /api/hints/ack`), and read-only hardware probes (`POST /api/probe`). Returns `403 Forbidden` on Settings, raw JSON, Audit Log, Config History/Rollback/Commit-Confirmed, UI profile, Users, and secret provisioning routes.
   - `Admin`: full control including Settings, Audit Log, Config History/Rollback, and `GET/POST/PUT/DELETE /api/auth/users` (the last enabled Admin cannot be deleted or demoted).
 - **Forward-Auth Security Invariant:** Identity headers are **only** trusted when the actual TCP socket peer IP matches `forward_auth.trusted_proxy_cidrs` (IPv4 or IPv6 CIDR — `X-Forwarded-For` is **never** trusted). Headers arriving from untrusted peers are ignored, audit-logged (`auth.forward_auth_spoof`), and surfaced as a dashboard security warning with a 1-click **View Audit Log** link even in `standard` mode. `default_role` defaults to `"none"` so unmapped users never gain unintended privileges, and `X-DMFC-CSRF: 1` + `Origin`/`Host` checks stay enforced on all mutating routes.
+- **Provider Presets & Optional SSO Sign-Out (`logout_url`):** In **Settings → Global & Security**, pick a built-in provider preset (`Authelia`, `Authentik (Proxy Outpost)`, `Cloudflare Access`, `Tailscale Serve`, or `OAuth2-Proxy`) to pre-fill the standard identity headers and default logout path. Setting optional `forward_auth.logout_url` (validated as a root-relative `/...` path or explicit `http(s)://` URL; exposed only to authenticated Forward-Auth callers) enables a working **Sign Out** button for SSO users.
 
 #### Authelia (Traefik / nginx / Caddy)
 
@@ -642,7 +643,8 @@ Single-admin home installs continue to use a single-password login modal with ze
   "admin_groups": ["dmfc-admins"],
   "operator_groups": ["dmfc-operators"],
   "viewer_groups": ["dmfc-viewers"],
-  "default_role": "none"
+  "default_role": "none",
+  "logout_url": "https://auth.example.com/logout"
 }
 ```
 
@@ -657,7 +659,8 @@ Single-admin home installs continue to use a single-password login modal with ze
   "admin_groups": ["authentik Admins", "infra-admins"],
   "operator_groups": ["sre-operators"],
   "viewer_groups": ["noc-viewers"],
-  "default_role": "none"
+  "default_role": "none",
+  "logout_url": "/outpost.goauthentik.io/sign_out"
 }
 ```
 
@@ -672,7 +675,8 @@ Single-admin home installs continue to use a single-password login modal with ze
   "groups_header": "X-Access-Groups",
   "admin_groups": ["infra-admins"],
   "operator_groups": ["ops"],
-  "default_role": "viewer"
+  "default_role": "viewer",
+  "logout_url": "/cdn-cgi/access/logout"
 }
 ```
 
@@ -687,6 +691,23 @@ Single-admin home installs continue to use a single-password login modal with ze
   "groups_header": "Tailscale-User-Groups",
   "admin_groups": ["tag:infra-admin"],
   "default_role": "viewer"
+}
+```
+
+#### OAuth2-Proxy (`--set-xauthrequest` / forward-auth)
+
+```json
+"web_ui_require_auth": true,
+"forward_auth": {
+  "enabled": true,
+  "trusted_proxy_cidrs": ["192.0.2.30/32"],
+  "user_header": "X-Forwarded-User",
+  "groups_header": "X-Forwarded-Groups",
+  "admin_groups": ["dmfc-admins"],
+  "operator_groups": ["dmfc-operators"],
+  "viewer_groups": ["dmfc-viewers"],
+  "default_role": "none",
+  "logout_url": "/oauth2/sign_out"
 }
 ```
 

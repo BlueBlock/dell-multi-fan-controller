@@ -1066,6 +1066,18 @@ pub fn route_request_full<R: IpmiRunner>(
         let multi_user_enabled = ctx.auth.as_ref().is_some_and(|a| a.multi_user_enabled());
         let user_count = ctx.auth.as_ref().map_or(0, |a| a.user_count());
         let forward_auth_enabled = web_auth.forward_auth.as_ref().is_some_and(|f| f.enabled);
+        let forward_auth_logout_url = if identity
+            .as_ref()
+            .is_some_and(|i| i.auth_method == "forward_auth")
+        {
+            web_auth
+                .forward_auth
+                .as_ref()
+                .filter(|f| f.enabled)
+                .and_then(|f| f.logout_url.as_deref())
+        } else {
+            None
+        };
         let authenticated = identity.is_some();
         let via_ha_ingress = identity.as_ref().is_some_and(|i| i.via_ha_ingress);
         let username = identity.as_ref().map(|i| i.username.as_str());
@@ -1088,6 +1100,7 @@ pub fn route_request_full<R: IpmiRunner>(
                 "user_count": user_count,
                 "require_auth": web_auth.require_auth,
                 "forward_auth_enabled": forward_auth_enabled,
+                "forward_auth_logout_url": forward_auth_logout_url,
             }),
         );
     }

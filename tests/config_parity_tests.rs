@@ -139,7 +139,8 @@ fn settings_store_round_trip_preserves_supermicro_independent_zones_and_advanced
             "user_header": "Remote-User",
             "groups_header": "Remote-Groups",
             "admin_groups": ["dmfc-admins"],
-            "default_role": "none"
+            "default_role": "none",
+            "logout_url": "/outpost.goauthentik.io/sign_out"
         },
         "webhooks": [
             {
@@ -250,6 +251,10 @@ fn settings_store_round_trip_preserves_supermicro_independent_zones_and_advanced
     assert_eq!(
         saved_raw["forward_auth"]["trusted_proxy_cidrs"][0],
         "192.0.2.10/32"
+    );
+    assert_eq!(
+        saved_raw["forward_auth"]["logout_url"],
+        "/outpost.goauthentik.io/sign_out"
     );
     assert_eq!(saved_raw["webhooks"][0]["name"], "ntfy-alerts");
     assert_eq!(saved_raw["mqtt"]["topic_prefix"], "dmfc_test");
