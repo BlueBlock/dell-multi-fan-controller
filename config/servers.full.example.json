@@ -9,6 +9,17 @@
   "debug_log_mode": "all",
   "web_ui_enabled": true,
   "web_ui_bind": "0.0.0.0:8080",
+  "forward_auth": {
+    "enabled": false,
+    "trusted_proxy_cidrs": ["192.0.2.10/32"],
+    "user_header": "X-authentik-username",
+    "groups_header": "X-authentik-groups",
+    "admin_groups": ["authentik Admins"],
+    "operator_groups": ["sre-operators"],
+    "viewer_groups": ["noc-viewers"],
+    "default_role": "none",
+    "logout_url": "/outpost.goauthentik.io/sign_out"
+  },
   "override_ttl_minutes": 120,
   "config_watch_seconds": 15,
   "defaults": {

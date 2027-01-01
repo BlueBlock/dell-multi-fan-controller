@@ -4,6 +4,14 @@ All notable changes to `dell-multi-fan-controller` will be documented in this fi
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/changes/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Forward-Auth SSO Provider Presets & Optional SSO Sign-Out (`src/config.rs`, `src/settings.rs`, `src/web.rs`, `web/index.html`, `config/servers.schema.json`, `README.md`, `SECURITY.md`):**
+  - Added built-in **Provider Presets** in **Settings → Global & Security** (`Authelia / Tinyauth`, `Authentik Proxy Outpost`, `Cloudflare Access`, `Tailscale Serve`, `OAuth2-Proxy`, and `Custom`) that auto-detect current headers on load, pre-fill standard identity headers and default logout paths, and preserve user-customized logout URLs when switching presets.
+  - Added optional `forward_auth.logout_url` validated as a same-origin root-relative `/...` path (rejecting `//` and `\`) or an explicit `http(s)://` URL with no embedded `@` userinfo, whitespace, or control characters; exposed on `GET /api/auth/status` strictly to authenticated Forward-Auth callers to enable the Web UI **Sign Out** button for SSO sessions without disclosing internal IdP URLs to anonymous requests.
+  - Expanded automated verification to **180** Rust unit/integration/proxy tests and **26** Playwright Web UI E2E tests.
+
 ## [1.17.4] - 2026-12-31
 
 ### Fixed & Changed
